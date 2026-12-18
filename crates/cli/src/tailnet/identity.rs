@@ -423,7 +423,10 @@ mod tests {
         let node = lookup("100.64.1.2:1234", WHO)?;
         assert!(status.local.same_identity(&node));
         assert_ne!(status.local.display(), node.display());
-        assert_eq!(node.id, "nTestLaptopCNTRL".parse().unwrap());
+        assert_eq!(
+            node.id,
+            "nTestLaptopCNTRL".parse().map_err(anyhow::Error::msg)?
+        );
         assert_eq!(
             node.owner,
             Owner::User {

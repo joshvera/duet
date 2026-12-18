@@ -135,9 +135,10 @@ mod tailnet_tests {
     use TailnetDecision::*;
 
     #[test]
-    fn admission_requires_live_invite_verified_host_and_matching_node() {
-        let a = "nA".parse().unwrap();
-        let b = "nB".parse().unwrap();
+    fn admission_requires_live_invite_verified_host_and_matching_node() -> Result<(), &'static str>
+    {
+        let a = "nA".parse()?;
+        let b = "nB".parse()?;
         let live = Admission::Live(Ceiling(Mode::Auto));
         assert_eq!(admit_tailnet(live, None, false, None, Lost), Stop);
         assert_eq!(admit_tailnet(live, None, false, None, Verified), RejectPeer);
@@ -156,5 +157,6 @@ mod tailnet_tests {
                 if paired { Replace } else { Admit }
             );
         }
+        Ok(())
     }
 }
