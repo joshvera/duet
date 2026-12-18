@@ -146,56 +146,82 @@ async fn reviewers_never_read_part_of_the_guest_link() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Result<()> {
-    let (mut link, _guest) = local_pair().await?;
-    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
-    let supervisor = Supervisor::new(vec![local]);
-    let (tx, mut rx) = mpsc::channel(8);
-    let (reply, result) = oneshot::channel();
-    link.invite_control(
-        invites::Control::Issue("Bob".into(), None, Mode::ReadOnly, reply),
-        &tx,
-        &supervisor,
-    );
-    let Some(Event::Invite(completion)) = rx.recv().await else {
-        bail!("no publication result")
-    };
-    link.invite_control(completion, &tx, &supervisor);
-    result.await?.map_err(anyhow::Error::msg)?;
-    let Conn::Local { hosted, .. } = &link.conn else {
-        bail!("expected local")
-    };
-    let second = std::fs::read_to_string(hosted.files.values().next().context("file")?.path())?;
-    link.revoke_invite("i2")?;
-    let size = TermSize { cols: 80, rows: 24 };
-    let dir = std::env::temp_dir().join(format!("duet-mask-{}", std::process::id()));
-    let recorder = Recorder::create(&Store::at(dir.clone()), "test", View::Screen, size).await?;
-    let path = recorder.path().to_owned();
-    link.recorder = Some(recorder);
-    let sink = Sink::Inbox(crate::inbox::Inbox::default());
-    for invite in [link.join_link.clone(), second] {
-        let secret = invite.split_once('#').context("fragment")?.1;
-        let text = format!("visible {invite} {}\n{}", &secret[..16], &secret[16..]);
-        for chunk in text.as_bytes().chunks(5) {
-            link.on_event(Event::Output(chunk.to_vec()), &tx, &sink, &supervisor)
-                .await?;
-        }
-        link.on_event(Event::Recorded(invite), &tx, &sink, &supervisor)
-            .await?;
-        link.on_event(
-            Event::Conversation { text, idle: None },
+async fn local_shares_mask_live_and_revoked_invites_in_shared_output() -> anyhow::Result<()> {
+    for tailnet in [false, true] {
+        let (mut link, _guest) = local_pair_via(tailnet).await?;
+        assert_eq!(link.join_link.starts_with("duet+tailnet://"), tailnet);
+        let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]);
+        let (tx, mut rx) = mpsc::channel(8);
+        let (reply, result) = oneshot::channel();
+        link.invite_control(
+            invites::Control::Issue("Bob".into(), None, Mode::ReadOnly, reply),
             &tx,
-            &sink,
             &supervisor,
-        )
-        .await?;
-        assert!(link.handoff.conversation == "visible [guest link withheld] [guest link withheld]");
+        );
+        let Some(Event::Invite(completion)) = rx.recv().await else {
+            bail!("no publication result")
+        };
+        link.invite_control(completion, &tx, &supervisor);
+        result.await?.map_err(anyhow::Error::msg)?;
+        let Conn::Local { hosted, .. } = &link.conn else {
+            bail!("expected local")
+        };
+        let second = std::fs::read_to_string(hosted.files.values().next().context("file")?.path())?;
+        link.revoke_invite("i2")?;
+        let size = TermSize { cols: 80, rows: 24 };
+        let dir = std::env::temp_dir().join(format!("duet-mask-{}", std::process::id()));
+        let recorder =
+            Recorder::create(&Store::at(dir.clone()), "test", View::Screen, size).await?;
+        let path = recorder.path().to_owned();
+        link.recorder = Some(recorder);
+        let sink = Sink::Inbox(crate::inbox::Inbox::default());
+        let mut secrets = Vec::new();
+        for invite in [link.join_link.clone(), second] {
+            let secret = invite.split_once('#').context("fragment")?.1;
+            secrets.push(secret.to_owned());
+            let text = format!("visible {invite} {}\n{}", &secret[..16], &secret[16..]);
+            for chunk in text.as_bytes().chunks(5) {
+                link.on_event(Event::Output(chunk.to_vec()), &tx, &sink, &supervisor)
+                    .await?;
+            }
+            link.on_event(Event::Recorded(invite), &tx, &sink, &supervisor)
+                .await?;
+            link.on_event(
+                Event::Conversation { text, idle: None },
+                &tx,
+                &sink,
+                &supervisor,
+            )
+            .await?;
+            assert!(
+                link.handoff.conversation == "visible [guest link withheld] [guest link withheld]"
+            );
+        }
+        link.finish_recording(None, &supervisor).await;
+        let recorded = std::fs::read_to_string(path)?;
+        std::fs::remove_dir_all(dir)?;
+        assert!(!recorded.contains("duet+sheprd://"));
+        assert!(!recorded.contains("duet+tailnet://"));
+        // Cast events split the token across records. Check the replayed output.
+        let mut screen = String::new();
+        for line in recorded.lines().skip(1) {
+            let (_, kind, data): (f64, String, String) = serde_json::from_str(line)?;
+            if kind == "o" {
+                screen.push_str(&data);
+            }
+        }
+        assert!(screen.contains("visible") && screen.contains("*****"));
+        for secret in secrets {
+            assert!(
+                !secret
+                    .as_bytes()
+                    .windows(8)
+                    .any(|run| screen.as_bytes().windows(8).any(|shown| shown == run))
+            );
+            assert!(!recorded.contains(&secret));
+        }
     }
-    link.finish_recording(None, &supervisor).await;
-    let recorded = std::fs::read_to_string(path)?;
-    std::fs::remove_dir_all(dir)?;
-    assert!(!recorded.contains("duet+sheprd://"));
-    assert!(recorded.contains("*****"));
     Ok(())
 }
 
@@ -216,24 +242,27 @@ async fn revoking_i1_removes_its_private_file_before_share_end() -> anyhow::Resu
 
 #[tokio::test]
 async fn room_refuses_invite_before_queueing_a_post() -> anyhow::Result<()> {
-    let (mut link, _guest) = local_pair().await?;
-    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
-    let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
-    link.first_file(&Supervisor::new(vec![local]), &mut Some(file))?
-        .await;
-    let (tx, mut rx) = mpsc::channel(8);
-    let secret = link.join_link.split_once('#').context("fragment")?.1;
-    for text in [
-        link.join_link.clone(),
-        format!("{} {}", &secret[..5], &secret[5..12]),
-    ] {
-        let args = serde_json::json!({"text":text});
-        let post = crate::room::tool("share_room_post", &tx, &link.room, &args);
-        tokio::select! {
-            result = post => assert!(result.is_err_and(|reason| reason.contains("invite"))),
-            _ = rx.recv() => panic!("credential queued for room"),
+    for tailnet in [false, true] {
+        let (mut link, _guest) = local_pair_via(tailnet).await?;
+        assert_eq!(link.join_link.starts_with("duet+tailnet://"), tailnet);
+        let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
+        let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
+        link.first_file(&Supervisor::new(vec![local]), &mut Some(file))?
+            .await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let secret = link.join_link.split_once('#').context("fragment")?.1;
+        for text in [
+            link.join_link.clone(),
+            format!("{} {}", &secret[..5], &secret[5..12]),
+        ] {
+            let args = serde_json::json!({"text":text});
+            let post = crate::room::tool("share_room_post", &tx, &link.room, &args);
+            tokio::select! {
+                result = post => assert!(result.is_err_and(|reason| reason.contains("invite"))),
+                _ = rx.recv() => panic!("credential queued for room"),
+            }
+            assert!(rx.try_recv().is_err());
         }
-        assert!(rx.try_recv().is_err());
     }
     Ok(())
 }
@@ -241,38 +270,41 @@ async fn room_refuses_invite_before_queueing_a_post() -> anyhow::Result<()> {
 #[tokio::test]
 async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
     use duet_protocol::handoff::{GitState, Package};
-    let (mut link, _guest) = local_pair().await?;
-    for package in [
-        // The handoff renderer hex-encodes a patch line ending in '<'.
-        Package {
-            git: Some(GitState {
-                committed: format!("+{} <\n", link.join_link),
+    for tailnet in [false, true] {
+        let (mut link, _guest) = local_pair_via(tailnet).await?;
+        assert_eq!(link.join_link.starts_with("duet+tailnet://"), tailnet);
+        for package in [
+            // The handoff renderer hex-encodes a patch line ending in '<'.
+            Package {
+                git: Some(GitState {
+                    committed: format!("+{} <\n", link.join_link),
+                    ..Default::default()
+                }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        },
-        Package {
-            note: link.join_link.clone(),
-            ..Default::default()
-        },
-        Package {
-            git: Some(GitState {
-                uncommitted: format!("+{}\n", link.join_link),
+            },
+            Package {
+                note: link.join_link.clone(),
                 ..Default::default()
-            }),
-            ..Default::default()
-        },
-    ] {
-        package.check()?;
-        let (kept, mut result) = oneshot::channel();
-        link.on_handoff(handoff::Ask::Offer {
-            guest: None,
-            package: Box::new(package),
-            then: Default::default(),
-            kept,
-        })
-        .await?;
-        assert_eq!(result.try_recv(), Ok(false), "unsafe offer left the host");
+            },
+            Package {
+                git: Some(GitState {
+                    uncommitted: format!("+{}\n", link.join_link),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ] {
+            package.check()?;
+            let (kept, mut result) = oneshot::channel();
+            link.on_handoff(handoff::Ask::Offer {
+                guest: None,
+                package: Box::new(package),
+                then: Default::default(),
+                kept,
+            })
+            .await?;
+            assert_eq!(result.try_recv(), Ok(false), "unsafe offer left the host");
+        }
     }
     Ok(())
 }

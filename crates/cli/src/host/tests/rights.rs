@@ -620,6 +620,10 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
 }
 
 async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
+    local_pair_via(false).await
+}
+
+async fn local_pair_via(tailnet: bool) -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
     let opened = duet_relay::local::open(
         Mode::ReadOnly,
         Duration::from_secs(60),
@@ -627,12 +631,16 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
         "test",
         View::Screen,
     );
-    let (hosted, first_link) = crate::e2e::prepare(
-        opened.session.clone(),
-        &[],
-        Mode::ReadOnly,
-        Some("Alice".into()),
-    )?;
+    let (hosted, first_link) = if tailnet {
+        crate::e2e::Hosted::tailnet_pair(opened.session.clone())?
+    } else {
+        crate::e2e::prepare(
+            opened.session.clone(),
+            &[],
+            Mode::ReadOnly,
+            Some("Alice".into()),
+        )?
+    };
     let connection = opened
         .session
         .invited(hosted.first().context("missing pair invite")?);

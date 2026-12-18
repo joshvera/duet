@@ -499,3 +499,29 @@ async fn panicking_guest_does_not_stop_the_listener() -> anyhow::Result<()> {
     listener.task.abort();
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn revocation_after_confirmation_prevents_admission_and_first_bind() -> anyhow::Result<()> {
+    let (mut host, invite) = fixture(false, None)?;
+    let (ready, confirmed) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    let client = start(&mut host, "nA", async move {
+        let _ = ready.send(());
+        paused.await.is_ok()
+    })?;
+    let revoke = async {
+        confirmed.await?;
+        host.revoke("i1")?;
+        assert!(resume.send(()).is_ok());
+        anyhow::Ok(())
+    };
+    let (result, revoked) = tokio::join!(dial::direct(client, &invite), revoke);
+    revoked?;
+    let error = result.err().context("revoked handshake admitted")?;
+    assert!(error.to_string().contains("admission refused"), "{error}");
+    let records = host.share.registry.records.borrow();
+    let record = records.first().context("missing revoked invite")?;
+    assert!(record.invite.revoked());
+    assert!(record.pin.is_none(), "revoked handshake bound the node");
+    Ok(())
+}

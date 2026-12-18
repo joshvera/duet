@@ -71,6 +71,17 @@ pub(crate) struct Hosted {
 pub(super) mod direct;
 
 impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn tailnet_pair(session: LocalSession) -> anyhow::Result<(Self, Invite)> {
+        prepare_for(
+            session,
+            Destination::Tailnet("100.64.1.2:9876".parse()?),
+            Mode::ReadOnly,
+            Some("Alice".into()),
+            None,
+        )
+    }
+
     pub(crate) fn tailnet(&self) -> bool {
         matches!(self.share.registry.destination, Destination::Tailnet(_))
     }
