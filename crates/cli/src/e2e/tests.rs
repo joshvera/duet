@@ -224,8 +224,8 @@ mod pairing;
 #[tokio::test]
 async fn revoked_invite_is_offline_while_another_keeps_working() -> anyhow::Result<()> {
     let (host, a) = shared(b"screen").await?;
-    let (_, b) = host.issue("Bob".into())?;
-    host.publication().await;
+    let (id, b) = host.issue("Bob".into())?;
+    assert!(host.publication(id).await);
     let first = dial(&a).await?;
     let second = dial(&b).await?;
     let mut one = BufReader::new(first.io);
@@ -236,8 +236,8 @@ async fn revoked_invite_is_offline_while_another_keeps_working() -> anyhow::Resu
             .await?;
         assert!(read_line(io).await?.is_some());
     }
-    host.revoke("i1")?;
-    host.publication().await;
+    let revoked = host.revoke("i1")?;
+    assert!(host.publication(revoked).await);
     assert!(
         tokio::time::timeout(Duration::from_secs(5), read_line(&mut one))
             .await??

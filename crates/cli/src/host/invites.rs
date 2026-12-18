@@ -140,23 +140,41 @@ impl Link {
                     };
                     self.screen.add(secret);
                     hosted.files.insert(id, file);
-                    Ok(text)
+                    Ok((id, text))
                 });
-                let published = hosted.publication();
+                let (id, text) = match issued {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_string()));
+                        return;
+                    },
+                };
+                let published = hosted.publication(id);
                 tokio::spawn(async move {
-                    published.await;
-                    let _ = reply.send(issued.map_err(|e| e.to_string()));
+                    let result = if published.await {
+                        Ok(text)
+                    } else {
+                        Err(format!(
+                            "Invite {id} publication unconfirmed. Revoke it if no longer needed."
+                        ))
+                    };
+                    let _ = reply.send(result);
                 });
             },
             Control::Revoke(query, reply) => {
-                let result = self
-                    .revoke_invite(&query)
-                    .map(|id| format!("Revoked invite {id} and closed its tunnels."));
+                let id = match self.revoke_invite(&query) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let _ = reply.send(Err(error.to_string()));
+                        return;
+                    },
+                };
                 if let Conn::Local { hosted, .. } = &self.conn {
-                    let published = hosted.publication();
+                    let published = hosted.publication(id);
                     tokio::spawn(async move {
-                        published.await;
-                        let _ = reply.send(result.map_err(|e| e.to_string()));
+                        let _ = published.await;
+                        let _ =
+                            reply.send(Ok(format!("Revoked invite {id} and closed its tunnels.")));
                     });
                 }
             },

@@ -2172,7 +2172,9 @@ sequenceDiagram
   accepts the host handle or invite id. The host invalidates admission
   under the session lock, removes all matching guests, cancels their
   tunnels and withdraws pending duet approvals. Each listener replaces
-  its dial key list, including after reconnect. While a relay catches up
+  its dial key list, including after reconnect. Issuance waits up to five
+  seconds for a listener to confirm the new key. An unconfirmed invite
+  can still become reachable and may be revoked by id. While a relay catches up
   the host already refuses the handshake. Data already delivered and
   prompts already submitted to an external Sheprd chat cannot be recalled.
 - **From the secret** (SHA-256 with a purpose label): the guest's relay

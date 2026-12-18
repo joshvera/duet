@@ -43,6 +43,9 @@ const FIRST_LISTEN: Duration = Duration::from_secs(20);
 const MAX_GUESTS: usize = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+// None is disconnected. A listening relay can have no live keys.
+type Published = Option<Vec<sheprd_relay::wire::Key>>;
+
 /// What every listener of one share holds.
 struct Share {
     route_key: SigningKey,
@@ -59,32 +62,53 @@ struct Share {
 /// every guest's tunnel.
 pub(crate) struct Hosted {
     listeners: JoinSet<()>,
-    published: Vec<watch::Receiver<Vec<sheprd_relay::wire::Key>>>,
+    published: Vec<watch::Receiver<Published>>,
     pub(crate) approval: Arc<tokio::sync::Semaphore>,
     pub(crate) files: std::collections::HashMap<InviteId, crate::invite::OwnerFile>,
     share: Arc<Share>,
 }
 
 impl Hosted {
-    /// A newly issued link can dial once a listener acknowledges the new keys.
-    pub(crate) fn publication(&self) -> impl Future<Output = ()> + Send + 'static {
-        let keys = dial_keys(&mut self.share.registry.records.subscribe());
+    /// Issuance waits for one acknowledgment, including across reconnects.
+    /// Revocation drains every connected listener. Other invites may change
+    /// in the meantime, so compare only the affected key.
+    pub(crate) fn publication(&self, id: InviteId) -> impl Future<Output = bool> + Send + 'static {
+        let record = self
+            .share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.invite.id == id)
+            .cloned();
+        let issuing = record.as_ref().is_some_and(|r| r.invite.live());
         let listeners = self.published.clone();
         async move {
-            let pending = listeners
-                .into_iter()
-                .filter(|rx| !rx.borrow().is_empty())
-                .map(|mut rx| {
-                    let keys = keys.clone();
-                    async move {
-                        let _ = rx.wait_for(|v| v.is_empty() || *v == keys).await;
-                    }
-                });
-            let _ = timeout(
-                Duration::from_secs(5),
-                futures_util::future::join_all(pending),
-            )
-            .await;
+            let Some(record) = record else { return false };
+            // In-process test hosts have no relay listeners.
+            if listeners.is_empty() {
+                return true;
+            }
+            let key = record.dial;
+            let pending = listeners.into_iter().map(|mut rx| {
+                Box::pin(async move {
+                    rx.wait_for(|state| {
+                        state.as_ref().is_some_and(|keys| keys.contains(&key)) == issuing
+                    })
+                    .await
+                    .map(|_| ())
+                })
+            });
+            timeout(Duration::from_secs(5), async {
+                if issuing {
+                    futures_util::future::select_ok(pending).await.is_ok() && record.invite.live()
+                } else {
+                    futures_util::future::join_all(pending).await;
+                    true
+                }
+            })
+            .await
+            .unwrap_or(false)
         }
     }
 
@@ -142,7 +166,7 @@ pub(crate) async fn host(
     let (mut hosted, invite) = prepare(session, &relays, mode, pair)?;
     let (ready_tx, mut ready) = mpsc::channel(relays.len().max(1));
     for relay in &relays {
-        let (published, rx) = watch::channel(Vec::new());
+        let (published, rx) = watch::channel(None);
         hosted.published.push(rx);
         hosted.listeners.spawn(listen(
             relay.clone(),
@@ -226,13 +250,13 @@ async fn listen(
     relay: Relay,
     share: Arc<Share>,
     ready: mpsc::Sender<Result<(), String>>,
-    published: watch::Sender<Vec<sheprd_relay::wire::Key>>,
+    published: watch::Sender<Published>,
 ) {
     let mut ready = Some(ready);
     let mut backoff = Duration::from_secs(1);
     while !share.session.is_expired() {
         let result = listen_once(&relay, &share, &mut ready, &published).await;
-        published.send_replace(Vec::new());
+        published.send_replace(None);
         if let Some(ready) = ready.take() {
             let reason = result.err().map_or_else(
                 || "the relay dropped the listener".to_owned(),
@@ -251,7 +275,7 @@ async fn listen_once(
     relay: &Relay,
     share: &Arc<Share>,
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
-    published: &watch::Sender<Vec<sheprd_relay::wire::Key>>,
+    published: &watch::Sender<Published>,
 ) -> anyhow::Result<()> {
     relay.check_address().await?;
     let connection = client::reach_pinned(&relay.endpoint, relay.pin).await?;
@@ -259,7 +283,7 @@ async fn listen_once(
     let mut records = share.registry.records.subscribe();
     let keys = dial_keys(&mut records);
     timeout(HANDSHAKE, listener.set_dial_keys(keys.clone())).await??;
-    published.send_replace(keys);
+    published.send_replace(Some(keys));
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(())).await;
     }
@@ -272,7 +296,7 @@ async fn listen_once(
                 changed?;
                 let keys = dial_keys(&mut records);
                 timeout(HANDSHAKE,listener.set_dial_keys(keys.clone())).await??;
-                published.send_replace(keys);
+                published.send_replace(Some(keys));
             },
             pending = listener.next_stream() => {
                 let pending = pending?;

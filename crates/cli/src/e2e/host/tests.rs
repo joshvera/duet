@@ -118,3 +118,40 @@ async fn four_tunnels_leave_room_for_a_different_invite() -> anyhow::Result<()> 
     let (mut again, _task) = connect(&host, &a, &a).await?;
     call(&mut again, "initialize").await
 }
+
+#[tokio::test(start_paused = true)]
+async fn publication_waits_after_last_revocation_and_during_reconnect() -> anyhow::Result<()> {
+    let opened = duet_relay::local::open(
+        Mode::ReadOnly,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    );
+    let (mut host, _) = prepare(opened.session, &[], Mode::ReadOnly, None)?;
+    host.revoke("i1")?;
+    let (published, rx) = watch::channel(Some(Vec::new()));
+    host.published.push(rx);
+    for name in ["Bob", "Carol"] {
+        let (id, _) = host.issue(name.into())?;
+        let mut ready = std::pin::pin!(host.publication(id));
+        assert!(
+            futures_util::poll!(&mut ready).is_pending(),
+            "an empty or disconnected listener reported ready"
+        );
+        published.send_replace(Some(dial_keys(
+            &mut host.share.registry.records.subscribe(),
+        )));
+        assert!(ready.await);
+        published.send_replace(None);
+    }
+    let (id, _) = host.issue("Dave".into())?;
+    assert!(!host.publication(id).await, "timeout reported ready");
+    let issued = host.publication(id);
+    host.revoke("Dave")?;
+    published.send_replace(Some(dial_keys(
+        &mut host.share.registry.records.subscribe(),
+    )));
+    assert!(!issued.await, "revocation mistaken for successful issuance");
+    Ok(())
+}

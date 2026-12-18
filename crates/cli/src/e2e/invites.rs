@@ -26,7 +26,7 @@ pub(super) struct Record {
     handle: String,
     pub(super) display: String,
     limit: Ceiling,
-    dial: Key,
+    pub(super) dial: Key,
     tunnel: [u8; 32],
 }
 
