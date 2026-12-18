@@ -89,7 +89,7 @@ impl Surface for ClientDialog {
 
     fn private_note(&self, text: &str) -> bool {
         // Read by the local /duet status command, outside the agent feed.
-        self.proxy.note(text);
+        self.proxy.private_note(text);
         true
     }
 

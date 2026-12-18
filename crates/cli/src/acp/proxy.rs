@@ -60,6 +60,7 @@ struct Inner {
     idle: Notify,
     share: Mutex<command::Share>,
     notes: Mutex<VecDeque<String>>,
+    private: Mutex<Option<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -81,6 +82,7 @@ impl Proxy {
                 idle: Notify::new(),
                 share: Mutex::new(command::Share::Starting),
                 notes: Mutex::default(),
+                private: Mutex::default(),
             }),
         }
     }
@@ -124,8 +126,16 @@ impl Proxy {
         notes.push_back(text.to_owned());
     }
 
+    pub(crate) fn private_note(&self, text: &str) {
+        *lock(&self.inner.private) = Some(text.to_owned());
+    }
+
     pub(crate) fn notes(&self) -> Vec<String> {
-        lock(&self.inner.notes).iter().cloned().collect()
+        lock(&self.inner.private)
+            .iter()
+            .chain(lock(&self.inner.notes).iter())
+            .cloned()
+            .collect()
     }
 
     fn publish(&self) {
