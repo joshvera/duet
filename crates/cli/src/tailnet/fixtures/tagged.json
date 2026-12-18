@@ -1,0 +1,11 @@
+{
+  "Node": {
+    "ID": 1235,
+    "StableID": "nTestBuildCNTRL",
+    "Name": "build.example.ts.net.",
+    "User": 43,
+    "Tags": ["tag:ci", "tag:builder"],
+    "Addresses": ["100.64.1.3/32"]
+  },
+  "UserProfile": {"ID": 43, "LoginName": "tagged-devices"}
+}

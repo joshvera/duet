@@ -1,0 +1,13 @@
+{
+  "BackendState": "Running",
+  "TUN": true,
+  "MagicDNSSuffix": "example.ts.net",
+  "TailscaleIPs": ["100.64.1.2", "fd7a:115c:a1e0::1"],
+  "Self": {
+    "ID": "nTestLaptopCNTRL",
+    "DNSName": "laptop.example.ts.net.",
+    "UserID": 42,
+    "TailscaleIPs": ["100.64.1.2", "fd7a:115c:a1e0::1"]
+  },
+  "User": {"42": {"ID": 42, "LoginName": "Alice+dev@Example.org"}}
+}

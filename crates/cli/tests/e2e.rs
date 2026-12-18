@@ -801,6 +801,7 @@ async fn version_names_the_commit_and_doctor_runs() -> Result {
     let relay = relay().await?;
     let doctor = duet()
         .args(["doctor", "--relay", &relay.url])
+        .env("DUET_TAILSCALE_SOCKET", "/dev/null/missing")
         .env("HOME", std::env::temp_dir().join("duet-e2e-no-home"))
         .env("PATH", "/usr/bin:/bin")
         .output()
@@ -811,13 +812,29 @@ async fn version_names_the_commit_and_doctor_runs() -> Result {
     assert!(out.contains("claude    not installed"), "{out}");
     assert!(out.contains("would share: an inbox"), "{out}");
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn doctor_reports_unreachable_relay_and_refuses_missing_tailnet_socket() -> Result {
     // A relay elsewhere that is down is reported, not started.
     let doctor = duet()
-        .args(["doctor", "--relay", "https://127.0.0.1:9"])
+        .args([
+            "doctor",
+            "--relay",
+            "https://127.0.0.1:9",
+            "--tailnet-host",
+            "100.64.1.2",
+        ])
+        .env("DUET_TAILSCALE_SOCKET", "/dev/null/missing")
         .output()
         .await?;
+    assert!(doctor.status.success());
     let out = String::from_utf8(doctor.stdout)?;
     assert!(out.contains("UNREACHABLE"), "{out}");
+    assert!(out.contains("unverified (Unix socket, LocalAPI request failed)"));
+    assert!(out.contains("whois skipped, ingress refused"));
+    assert!(out.contains("guest route refused"));
     Ok(())
 }
 
