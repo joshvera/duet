@@ -59,8 +59,9 @@ pub(crate) async fn withdraw(events: &mpsc::Sender<Event>) -> Result<String, Str
     // An old relay answers the list but ignores the withdrawal.
     guests::applied(events).await?;
     withdrawn.try_recv().map_err(|_| {
-        "Withdrawal unconfirmed. The package may still be available. Retry or stop the share \
-         and update the relay before raising rights."
+        "Withdrawal unconfirmed. The package may still be available. Retry /duet withdraw \
+         ($duet withdraw in Codex) \
+         or stop the share and update the relay before raising rights."
             .to_owned()
     })?;
     Ok("Handoff withdrawn. Guest rights are unchanged. A guest may already have a copy.".into())
@@ -381,7 +382,9 @@ mod tests {
             let _ = reply.send(Vec::new());
         };
         let (result, ()) = tokio::join!(withdraw(&events), old_relay);
-        assert!(result.is_err_and(|message| message.contains("unconfirmed")));
+        assert!(result.is_err_and(|message| message.contains("unconfirmed")
+            && message.contains("Retry /duet withdraw")
+            && message.contains("$duet withdraw")));
     }
 
     #[test]

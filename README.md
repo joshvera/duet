@@ -369,8 +369,9 @@ minutes; in Codex, `$duet share`), or just say *"share this with
 Alex"*: the agent calls duet's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/duet status`,
 `/duet stop`, and `/duet inbox` do what they say; `/duet audit` shows who
-joined and every call guests made; `/duet handoff` hands the task to a guest
-(see [Hand off a task](#hand-off-a-task)); `/duet reviews` and `/duet forward <n>`
+joined and every call guests made. `/duet handoff` offers the task to a guest
+and `/duet withdraw` removes the offer (see [Hand off a task](#hand-off-a-task)).
+`/duet reviews` and `/duet forward <n>`
 read and forward reviewers' notes; `/duet cap` caps what guests cost (see
 [What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$duet`
 (`$duet inbox`, ...), and duet names them that way in its dialogs and in
