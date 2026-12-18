@@ -59,6 +59,8 @@ pub(super) struct Status {
     pub(super) ip: Ipv4Addr,
     pub(super) tun: bool,
     suffix: String,
+    exit: bool,
+    peers: Option<BTreeMap<String, PeerRoutes>>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +71,10 @@ struct Backend {
 
 #[derive(Deserialize)]
 struct RawStatus {
+    #[serde(rename = "ExitNodeStatus")]
+    exit: Option<de::IgnoredAny>,
+    #[serde(rename = "Peer")]
+    peers: Option<BTreeMap<String, PeerRoutes>>,
     #[serde(rename = "MagicDNSSuffix")]
     suffix: String,
     #[serde(rename = "TUN")]
@@ -232,6 +238,9 @@ pub(super) fn tail_ip(ip: Ipv4Addr) -> bool {
         && (u32::from(ip) >> 22) == (u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22)
 }
 
+mod routes;
+use routes::PeerRoutes;
+
 impl Status {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, Invalid> {
         let backend: Backend = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
@@ -276,6 +285,8 @@ impl Status {
             ip,
             tun: raw.tun,
             suffix: raw.suffix,
+            exit: raw.exit.is_some(),
+            peers: raw.peers,
         })
     }
 

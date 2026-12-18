@@ -37,6 +37,10 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
     if !status.tun {
         return Refused("userspace networking");
     }
+    let prefs = transport.prefs().await.unwrap_or_default();
+    if let Err(reason) = status.check_sources(&prefs) {
+        return Refused(reason);
+    }
     if cfg!(target_os = "linux") {
         let addresses = read(
             ip_command(),
@@ -46,7 +50,6 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         if !linux_owns(addresses.as_deref(), status.ip) {
             return Refused("cannot verify this node's IPv4 on tailscale0");
         }
-        let prefs = transport.prefs().await.unwrap_or_default();
         let rules = read("/usr/sbin/iptables", &["-S"]).await;
         return linux(status.ip, &prefs, rules.as_deref());
     }
@@ -259,6 +262,68 @@ fn owns(info: &str, ip: Ipv4Addr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const PREFS: &[u8] = include_bytes!("fixtures/prefs.json");
+
+    fn router_status(router: &str) -> anyhow::Result<Status> {
+        let status = include_str!("fixtures/status.json").replace(
+            r#""Peer": {}"#,
+            &format!(r#""Peer": {{"nodekey:test":{router}}}"#),
+        );
+        Ok(Status::parse(status.as_bytes())?)
+    }
+
+    #[test]
+    fn exit_selection_refuses_even_without_accept_routes() -> anyhow::Result<()> {
+        let status = router_status(include_str!("fixtures/router.json"))?;
+        for prefs in [
+            r#"{"RouteAll":false,"ExitNodeID":"nExit"}"#,
+            r#"{"RouteAll":false,"ExitNodeIP":"100.64.1.3"}"#,
+            r#"{"RouteAll":true,"AutoExitNode":"any"}"#,
+        ] {
+            assert!(status.check_sources(prefs.as_bytes()).is_err(), "{prefs}");
+        }
+        let status = include_str!("fixtures/status.json").replace(
+            r#""Peer": {}"#,
+            r#""Peer": {}, "ExitNodeStatus":{"ID":"nExit","Online":false}"#,
+        );
+        assert!(
+            Status::parse(status.as_bytes())?
+                .check_sources(PREFS)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_accepted_overlapping_subnets_expand_sources() -> anyhow::Result<()> {
+        let router = include_str!("fixtures/router.json");
+        let status = router_status(router)?;
+        assert!(status.check_sources(PREFS).is_ok());
+        for prefix in [
+            "100.0.0.0/8",
+            "100.64.0.0/10",
+            "100.127.255.255/32",
+            "fd7a:115c::/32",
+            "fd7a:115c:a1e0::4/128",
+            "bad",
+            "100.64.0.0/33",
+        ] {
+            for field in ["PrimaryRoutes", "AllowedIPs"] {
+                let peer = router.replace(
+                    &format!(r#""{field}": ["#),
+                    &format!(r#""{field}": ["{prefix}", "#),
+                );
+                let status = router_status(&peer)?;
+                assert!(status.check_sources(PREFS).is_err(), "{field} {prefix}");
+                assert!(status.check_sources(br#"{"RouteAll":false}"#).is_ok());
+            }
+        }
+        for prefs in ["", "{}", "null"] {
+            assert!(status.check_sources(prefs.as_bytes()).is_err());
+        }
+        Ok(())
+    }
 
     const RULES: &str = include_str!("fixtures/iptables.txt");
     const ON: &[u8] = br#"{"NetfilterMode":2}"#;
