@@ -19,7 +19,7 @@ pub(crate) async fn report(host: Option<Ipv4Addr>) {
     let status = match transport.status().await {
         Ok(status) => status,
         Err(err) => {
-            println!("tailscaled  unverified ({label}, {err})");
+            println!("tailscaled  unverified ({label}: {err})");
             println!("  node unknown, whois skipped, ingress refused (no valid status)");
             if host.is_some() {
                 println!("  guest route refused (no valid status)")

@@ -832,7 +832,10 @@ async fn doctor_reports_unreachable_relay_and_refuses_missing_tailnet_socket() -
     assert!(doctor.status.success());
     let out = String::from_utf8(doctor.stdout)?;
     assert!(out.contains("UNREACHABLE"), "{out}");
-    assert!(out.contains("unverified (Unix socket, LocalAPI request failed)"));
+    assert!(
+        out.contains("unverified (DUET_TAILSCALE_SOCKET override: not a socket)"),
+        "{out}"
+    );
     assert!(out.contains("whois skipped, ingress refused"));
     assert!(out.contains("guest route refused"));
     Ok(())

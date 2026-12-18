@@ -18,8 +18,10 @@ pub(super) enum Error {
     Timeout,
     #[error("response too large")]
     Size,
-    #[error("expected a Unix socket owned by root or the current user")]
+    #[error("not a socket")]
     Socket,
+    #[error("socket owner must be root or the current user")]
+    SocketOwner,
     #[cfg(target_os = "macos")]
     #[error("untrusted macOS proof or listener")]
     Gui,
@@ -80,8 +82,14 @@ pub(super) enum Transport {
     Cli,
 }
 
-fn trusted_socket(is_socket: bool, owner: u32) -> bool {
-    is_socket && (owner == 0 || owner == rustix::process::getuid().as_raw())
+fn trusted_socket(is_socket: bool, owner: u32) -> Result<(), Error> {
+    if !is_socket {
+        return Err(Error::Socket);
+    }
+    if owner != 0 && owner != rustix::process::getuid().as_raw() {
+        return Err(Error::SocketOwner);
+    }
+    Ok(())
 }
 
 impl Transport {
@@ -113,7 +121,7 @@ impl Transport {
 
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Override(_) => "Unix socket via DUET_TAILSCALE_SOCKET",
+            Self::Override(_) => "DUET_TAILSCALE_SOCKET override",
             Self::Unix(_) => "Unix socket",
             #[cfg(any(target_os = "macos", test))]
             Self::Gui(..) => "macOS loopback",
@@ -148,9 +156,7 @@ impl Transport {
             Self::Override(path) => {
                 use std::os::unix::fs::{FileTypeExt, MetadataExt};
                 let meta = path.symlink_metadata().map_err(|_| Error::Socket)?;
-                if !trusted_socket(meta.file_type().is_socket(), meta.uid()) {
-                    return Err(Error::Socket);
-                }
+                trusted_socket(meta.file_type().is_socket(), meta.uid())?;
                 (builder.unix_socket(path.clone()), HOST.to_owned(), None)
             },
             Self::Unix(path) => (builder.unix_socket(path.clone()), HOST.to_owned(), None),
@@ -237,10 +243,13 @@ mod tests {
     #[test]
     fn socket_owner_must_be_root_or_current_user() {
         let uid = rustix::process::getuid().as_raw();
-        assert!(trusted_socket(true, 0));
-        assert!(trusted_socket(true, uid));
-        assert!(!trusted_socket(true, if uid == 1 { 2 } else { 1 }));
-        assert!(!trusted_socket(false, 0));
+        assert!(trusted_socket(true, 0).is_ok());
+        assert!(trusted_socket(true, uid).is_ok());
+        assert!(matches!(
+            trusted_socket(true, if uid == 1 { 2 } else { 1 }),
+            Err(Error::SocketOwner)
+        ));
+        assert!(matches!(trusted_socket(false, 0), Err(Error::Socket)));
     }
 
     #[test]
