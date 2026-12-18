@@ -91,3 +91,35 @@ async fn pending_input(offer: bool) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn a_display_acknowledgement_cannot_replace_newly_required_approval() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_share(Mode::Auto).await;
+    let (surface, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let inbox = crate::inbox::Inbox::default();
+    let sink = Sink::Inbox(inbox.clone());
+    let input = RelayMessage::Input {
+        request_id: 3,
+        input: prompt("continue"),
+        guest: Some(alex()),
+    };
+    link.on_relay(input, &tx, &sink, &supervisor, &Ledger::new(Cap::default()))
+        .await?;
+    let shown = tokio::time::timeout(Duration::from_secs(2), notes.recv())
+        .await?
+        .context("nothing shown")?
+        .shown
+        .context("no acknowledgement requested")?;
+    link.on_event(Event::SetMode(Mode::Ask), &tx, &sink, &supervisor)
+        .await?;
+    assert!(shown.send(true).is_ok());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), outcome(&mut rx)).await?,
+        Some(Outcome::Denied)
+    );
+    assert!(questions.try_recv().is_err());
+    assert!(inbox.take().is_empty());
+    Ok(())
+}
