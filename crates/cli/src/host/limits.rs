@@ -128,6 +128,9 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        let Some(identity) = self.rights.identity(&guest) else {
+            return Ok(());
+        };
         let Some(mode) = mode else {
             self.rights.clear(&guest);
             self.conn
@@ -142,7 +145,9 @@ impl Link {
             return Ok(());
         };
         let now = crate::clock::now();
-        let lease = self.rights.grant(&guest, mode, lasting, now);
+        let Some(lease) = self.rights.grant(&guest, mode, lasting, now) else {
+            return Ok(());
+        };
         self.conn
             .send(&HostMessage::GuestMode {
                 guest: guest.clone(),
@@ -164,7 +169,11 @@ impl Link {
                 // Sleep counted: a guest's own mode gains no time either.
                 crate::clock::sleep_until(now + lasting).await;
                 let _ = events_tx
-                    .send(Event::GuestLeaseEnd { guest, who, lease })
+                    .send(Event::GuestLeaseEnd {
+                        guest: identity,
+                        who,
+                        lease,
+                    })
                     .await;
             });
         }

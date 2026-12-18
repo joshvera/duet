@@ -37,6 +37,7 @@ pub(super) struct Route {
 #[derive(Clone)]
 pub(crate) struct Ended {
     over: watch::Receiver<bool>,
+    invite: Option<(duet_relay::local::LocalInvite, crate::rights::Rights)>,
     /// Keeps a share that never ends open: forwards and tests outside a
     /// link.
     _open: Option<Arc<watch::Sender<bool>>>,
@@ -48,6 +49,7 @@ impl Default for Ended {
         let (open, over) = watch::channel(false);
         Self {
             over,
+            invite: None,
             _open: Some(Arc::new(open)),
         }
     }
@@ -58,18 +60,45 @@ impl Ended {
     pub(super) fn of(link: &watch::Sender<bool>) -> Self {
         Self {
             over: link.subscribe(),
+            invite: None,
             _open: None,
         }
     }
 
+    pub(super) fn for_guest(
+        mut self,
+        rights: &crate::rights::Rights,
+        guest: Option<&Guest>,
+    ) -> Self {
+        self.invite = guest
+            .and_then(|g| rights.invite(&g.id))
+            .map(|i| (i, rights.clone()));
+        // A disconnect can race the lookup after the initial mode check.
+        if self.invite.is_none()
+            && rights
+                .identity(guest.map_or("", |g| g.id.as_str()))
+                .is_none()
+        {
+            self.over = watch::channel(true).1;
+        }
+        self
+    }
+
     pub(crate) fn is_over(&self) -> bool {
-        *self.over.borrow() || self.over.has_changed().is_err()
+        self.invite.as_ref().is_some_and(|(i, _)| !i.live())
+            || *self.over.borrow()
+            || self.over.has_changed().is_err()
     }
 
     /// Wait until the share is over.
     pub(crate) async fn over(&self) {
         let mut over = self.over.clone();
-        let _ = over.wait_for(|over| *over).await;
+        let wait = over.wait_for(|over| *over);
+        if let Some((invite, _)) = &self.invite {
+            tokio::select! { _ = wait => {}, () = invite.cancelled() => {} }
+        } else {
+            let _ = wait.await;
+        }
     }
 
     /// The person's answer, unless the share ends first: then `None`, and
@@ -165,6 +194,9 @@ impl Route {
         guest: Option<Guest>,
         input: Input,
     ) {
+        if self.ended.is_over() {
+            return self.done(request_id, Outcome::Denied).await;
+        }
         // Past its cap, nobody is asked: the guest is refused.
         if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
             return self.refuse_for_cap(request_id, guest, usage, note).await;
@@ -172,8 +204,12 @@ impl Route {
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for duet's supervisor.
         // An older chat answers `unsupported`, and duet's own approval runs.
+        let mut who = guests::who(guest.as_ref());
+        if let Some((invite, _)) = &self.ended.invite {
+            who = format!("invite {}, {who}", invite.id);
+        }
         let asked = Asked {
-            who: guests::who(guest.as_ref()),
+            who,
             request: Request::Input(input.clone()),
         };
         if let (Sink::Sheprd(chat), Input::Prompt { text }) = (&self.sink, &input)
@@ -264,6 +300,17 @@ impl Route {
         // question waited: a yes then delivers nothing.
         if self.ended.is_over() || self.kicked.contains(guest.as_ref()) {
             return self.done(request_id, Outcome::Denied).await;
+        }
+        if let Some((_, rights)) = &self.ended.invite {
+            let current = rights.mode_of(guest.as_ref(), crate::clock::now());
+            let action = duet_protocol::Action::SendInput {
+                input: input.clone(),
+            };
+            match current.decide_as(super::role_of(guest.as_ref()), &action) {
+                Decision::Allow => {},
+                Decision::AskSupervisor if ask => {},
+                _ => return self.done(request_id, Outcome::Denied).await,
+            }
         }
         // Checked again now, the approval may have taken a while, and
         // recorded in the same step, as the words the agent will read, so

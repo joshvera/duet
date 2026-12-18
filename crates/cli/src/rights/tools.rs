@@ -74,11 +74,23 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             guest.name, guest.id
         ));
     }
+    let bound = share.rights.invite(&guest.id);
+    if !share
+        .rights
+        .permits(&guest.id, mode.unwrap_or(Mode::ReadOnly))
+    {
+        return Err("Guest disconnected or mode exceeds the invite ceiling.".into());
+    }
     let lasting = lasting(mode, args.minutes)?;
     let now = crate::clock::now();
-    let share_mode = share.rights.share_mode();
-    let keeps = share.rights.lasting_share_mode();
-    let who = guests::who(Some(&guest));
+    let share_mode = share.rights.fallback(&guest.id, share.rights.share_mode());
+    let keeps = share
+        .rights
+        .fallback(&guest.id, share.rights.lasting_share_mode());
+    let mut who = guests::who(Some(&guest));
+    if let Some(invite) = &bound {
+        who.push_str(&format!(" and all holders of invite {}", invite.id));
+    }
     // Judged twice: against what the guest and the share have now, and
     // against what they keep once a running share bypass ends, which
     // takes no guest's own mode back (`Rights::lease_end`). So a grant
@@ -110,7 +122,16 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             (Some(mode), None) => format!("give {who} mode {mode}"),
             (None, _) => format!("put {who} back on {then}"),
         };
-        confirm(share, change, bypass_now || bypass_later).await?;
+        let approval = confirm(share, change, bypass_now || bypass_later);
+        if let Some(invite) = &bound {
+            tokio::select! {
+                biased;
+                () = invite.cancelled() => return Err("Invite revoked.".into()),
+                answer = approval => answer?,
+            }
+        } else {
+            approval.await?;
+        }
     }
     send(
         share,
@@ -122,6 +143,9 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
         },
     )
     .await?;
+    if bound.as_ref().is_some_and(|i| !i.live()) {
+        return Err("Invite revoked.".into());
+    }
     Ok(match (mode, lasting) {
         (Some(mode), Some(lasting)) => format!(
             "{} ({}) now has mode {mode} for {} min, then goes back to {then}.",
