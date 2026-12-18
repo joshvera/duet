@@ -115,31 +115,25 @@ async fn a_yes_raises_only_the_guest_who_asked_and_bypass_ends() -> anyhow::Resu
         &Ledger::new(Cap::default()),
     )
     .await?;
-    // The yes comes back as events for the link, as in `Link::run`.
-    for _ in 0..2 {
-        let event = events.recv().await.context("no answer")?;
-        if let Event::GuestMode {
-            guest,
-            mode,
-            lasting,
-            ..
-        } = &event
-        {
-            assert_eq!(guest, "g1");
-            assert_eq!(*mode, Some(Mode::Bypass));
-            assert_eq!(*lasting, Some(BYPASS_LEASE), "bypass must end");
-        } else if !matches!(event, Event::Done { request_id: 7, .. }) {
-            anyhow::bail!("the yes did not give the mode to the guest alone");
-        }
-        link.on_event(event, &events_tx, &sink, &supervisor).await?;
-    }
+    let event = events.recv().await.context("no answer")?;
+    link.on_event(event, &events_tx, &sink, &supervisor).await?;
     let now = Instant::now();
     assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::Bypass);
     assert_eq!(link.rights.mode_of(Some(&bo()), now), Mode::Ask);
     assert_eq!(link.rights.share_mode(), Mode::Ask);
+    assert_eq!(
+        link.rights.mode_of(Some(&alex()), now + BYPASS_LEASE / 2),
+        Mode::Bypass
+    );
     let later = now + BYPASS_LEASE + Duration::from_secs(1);
     assert_eq!(link.rights.mode_of(Some(&alex()), later), Mode::Ask);
     let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    assert!(messages.contains(&HostMessage::Done {
+        request_id: 7,
+        outcome: Outcome::Done,
+        delivery: Delivery::Session,
+        refusal: None,
+    }));
     assert!(
         messages.contains(&HostMessage::GuestMode {
             guest: "g1".into(),
@@ -461,7 +455,11 @@ async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
 async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyhow::Result<()> {
     use crate::handoff::Then;
 
-    for (mode, then) in [(Mode::Auto, Then::ReadOnly), (Mode::ReadOnly, Then::Stop)] {
+    for (mode, then) in [
+        (Mode::Auto, Then::ReadOnly),
+        (Mode::Auto, Then::Stop),
+        (Mode::ReadOnly, Then::Stop),
+    ] {
         let duet_relay::local::Opened {
             session,
             mut from_guests,
@@ -474,8 +472,12 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
         );
         let guest = session.guest();
         guest.mcp(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}"#).await;
-        // The relay cannot deliver HandoffTaken, even if the guest retries.
-        from_guests.close();
+        // Keep the offer acknowledgement, then drop only the take notice.
+        while from_guests.try_recv().is_ok() {}
+        session.apply(HostMessage::GuestMode {
+            guest: "g1".into(),
+            mode: Some(Mode::Bypass),
+        });
         let mut link = test_link(
             mode,
             Conn::Local {
@@ -488,7 +490,7 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
         let now = Instant::now();
         link.rights.grant("g1", Mode::Bypass, None, now);
         let (events, _rx) = mpsc::channel(1);
-        let (kept, _reply) = oneshot::channel();
+        let (kept, offered) = oneshot::channel();
         let offer = Event::Handoff(handoff::Ask::Offer {
             guest: None,
             package: Box::default(),
@@ -502,6 +504,27 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
             &Supervisor::default(),
         )
         .await?;
+        let ack = link.conn.recv().await.context("missing offer reply")?;
+        link.on_relay(
+            ack,
+            &events,
+            &Sink::Inbox(Default::default()),
+            &Supervisor::default(),
+            &Ledger::new(Cap::default()),
+        )
+        .await?;
+        assert!(offered.await?);
+        if let Conn::Local { from_guests, .. } = &mut link.conn {
+            from_guests.close();
+        }
+        let info = guest.mcp(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session_info","arguments":{}}}"#).await.context("missing session info")?;
+        let info: serde_json::Value = serde_json::from_str(&info)?;
+        let session: serde_json::Value = serde_json::from_str(
+            info["result"]["content"][0]["text"]
+                .as_str()
+                .context("missing session text")?,
+        )?;
+        assert_eq!(session["mode"], "read-only", "{then:?}: {session}");
         let before_take = (
             link.rights.mode_of(Some(&alex()), now),
             link.rights.mode_of(Some(&bo()), now),
@@ -514,7 +537,206 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
             (Mode::ReadOnly, Mode::ReadOnly),
             "package released with elevated rights for {then:?}"
         );
+        assert_eq!(link.handoff.after, Some(then));
+        assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::ReadOnly);
+        assert_eq!(link.rights.mode_of(Some(&bo()), now), Mode::ReadOnly);
+        link.on_event(
+            Event::SetMode(Mode::Auto),
+            &events,
+            &Sink::Inbox(Default::default()),
+            &Supervisor::default(),
+        )
+        .await?;
+        assert_eq!(
+            link.rights.share_mode(),
+            Mode::ReadOnly,
+            "lost take notice must keep raises blocked"
+        );
     }
+    Ok(())
+}
+
+async fn local_share() -> (Link, duet_relay::local::LocalGuest) {
+    let duet_relay::local::Opened {
+        session,
+        from_guests,
+    } = duet_relay::local::open(
+        Mode::Auto,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "claude",
+        View::Screen,
+    );
+    let guest = session.guest();
+    let link = test_link(
+        Mode::Auto,
+        Conn::Local {
+            session,
+            from_guests,
+            _hosted: Default::default(),
+        },
+    )
+    .await;
+    (link, guest)
+}
+
+#[tokio::test]
+async fn handoff_refuses_a_mode_request_approved_after_the_offer() -> anyhow::Result<()> {
+    let (mut link, guest) = local_share().await;
+    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    let sink = Sink::Inbox(Default::default());
+    let ledger = Ledger::new(Cap::default());
+    let (tx, rx) = mpsc::channel(8);
+    guest.mcp(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}"#).await;
+    let request = tokio::spawn(async move {
+        guest.mcp(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"request_mode","arguments":{"mode":"bypass"}}}"#).await
+    });
+    loop {
+        let message = link.conn.recv().await.context("missing mode request")?;
+        if matches!(message, RelayMessage::ModeRequest { .. }) {
+            link.on_relay(message, &tx, &sink, &supervisor, &ledger)
+                .await?;
+            break;
+        }
+    }
+    let question = questions.recv().await.context("no mode question")?;
+    let (kept, _reply) = oneshot::channel();
+    let offer = Event::Handoff(handoff::Ask::Offer {
+        guest: None,
+        package: Box::default(),
+        then: crate::handoff::Then::ReadOnly,
+        kept,
+    });
+    link.on_event(offer, &tx, &sink, &supervisor).await?;
+    assert!(question.reply.send(Answer::Once).is_ok());
+    let run = tokio::spawn(link.run(rx, tx.clone(), sink, supervisor, ledger));
+    let reply = request.await?.context("no mode reply")?;
+    crate::handoff::withdraw(&tx)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    tx.send(Event::Stop).await?;
+    run.await??;
+    let response: serde_json::Value = serde_json::from_str(&reply)?;
+    assert_eq!(response["result"]["isError"], true, "{response}");
+    assert!(reply.contains("Not allowed"), "{reply}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_take_queued_before_replacement_does_not_unlock_it() -> anyhow::Result<()> {
+    use crate::handoff::Then;
+    let (mut link, _guest) = local_share().await;
+    let (tx, mut rx) = mpsc::channel(8);
+    let sink = Sink::Inbox(Default::default());
+    let supervisor = Supervisor::default();
+    let ledger = Ledger::new(Cap::default());
+    for then in [Then::ReadOnly, Then::Stop] {
+        let (kept, reply) = oneshot::channel();
+        let offer = Event::Handoff(handoff::Ask::Offer {
+            guest: None,
+            package: Box::default(),
+            then,
+            kept,
+        });
+        link.on_event(offer, &tx, &sink, &supervisor).await?;
+        if then == Then::Stop {
+            let earlier = RelayMessage::HandoffTaken { guest: bo() };
+            link.on_relay(earlier, &tx, &sink, &supervisor, &ledger)
+                .await?;
+        }
+        let ack = link.conn.recv().await.context("missing offer reply")?;
+        link.on_relay(ack, &tx, &sink, &supervisor, &ledger).await?;
+        assert!(reply.await?);
+    }
+    assert!(rx.try_recv().is_err(), "previous take stopped the share");
+    link.on_event(Event::CycleMode, &tx, &sink, &supervisor)
+        .await?;
+    assert_eq!(link.rights.share_mode(), Mode::ReadOnly);
+    assert_eq!(link.handoff.after, Some(Then::Stop));
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_blocks_raises_until_withdrawn() -> anyhow::Result<()> {
+    let (mut link, guest) = local_share().await;
+    let (events, _rx) = mpsc::channel(8);
+    let sink = Sink::Inbox(Default::default());
+    let supervisor = Supervisor::default();
+    let (kept, reply) = oneshot::channel();
+    let offer = Event::Handoff(handoff::Ask::Offer {
+        guest: None,
+        package: Box::default(),
+        then: crate::handoff::Then::ReadOnly,
+        kept,
+    });
+    link.on_event(offer, &events, &sink, &supervisor).await?;
+    let ledger = Ledger::new(Cap::default());
+    let ack = link.conn.recv().await.context("missing offer reply")?;
+    link.on_relay(ack, &events, &sink, &supervisor, &ledger)
+        .await?;
+    assert!(reply.await?);
+    for event in [
+        Event::CycleMode,
+        Event::SetMode(Mode::Bypass),
+        Event::GuestMode {
+            guest: "g1".into(),
+            who: "Alex".into(),
+            mode: Some(Mode::Auto),
+            lasting: None,
+        },
+    ] {
+        link.on_event(event, &events, &sink, &supervisor).await?;
+        assert_eq!(
+            link.rights.share_mode(),
+            Mode::ReadOnly,
+            "offer still takeable"
+        );
+        assert_eq!(
+            link.rights.mode_of(Some(&alex()), Instant::now()),
+            Mode::ReadOnly
+        );
+    }
+    // A retry supersedes the first withdrawal. Its reply must not unlock us.
+    let (first, _old) = oneshot::channel();
+    link.on_event(
+        Event::Handoff(handoff::Ask::Withdraw(first)),
+        &events,
+        &sink,
+        &supervisor,
+    )
+    .await?;
+    let (reply, withdrawn) = oneshot::channel();
+    link.on_event(
+        Event::Handoff(handoff::Ask::Withdraw(reply)),
+        &events,
+        &sink,
+        &supervisor,
+    )
+    .await?;
+    let stale = link
+        .conn
+        .recv()
+        .await
+        .context("missing first withdrawal reply")?;
+    link.on_relay(stale, &events, &sink, &supervisor, &ledger)
+        .await?;
+    // Even a successful send says nothing about support on an older relay.
+    link.on_event(Event::SetMode(Mode::Auto), &events, &sink, &supervisor)
+        .await?;
+    assert_eq!(link.rights.share_mode(), Mode::ReadOnly);
+    let ack = link.conn.recv().await.context("missing withdrawal reply")?;
+    link.on_relay(ack, &events, &sink, &supervisor, &ledger)
+        .await?;
+    withdrawn.await?;
+    assert_eq!(link.rights.share_mode(), Mode::ReadOnly);
+    guest.mcp(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}"#).await;
+    let reply = guest.mcp(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"take_handoff","arguments":{}}}"#).await.context("missing take result")?;
+    let taken: serde_json::Value = serde_json::from_str(&reply)?;
+    assert_eq!(taken["result"]["isError"], true, "{taken}");
+    link.on_event(Event::SetMode(Mode::Auto), &events, &sink, &supervisor)
+        .await?;
+    assert_eq!(link.rights.share_mode(), Mode::Auto);
     Ok(())
 }
 

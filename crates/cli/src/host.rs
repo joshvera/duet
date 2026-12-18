@@ -119,6 +119,12 @@ pub(crate) enum Event {
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
+    /// Apply a guest's approved request and reply in the same link turn.
+    ApprovedMode {
+        request_id: u64,
+        guest: Option<Guest>,
+        mode: Mode,
+    },
     /// The share's bypass `lease` ran out: back to the mode before it,
     /// unless that bypass already ended or was chosen again since.
     LeaseEnd {
@@ -403,6 +409,9 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        if self.refuses_raise(mode, supervisor).await {
+            return Ok(());
+        }
         self.pairing = None;
         let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
@@ -486,6 +495,32 @@ impl Link {
                 self.set_mode(next, events_tx, supervisor).await?;
             },
             Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
+            Event::ApprovedMode {
+                request_id,
+                guest,
+                mode,
+            } => {
+                if let Some(guest) = &guest {
+                    self.guest_mode(
+                        guest.id.clone(),
+                        guests::who(Some(guest)),
+                        Some(mode),
+                        (mode == Mode::Bypass).then_some(BYPASS_LEASE),
+                        events_tx,
+                        supervisor,
+                    )
+                    .await?;
+                } else {
+                    self.set_mode(mode, events_tx, supervisor).await?;
+                }
+                // An offer may have arrived while the question was open.
+                let outcome = if self.rights.mode_of(guest.as_ref(), crate::clock::now()) == mode {
+                    Outcome::Done
+                } else {
+                    Outcome::NotAllowed
+                };
+                self.done(request_id, outcome, supervisor).await?;
+            },
             Event::LeaseEnd { lease } => self.lease_end(lease, supervisor).await?,
             Event::GuestMode {
                 guest,
@@ -493,7 +528,6 @@ impl Link {
                 mode,
                 lasting,
             } => {
-                self.pairing = None;
                 self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
                     .await?
             },
@@ -656,6 +690,9 @@ impl Link {
                 if mode <= current {
                     return self.done(request_id, Outcome::Done, supervisor).await;
                 }
+                if self.refuses_raise(mode, supervisor).await {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 let answer = supervisor.ask(&Asked {
                     who: guests::who(guest.as_ref()),
                     request: Request::Mode(mode),
@@ -670,23 +707,11 @@ impl Link {
                     };
                     match unless_kicked(answer, &kicked, guest.as_ref()) {
                         Answer::Once => {
-                            // A yes gives the mode to the guest who asked,
-                            // not to every guest; bypass is time-boxed.
-                            let grant = match guest {
-                                Some(guest) => Event::GuestMode {
-                                    who: guests::who(Some(&guest)),
-                                    guest: guest.id,
-                                    mode: Some(mode),
-                                    lasting: (mode == Mode::Bypass).then_some(BYPASS_LEASE),
-                                },
-                                None => Event::SetMode(mode),
-                            };
-                            let _ = events_tx.send(grant).await;
                             let _ = events_tx
-                                .send(Event::Done {
+                                .send(Event::ApprovedMode {
                                     request_id,
-                                    outcome: Outcome::Done,
-                                    delivery: Delivery::Session,
+                                    guest,
+                                    mode,
                                 })
                                 .await;
                         },
@@ -773,6 +798,9 @@ impl Link {
                 }
             },
             RelayMessage::HandoffOffered { kept } => self.handoff_offered(kept, supervisor).await,
+            RelayMessage::HandoffWithdrawn { request_id } => {
+                self.withdrawn(request_id, supervisor).await
+            },
             RelayMessage::HandoffTaken { guest } => self.took(guest, events_tx, supervisor).await?,
             RelayMessage::Code {
                 request_id,

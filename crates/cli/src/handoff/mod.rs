@@ -47,6 +47,25 @@ pub(crate) struct Args {
     then: Option<Then>,
 }
 
+pub(crate) const RAISE_REFUSED: &str = "Guests must stay read-only while a handoff is outstanding. \
+    Withdraw it with /duet withdraw or share_handoff_withdraw before raising rights.";
+
+pub(crate) async fn withdraw(events: &mpsc::Sender<Event>) -> Result<String, String> {
+    let (reply, mut withdrawn) = oneshot::channel();
+    events
+        .send(Event::Handoff(Ask::Withdraw(reply)))
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    // An old relay answers the list but ignores the withdrawal.
+    guests::applied(events).await?;
+    withdrawn.try_recv().map_err(|_| {
+        "Withdrawal unconfirmed. The package may still be available. Retry or stop the share \
+         and update the relay before raising rights."
+            .to_owned()
+    })?;
+    Ok("Handoff withdrawn. Guest rights are unchanged. A guest may already have a copy.".into())
+}
+
 /// Build the handoff, ask the person, and offer it. `label` is what the
 /// share shows; the answer is for the agent.
 pub(crate) async fn offer(
@@ -135,9 +154,11 @@ pub(crate) async fn offer(
     guests::applied(events).await?;
     match offered.try_recv() {
         Ok(true) => Ok(report(&package, &who, then, &summary)),
-        Ok(false) => {
-            Err("Not handed off: the relay refused the package as over its limits. Guests remain read-only.".into())
-        },
+        Ok(false) => Err(
+            "Not handed off: the relay refused the package as over its limits. Guests remain \
+             read-only."
+                .into(),
+        ),
         Err(_) => Err(
             "Not handed off: the relay did not take the offer; it predates handoffs and needs \
              an update. Guests remain read-only."
@@ -255,8 +276,9 @@ fn report(package: &Package, who: &str, then: Then, summary: &str) -> String {
     }
     let _ = write!(
         out,
-        "It waits at the relay until the guest calls take_handoff; guests waiting on the \
-         session are woken. {}. Tell the user so. Check `share_audit` for the take.",
+        "Guests are now read-only. The offer stays available until taken with `take_handoff` \
+         or withdrawn with `share_handoff_withdraw`. Guests waiting on the session are woken. \
+         {}. Tell the user so. Check `share_audit` for the take.",
         match then {
             Then::ReadOnly => "The share stays open to follow along",
             Then::Stop => "The share stops when the host hears of the take",
@@ -344,6 +366,22 @@ mod tests {
             "{counted}"
         );
         assert!(question(&Supervisor::default(), "x", &package, Then::ReadOnly).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_guest_list_alone_does_not_confirm_withdrawal() {
+        let (events, mut requests) = mpsc::channel(2);
+        let old_relay = async {
+            let Some(Event::Handoff(Ask::Withdraw(_pending))) = requests.recv().await else {
+                panic!("expected withdrawal");
+            };
+            let Some(Event::ListGuests(reply)) = requests.recv().await else {
+                panic!("expected guest list");
+            };
+            let _ = reply.send(Vec::new());
+        };
+        let (result, ()) = tokio::join!(withdraw(&events), old_relay);
+        assert!(result.is_err_and(|message| message.contains("unconfirmed")));
     }
 
     #[test]

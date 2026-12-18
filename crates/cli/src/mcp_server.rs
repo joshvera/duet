@@ -525,6 +525,15 @@ async fn call(
             }
             .into())
         },
+        "share_handoff_withdraw" => {
+            let Some(share) = active.as_ref() else {
+                return error_result("Not shared.".into());
+            };
+            match handoff::withdraw(&share.events).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_handoff" => {
             let Some(share) = active.as_ref() else {
                 return error_result("Not shared: share first, then hand off to a guest.".into());

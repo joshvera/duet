@@ -128,6 +128,11 @@ pub enum HostMessage {
         guest: Option<String>,
         package: Box<Package>,
     },
+    /// Drop the stored package. Older relays ignore this, so the host
+    /// waits for a matching HandoffWithdrawn before allowing raises.
+    HandoffWithdraw {
+        request_id: u64,
+    },
     /// Whether guests may read the repository's code. Sent after
     /// [`HostMessage::Open`]; until then, and from older hosts, it is off.
     SetCode {
@@ -341,6 +346,10 @@ pub enum RelayMessage {
     /// hears nothing knows the relay predates handoffs.
     HandoffOffered {
         kept: bool,
+    },
+    /// No package remains, even if the guest already took a copy.
+    HandoffWithdrawn {
+        request_id: u64,
     },
     /// A guest took the host's handoff. Hosts that predate it ignore it.
     HandoffTaken {

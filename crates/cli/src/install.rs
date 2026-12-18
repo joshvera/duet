@@ -145,7 +145,7 @@ pub(crate) fn slash_command(harness: Harness) -> anyhow::Result<(PathBuf, String
     let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
     let markdown = |hint: bool| {
         let hint = if hint {
-            "argument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] [--record] | join <invite> | leave | status | stop | inbox | guests | kick <name> | lock | audit | room [text] | handoff [guest] [note]\n"
+            "argument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] [--record] | join <invite> | leave | status | stop | inbox | guests | kick <name> | lock | audit | room [text] | handoff [guest] [note] | withdraw\n"
         } else {
             ""
         };
@@ -199,7 +199,7 @@ fn codex_prompt() -> anyhow::Result<(PathBuf, String)> {
         format!(
             "---\ndescription: {}\nargument-hint: share [read-only|ask|auto|bypass] [minutes] [code:off|ask] [--record] | \
              join <invite> | leave | status | stop | inbox | guests | kick <name> | lock | audit | room [text] | handoff \
-             [guest] [note]\n---\n\n{}",
+             [guest] [note] | withdraw\n---\n\n{}",
             catalog::COMMAND_DESCRIPTION,
             catalog::command_body(DuetCommand::Slash, "$ARGUMENTS")
         ),

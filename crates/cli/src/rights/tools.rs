@@ -25,6 +25,9 @@ use crate::{
     usage::Ledger,
 };
 
+const MODE_NOT_APPLIED: &str = "Mode did not change as requested. Check for an outstanding \
+    handoff and use /duet withdraw to remove it.";
+
 /// The longest a guest keeps bypass of its own, in minutes.
 const MAX_BYPASS_MINUTES: u64 = 60;
 
@@ -122,6 +125,11 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
         },
     )
     .await?;
+    if mode.is_some_and(|requested| {
+        requested != share.rights.mode_of(Some(&guest), crate::clock::now())
+    }) {
+        return Err(MODE_NOT_APPLIED.into());
+    }
     Ok(match (mode, lasting) {
         (Some(mode), Some(lasting)) => format!(
             "{} ({}) now has mode {mode} for {} min, then goes back to {then}.",
@@ -192,6 +200,9 @@ async fn share_mode(share: &Share<'_>, mode: Mode) -> Result<String, String> {
         .await?;
     }
     send(share, Event::SetMode(mode)).await?;
+    if share.rights.share_mode() != mode {
+        return Err(MODE_NOT_APPLIED.into());
+    }
     Ok(format!(
         "New guests, and guests without a mode of their own, are now in mode {mode}.{}",
         if mode == Mode::Bypass {
@@ -390,8 +401,10 @@ mod tests {
     /// A share whose link is this test: it answers guest lists with
     /// `guests` and records every other event.
     fn fake_share(
+        rights: &Rights,
         guests: Vec<GuestStatus>,
     ) -> (mpsc::Sender<Event>, mpsc::UnboundedReceiver<Event>) {
+        let rights = rights.clone();
         let (events, mut incoming) = mpsc::channel::<Event>(8);
         let (seen_tx, seen) = mpsc::unbounded_channel();
         tokio::spawn(async move {
@@ -401,6 +414,20 @@ mod tests {
                         let _ = reply.send(guests.clone());
                     },
                     other => {
+                        match &other {
+                            Event::SetMode(mode) => {
+                                rights.set_share_mode(*mode, crate::clock::now());
+                            },
+                            Event::GuestMode {
+                                guest,
+                                mode: Some(mode),
+                                lasting,
+                                ..
+                            } => {
+                                rights.grant(guest, *mode, *lasting, crate::clock::now());
+                            },
+                            _ => {},
+                        }
                         let _ = seen_tx.send(other);
                     },
                 }
@@ -439,7 +466,7 @@ mod tests {
         let rights = Rights::new(Mode::ReadOnly);
         rights.set_share_mode(Mode::Bypass, Instant::now());
         assert_eq!(rights.lasting_share_mode(), Mode::ReadOnly);
-        let (events, mut seen) = fake_share(vec![]);
+        let (events, mut seen) = fake_share(&rights, vec![]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -469,7 +496,7 @@ mod tests {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::ReadOnly);
         rights.set_share_mode(Mode::Bypass, crate::clock::now());
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -498,7 +525,7 @@ mod tests {
         let (surface, mut asked, _notes, _live) = live_channel();
         let supervisor = Supervisor::new(vec![surface]);
         let rights = Rights::new(Mode::ReadOnly);
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -547,7 +574,7 @@ mod tests {
     async fn fewer_rights_never_ask_and_nobody_means_no() -> anyhow::Result<()> {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::Auto);
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -610,7 +637,7 @@ mod tests {
     async fn a_time_box_cannot_lift_a_restriction_unasked() -> anyhow::Result<()> {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::Auto);
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -639,7 +666,7 @@ mod tests {
     async fn renewing_a_mode_above_the_share_asks() {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::Ask);
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -670,7 +697,7 @@ mod tests {
         page.set_open(true);
         let supervisor = Supervisor::new(vec![std::sync::Arc::new(page)]);
         let rights = Rights::new(Mode::ReadOnly);
-        let (events, mut seen) = fake_share(vec![alex()]);
+        let (events, mut seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -727,7 +754,7 @@ mod tests {
         let rights = Rights::new(Mode::ReadOnly);
         let mut status = alex();
         status.guest.role = Role::Reviewer;
-        let (events, mut seen) = fake_share(vec![status.clone()]);
+        let (events, mut seen) = fake_share(&rights, vec![status.clone()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -757,7 +784,7 @@ mod tests {
     async fn the_agent_cannot_unmute_or_reopen_the_room_unasked() -> anyhow::Result<()> {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::ReadOnly);
-        let (events, _seen) = fake_share(vec![alex()]);
+        let (events, _seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,
@@ -809,7 +836,7 @@ mod tests {
     async fn the_agent_cannot_unlock_the_share_unasked() {
         let supervisor = Supervisor::default();
         let rights = Rights::new(Mode::ReadOnly);
-        let (events, _seen) = fake_share(vec![alex()]);
+        let (events, _seen) = fake_share(&rights, vec![alex()]);
         let share = Share {
             events: &events,
             rights: &rights,

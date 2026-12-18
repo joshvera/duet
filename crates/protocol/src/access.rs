@@ -35,6 +35,12 @@ impl Mode {
         }
     }
 
+    /// Whether this mode is permitted while a handoff is outstanding.
+    #[must_use]
+    pub fn allowed_during_handoff(self) -> bool {
+        self == Self::ReadOnly
+    }
+
     /// The next mode, for cycling with one key like Shift-Tab.
     #[must_use]
     pub fn next(self) -> Self {

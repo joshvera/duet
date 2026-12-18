@@ -128,6 +128,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        self.pairing = None;
         let Some(mode) = mode else {
             self.rights.clear(&guest);
             self.conn
@@ -141,6 +142,9 @@ impl Link {
             .await;
             return Ok(());
         };
+        if self.refuses_raise(mode, supervisor).await {
+            return Ok(());
+        }
         let now = crate::clock::now();
         let lease = self.rights.grant(&guest, mode, lasting, now);
         self.conn
