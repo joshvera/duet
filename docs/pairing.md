@@ -24,6 +24,12 @@ read-only without asking again. Ending the recorded share, changing
 mode, kicking the guest or losing that connection withdraws the
 question. Revoking the invite closes all its tunnels.
 
+Invite masking is best effort. An agent running as your OS user can read
+the private file and send the secret in base64, hex or reversed. Reserve
+auto for guests you trust. If an invite may have leaked, revoke it
+immediately with `/duet revoke alice` (using its name or id). Issue a
+fresh invite for anyone who still needs access.
+
 ## Motivation
 
 When Alice needs Bob's running agent, Bob wants to see her suggestions

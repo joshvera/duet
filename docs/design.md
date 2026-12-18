@@ -1420,10 +1420,12 @@ visibility rule still holds for everything they let through.
 
 ### Who may give more
 
-Issuing a Sheprd invite requires a local yes. Revocation needs no
-approval. Only a local display receives the private file path for a
-Sheprd invite. MCP replies omit both the link and its path. ACP users
-can read the local note with `/duet status`.
+MCP checks for a private local display before opening a Sheprd share.
+Issuing another invite requires a local display and a local yes.
+Revocation needs no approval. Only a local display receives the private
+file path. MCP replies omit both the link and its path. ACP users can read
+the latest private note with `/duet status` even after guest activity
+fills the ordinary note history.
 
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,
@@ -2165,18 +2167,24 @@ sequenceDiagram
   the exact unique host handle for management. The escaped display label
   and guest-supplied names never authenticate a connection. A share
   issues at most 16 invites, counting revoked ones. Ids are reserved.
-  The host masks every issued fragment, including revoked ones, in
-  screen output, conversation snapshots and recordings. The same
-  eight-character threshold and chunk limits apply as for reviewers.
+  Masking is best effort. The host checks screen output, conversation
+  snapshots and recordings for issued tokens, including revoked ones.
+  It refuses matching host room posts and handoffs, including notes and
+  raw Git patches. The same eight-character threshold and chunk limits
+  apply as for reviewers. An agent running as the same OS user can read
+  the file and send the secret in base64, hex or reversed. Grant auto
+  only to trusted guests and revoke any invite that may have leaked.
 - **Revocation** with `/duet revoke NAME` or `share_revoke { invite }`
   accepts the host handle or invite id. The host invalidates admission
   under the session lock, removes all matching guests, cancels their
   tunnels and withdraws pending duet approvals. Each listener replaces
   its dial key list, including after reconnect. Issuance waits up to five
-  seconds for a listener to confirm the new key. An unconfirmed invite
-  can still become reachable and may be revoked by id. While a relay catches up
-  the host already refuses the handshake. Data already delivered and
-  prompts already submitted to an external Sheprd chat cannot be recalled.
+  seconds for a listener to confirm the new key before showing the path.
+  On timeout the host revokes the invite and deletes its file. The revoke
+  reply reports local tunnel closure and relay acknowledgment separately.
+  While a relay catches up the host already refuses the handshake.
+  The host cannot recall data already delivered or prompts already
+  submitted to an external Sheprd chat.
 - **From the secret** (SHA-256 with a purpose label): the guest's relay
   dial key and its static tunnel key. The host names every live dial key on
   each relay. Other dialers hear `offline`. The Noise handshake must
