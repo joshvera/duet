@@ -1089,7 +1089,9 @@ client's dialog can ask one (in the shared session, like a mode request).
   a replacement offer's reply belongs to the previous offer.
   On `HandoffTaken`, the host notes the take and reapplies read-only
   (default) or ends the share (`then: stop`).
-  A full queue can lose that notice, leaving the share open and raises blocked.
+  Once the host receives a stop-on-take notice it refuses raises and exits
+  before processing another event, even if its event queue is full.
+  The relay can still lose the notice, leaving the share open and raises blocked.
 - **Withdrawal** (`share_handoff_withdraw`, `/duet withdraw`) sends
   `HandoffWithdraw { request_id }`. Under the session lock the relay drops
   the package (including any copy retained for retries), returns its memory

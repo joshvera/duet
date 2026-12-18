@@ -31,6 +31,8 @@ pub(crate) struct State {
     pub(super) conversation: String,
     /// What to do once the offered handoff is taken.
     pub(super) after: Option<Then>,
+    /// A stop on take must precede every queued event, even on a full queue.
+    pub(super) stopping: bool,
     /// Waits for the relay to say it kept the handoff.
     offered: Option<oneshot::Sender<bool>>,
     /// A take queued before the offer reply belongs to the previous offer.
@@ -41,7 +43,8 @@ pub(crate) struct State {
 
 impl Link {
     pub(super) async fn refuses_raise(&mut self, mode: Mode, supervisor: &Supervisor) -> bool {
-        if self.handoff.after.is_none() || mode.allowed_during_handoff() {
+        if (!self.handoff.stopping && self.handoff.after.is_none()) || mode.allowed_during_handoff()
+        {
             return false;
         }
         self.note(crate::handoff::RAISE_REFUSED, supervisor).await;
@@ -153,7 +156,7 @@ impl Link {
                 self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
             },
             Some(Then::Stop) => {
-                let _ = events_tx.try_send(Event::Stop);
+                self.handoff.stopping = true;
             },
             None => {},
         }

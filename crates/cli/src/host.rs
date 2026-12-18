@@ -351,7 +351,7 @@ impl Link {
         // What changed before this link subscribed is told now, not at the
         // next change.
         self.report_usage(ledger, supervisor).await?;
-        loop {
+        while !self.handoff.stopping {
             tokio::select! {
                 changed = usage.changed() => {
                     if changed.is_ok() {
