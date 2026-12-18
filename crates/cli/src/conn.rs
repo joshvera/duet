@@ -12,12 +12,12 @@ use crate::{e2e::Hosted, host::Socket};
 
 pub(crate) enum Conn {
     Relay(Box<Socket>),
-    /// The session's guest MCP runs here; `_hosted` listens for guests and
+    /// The session's guest MCP runs here; `hosted` listens for guests and
     /// stops with it.
     Local {
         session: LocalSession,
         from_guests: mpsc::Receiver<RelayMessage>,
-        _hosted: Hosted,
+        hosted: Hosted,
     },
     /// A connection that fails every send, or never finishes one, for
     /// tests of how a link ends.

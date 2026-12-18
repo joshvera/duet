@@ -17,6 +17,7 @@ use super::lines::read_line;
 const IN_FLIGHT: usize = 8;
 
 /// Serve `session` over `io` until the guest leaves or the share expires.
+#[cfg(test)]
 pub(crate) async fn serve<S>(io: S, session: LocalSession)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
@@ -24,6 +25,16 @@ where
     // This tunnel is one guest: it joins on `initialize`, and leaves when
     // the tunnel and its calls are gone.
     let guest = session.guest();
+    connection(io, session, guest).await
+}
+
+pub(super) async fn connection<S>(
+    io: S,
+    session: LocalSession,
+    guest: duet_relay::local::LocalGuest,
+) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     let (read, mut write) = tokio::io::split(io);
     let mut reader = BufReader::new(read);
     let (replies_tx, mut replies) = mpsc::channel::<String>(IN_FLIGHT);
