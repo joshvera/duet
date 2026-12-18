@@ -150,13 +150,17 @@ async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Res
     let (mut link, _guest) = local_pair().await?;
     let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
-    let (tx, _rx) = mpsc::channel(8);
+    let (tx, mut rx) = mpsc::channel(8);
     let (reply, result) = oneshot::channel();
     link.invite_control(
         invites::Control::Issue("Bob".into(), Mode::ReadOnly, reply),
         &tx,
         &supervisor,
     );
+    let Some(Event::Invite(completion)) = rx.recv().await else {
+        bail!("no publication result")
+    };
+    link.invite_control(completion, &tx, &supervisor);
     result.await?.map_err(anyhow::Error::msg)?;
     let Conn::Local { hosted, .. } = &link.conn else {
         bail!("expected local")
@@ -259,5 +263,92 @@ async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
         .await?;
         assert_eq!(result.try_recv(), Ok(false), "unsafe offer left the host");
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn issuance_timeout_removes_file_without_notifying() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let Conn::Local { hosted, .. } = &mut link.conn else {
+        bail!("expected local")
+    };
+    let (_listener, state) = watch::channel(None);
+    hosted.add_listener(state);
+    let (reply, mut result) = oneshot::channel();
+    link.invite_control(
+        invites::Control::Issue("Bob".into(), Mode::ReadOnly, reply),
+        &tx,
+        &supervisor,
+    );
+    let Conn::Local { hosted, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    let path = hosted
+        .files
+        .values()
+        .next()
+        .context("file")?
+        .path()
+        .to_owned();
+    assert!(path.exists());
+    let outcome = loop {
+        tokio::select! {
+            result = &mut result => break result?,
+            Some(Event::Invite(command)) = rx.recv() => link.invite_control(command, &tx, &supervisor),
+        }
+    };
+    assert!(outcome.is_err());
+    assert!(notes.try_recv().is_err(), "announced before confirmation");
+    assert!(!path.exists(), "unconfirmed invite file survived");
+    let Conn::Local { hosted, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    assert!(!hosted.by_identity("i2").context("invite")?.live());
+    Ok(())
+}
+
+#[tokio::test]
+async fn issuance_checks_display_before_approval() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let (local, mut questions, notes, _live) = crate::surface::tests::live_channel();
+    drop(notes);
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, _rx) = mpsc::channel(8);
+    let (reply, result) = oneshot::channel();
+    link.invite_control(invites::Control::Ask("Bob".into(), reply), &tx, &supervisor);
+    tokio::select! {
+        answer = result => assert!(answer?.unwrap_err().contains("display")),
+        _ = questions.recv() => panic!("asked without a private display"),
+    }
+    let Conn::Local { hosted, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    assert_eq!(hosted.issue("Bob".into())?.0.to_string(), "i2");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn issuance_revocation_distinguishes_disconnected_relays() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let Conn::Local { hosted, .. } = &mut link.conn else {
+        bail!("expected local")
+    };
+    let (_listener, state) = watch::channel(None);
+    hosted.add_listener(state);
+    let (tx, _rx) = mpsc::channel(8);
+    let (reply, result) = oneshot::channel();
+    link.invite_control(
+        invites::Control::Revoke("i1".into(), reply),
+        &tx,
+        &Supervisor::default(),
+    );
+    let text = result.await?.map_err(anyhow::Error::msg)?;
+    assert!(
+        text.contains("locally") && text.contains("unconfirmed"),
+        "{text}"
+    );
     Ok(())
 }

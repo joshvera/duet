@@ -196,6 +196,9 @@ pub(crate) trait Surface: Send + Sync {
     /// share ending.
     fn show(&self, text: &str);
     /// Only local displays may opt in. Ordinary notes can reach MCP logs.
+    fn can_notify_privately(&self) -> bool {
+        false
+    }
     fn private_note(&self, _text: &str) -> bool {
         false
     }
@@ -262,6 +265,12 @@ impl Supervisor {
                 shows: all.shows || one.shows,
                 asks: all.asks || one.asks,
             })
+    }
+
+    pub(crate) fn can_notify_privately(&self) -> bool {
+        self.surfaces
+            .iter()
+            .any(|surface| surface.can_notify_privately())
     }
 
     pub(crate) fn private_note(&self, text: &str) -> bool {
@@ -425,6 +434,10 @@ impl Surface for ChannelSurface {
 
     fn show(&self, text: &str) {
         let _ = self.notes.try_send(Note::plain(text.to_owned()));
+    }
+
+    fn can_notify_privately(&self) -> bool {
+        self.reach().shows && !self.notes.is_closed() && self.notes.capacity() > 0
     }
 
     fn private_note(&self, text: &str) -> bool {

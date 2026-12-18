@@ -10,6 +10,7 @@ type Reply = oneshot::Sender<Result<String, String>>;
 pub(crate) enum Control {
     Ask(String, Reply),
     Issue(String, duet_protocol::Mode, Reply),
+    Published(InviteId, bool, Reply),
     Revoke(String, Reply),
 }
 
@@ -70,12 +71,20 @@ impl Link {
     ) {
         let Conn::Local { hosted, .. } = &mut self.conn else {
             let reply = match command {
-                Control::Ask(_, r) | Control::Issue(_, _, r) | Control::Revoke(_, r) => r,
+                Control::Ask(_, r)
+                | Control::Issue(_, _, r)
+                | Control::Published(_, _, r)
+                | Control::Revoke(_, r) => r,
             };
             let _ = reply.send(Err("Invites require a Sheprd share.".into()));
             return;
         };
         match command {
+            Control::Ask(_, reply) | Control::Issue(_, _, reply)
+                if !supervisor.can_notify_privately() =>
+            {
+                let _ = reply.send(Err(NO_DISPLAY.into()));
+            },
             Control::Ask(name, mut reply) => {
                 let Ok(permit) = hosted.approval.clone().try_acquire_owned() else {
                     let _ = reply.send(Err("Another invite is awaiting approval.".into()));
@@ -131,19 +140,12 @@ impl Link {
                             return Err(error);
                         },
                     };
-                    let text = match notify(supervisor, id, &file) {
-                        Ok(text) => text,
-                        Err(error) => {
-                            hosted.revoke(&id.to_string())?;
-                            return Err(error);
-                        },
-                    };
                     self.room.protect(secret.clone());
                     self.screen.add(secret);
                     hosted.files.insert(id, file);
-                    Ok((id, text))
+                    Ok(id)
                 });
-                let (id, text) = match issued {
+                let id = match issued {
                     Ok(value) => value,
                     Err(error) => {
                         let _ = reply.send(Err(error.to_string()));
@@ -151,16 +153,34 @@ impl Link {
                     },
                 };
                 let published = hosted.publication(id);
+                let events = events.clone();
                 tokio::spawn(async move {
-                    let result = if published.await {
-                        Ok(text)
-                    } else {
-                        Err(format!(
-                            "Invite {id} publication unconfirmed. Revoke it if no longer needed."
-                        ))
-                    };
-                    let _ = reply.send(result);
+                    let ready = published.await;
+                    let _ = events
+                        .send(Event::Invite(Control::Published(id, ready, reply)))
+                        .await;
                 });
+            },
+            Control::Published(id, ready, reply) => {
+                // A revoke can win while the listener is catching up.
+                let Some(file) = hosted.files.get(&id) else {
+                    let _ = reply.send(Err(format!("Invite {id} was revoked.")));
+                    return;
+                };
+                let result = if ready && !reply.is_closed() {
+                    notify(supervisor, id, file).map_err(|error| error.to_string())
+                } else {
+                    Err(format!("Invite {id} publication unconfirmed or cancelled."))
+                };
+                if let Err(reason) = result {
+                    let message = match self.revoke_invite(&id.to_string()) {
+                        Ok(_) => format!("{reason} Revoked locally."),
+                        Err(error) => format!("{reason} Revocation failed: {error}"),
+                    };
+                    let _ = reply.send(Err(message));
+                } else {
+                    let _ = reply.send(result);
+                }
             },
             Control::Revoke(query, reply) => {
                 let id = match self.revoke_invite(&query) {
@@ -173,9 +193,14 @@ impl Link {
                 if let Conn::Local { hosted, .. } = &self.conn {
                     let published = hosted.publication(id);
                     tokio::spawn(async move {
-                        let _ = published.await;
-                        let _ =
-                            reply.send(Ok(format!("Revoked invite {id} and closed its tunnels.")));
+                        let status = if published.await {
+                            "relays acknowledged"
+                        } else {
+                            "relay acknowledgment unconfirmed"
+                        };
+                        let _ = reply.send(Ok(format!(
+                            "Revoked invite {id}. Tunnels closed locally, {status}."
+                        )));
                     });
                 }
             },
@@ -204,13 +229,16 @@ impl Link {
     }
 }
 
+pub(crate) const NO_DISPLAY: &str =
+    "No local display for the invite. Open a duet approval pane and try again.";
+
 fn notify(supervisor: &Supervisor, id: InviteId, file: &OwnerFile) -> anyhow::Result<String> {
     anyhow::ensure!(
         supervisor.private_note(&format!(
             "Invite {id}: open {} privately and send the link.",
             file.path().display()
         )),
-        "No local display for the invite. Open a duet approval pane and try again."
+        "{NO_DISPLAY}"
     );
     Ok(format!("Invite {id} issued. The person was told locally."))
 }

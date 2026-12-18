@@ -69,6 +69,11 @@ pub(crate) struct Hosted {
 }
 
 impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn add_listener(&mut self, state: watch::Receiver<Published>) {
+        self.published.push(state);
+    }
+
     /// Issuance waits for one acknowledgment, including across reconnects.
     /// Revocation drains every connected listener. Other invites may change
     /// in the meantime, so compare only the affected key.
@@ -93,7 +98,9 @@ impl Hosted {
             let pending = listeners.into_iter().map(|mut rx| {
                 Box::pin(async move {
                     rx.wait_for(|state| {
-                        state.as_ref().is_some_and(|keys| keys.contains(&key)) == issuing
+                        state
+                            .as_ref()
+                            .is_some_and(|keys| keys.contains(&key) == issuing)
                     })
                     .await
                     .map(|_| ())
@@ -103,8 +110,10 @@ impl Hosted {
                 if issuing {
                     futures_util::future::select_ok(pending).await.is_ok() && record.invite.live()
                 } else {
-                    futures_util::future::join_all(pending).await;
-                    true
+                    futures_util::future::join_all(pending)
+                        .await
+                        .iter()
+                        .all(Result::is_ok)
                 }
             })
             .await
