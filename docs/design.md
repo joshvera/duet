@@ -1635,6 +1635,9 @@ waiting in Sheprd until the person decides. If a handoff offer or other
 mode change takes away the guest's right to send the pending prompt, duet
 stops waiting, denies the request, removes the charge and tells the person
 to deny it in Sheprd. Allowing it there still sends it to the agent.
+Duet only gives that warning for a send still awaiting a reply. If Sheprd
+has already refused, the guest gets the specific refusal even if rights
+changed. Lost rights also prevent fallback after `unsupported`.
 Once duet receives confirmation that Sheprd delivered the prompt, it
 reports `Done` and keeps the charge even if the guest has since lost access.
 

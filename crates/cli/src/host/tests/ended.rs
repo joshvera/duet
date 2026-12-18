@@ -175,7 +175,7 @@ async fn another_guests_downgrade_leaves_the_sheprd_prompt_open() -> anyhow::Res
 }
 
 #[tokio::test]
-async fn a_sheprd_reply_cannot_outlive_a_guest_lease_before_its_timer_runs() -> anyhow::Result<()> {
+async fn sheprd_refusal_survives_lease_expiry_before_the_timer_runs() -> anyhow::Result<()> {
     pending_in_sheprd(Change::Expired).await
 }
 
@@ -190,7 +190,7 @@ enum Change {
 
 async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     let (allow, decision) = std::sync::mpsc::channel();
-    // An expired lease overrides a non-delivery reply before the timer fires.
+    // Sheprd refuses after the lease expires but before its timer fires.
     let reply =
         matches!(change, Change::Expired).then_some(sheprd_chat_protocol::Rejection::NotReady);
     let (chat, commands) = crate::sheprd::fake_chat_after(reply, move || {
@@ -270,12 +270,21 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     let Some(Event::Done { outcome, .. }) = reported.recv().await else {
         bail!("no outcome");
     };
-    assert_eq!(outcome, Outcome::Denied);
     assert_eq!(ledger.budget(Some(&alex())).1.prompts, 0);
     if matches!(change, Change::Expired) {
-        assert!(notes.try_recv()?.text.contains("guest rights changed"));
+        let note = notes.try_recv()?.text;
+        assert_eq!(outcome, Outcome::NotReady, "{note}");
+        assert!(
+            note.contains("guest rights changed") && note.contains("not delivered"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("approval") && !note.contains("deny it there"),
+            "{note}"
+        );
         return Ok(());
     }
+    assert_eq!(outcome, Outcome::Denied);
     let mut told = Vec::new();
     while let Ok(note) = notes.try_recv() {
         told.push(note.text);

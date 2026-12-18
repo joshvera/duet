@@ -263,13 +263,12 @@ impl Route {
                 // A lease can expire before the link handles its timer,
                 // especially on waking from sleep. Sheprd has answered
                 // already, so do not claim its dialog is still open.
-                Ok(_) if self.live_decision(guest.as_ref(), &input) == Decision::Deny => {
+                Ok(reply) if self.live_decision(guest.as_ref(), &input) == Decision::Deny => {
                     self.supervisor.note(format!(
-                        "guest rights changed before Sheprd replied for {}; \
-                         an approval there still sends the prompt to the agent",
+                        "guest rights changed; {}'s prompt was not delivered",
                         asked.who
                     ));
-                    Some(Outcome::Denied)
+                    Some(reply.unwrap_or(Outcome::Denied))
                 },
                 Ok(outcome) => outcome,
             };
