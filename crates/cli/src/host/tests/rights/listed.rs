@@ -56,7 +56,12 @@ async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Re
         .context("missing invite")?
         .on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "private-laptop");
     let origin = invite.origin().context("missing node label")?.to_owned();
-    let guest = session.invited(invite);
+    let session = session.clone();
+    let replacement = hosted
+        .first()
+        .context("missing invite")?
+        .on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "private-laptop");
+    let guest = session.invited(invite.clone());
     guest.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"clientInfo":{"name":"codex"}}}"#).await;
     guest
         .mcp(br#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"session_info"}}"#)
@@ -68,7 +73,20 @@ async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Re
     ledger.set_measures(crate::usage::Measures::TOKENS_AND_COST);
     let (tx, rx) = mpsc::channel(8);
     let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
-    let supervisor = Supervisor::new(vec![local]);
+    // A channel with no private display still receives every broadcast.
+    let (public, _asked, mut broadcasts, live) = crate::surface::tests::live_channel();
+    live.store(false, std::sync::atomic::Ordering::Relaxed);
+    let supervisor = Supervisor::new(vec![local, public]);
+    let dir = crate::approve::private_dir()?;
+    let recorder = Recorder::create(
+        &Store::at(dir.clone()),
+        "test",
+        View::Screen,
+        TermSize { cols: 80, rows: 24 },
+    )
+    .await?;
+    let path = recorder.path().to_owned();
+    link.recorder = Some(recorder);
     let task = tokio::spawn(link.run(
         rx,
         tx.clone(),
@@ -96,23 +114,64 @@ async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Re
     )
     .await
     .map_err(anyhow::Error::msg)?;
-    let kicked = guests::kick(&tx, &rights, "g2")
+    session.replace_connection(&invite);
+    let next = session.invited(replacement);
+    next.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"clientInfo":{"name":"codex"}}}"#).await;
+    let kicked = guests::kick(&tx, &rights, "g3")
         .await
         .map_err(anyhow::Error::msg)?;
     tx.send(Event::Stop).await?;
     task.await??;
     let notes: Vec<_> = std::iter::from_fn(|| notes.try_recv().ok()).collect();
+    let public: Vec<_> = std::iter::from_fn(|| broadcasts.try_recv().ok()).collect();
+    let recorded = std::fs::read_to_string(path)?;
+    std::fs::remove_dir_all(dir)?;
+    let tag = origin
+        .split_whitespace()
+        .nth(1)
+        .context("missing node hash")?;
+    let clean = |text: &str| !text.contains("private-laptop") && !text.contains(tag);
+    for note in &public {
+        assert!(clean(&note.text), "public note: {}", note.text);
+    }
+    assert!(clean(&recorded), "{recorded}");
+    for event in [
+        "joined",
+        "replaced by a new pairing connection",
+        "now has mode",
+    ] {
+        assert!(
+            public
+                .iter()
+                .any(|n| n.text.contains("codex") && n.text.contains(event)),
+            "{event}"
+        );
+        assert!(
+            recorded
+                .lines()
+                .any(|line| line.contains("codex") && line.contains(event)),
+            "{recorded}"
+        );
+    }
+    let private: Vec<_> = notes
+        .iter()
+        .filter(|n| !clean(&n.text))
+        .map(|n| (n.from_guest, n.text.clone()))
+        .collect();
+    assert_eq!(
+        private,
+        ["g2", "g3"].map(|id| (true, format!("{id} joined from {origin}")))
+    );
     assert!(
         notes
             .iter()
-            .any(|note| note.from_guest && note.text.contains(&origin))
+            .filter(|n| clean(&n.text))
+            .map(|n| &n.text)
+            .eq(public.iter().map(|n| &n.text))
     );
     let report = audit.report();
     for text in [&guests, &report, &mode, &cap, &kicked] {
-        assert!(
-            !text.contains("private-laptop") && !text.contains(&origin),
-            "{text}"
-        );
+        assert!(clean(text), "{text}");
         assert!(text.contains("codex"), "{text}");
     }
     assert!(guests.contains("codex (codex, id g2)"), "{guests}");
