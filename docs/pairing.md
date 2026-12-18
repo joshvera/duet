@@ -258,9 +258,9 @@ spoofed packets sent to the LAN IP. Reject loopback, the host's own
 address and its stable node ID. Local processes and other OS users can
 otherwise connect to that address and pass whois as the host.
 
-Require a kernel tunnel. On the tested Mac, `check_interface=1` normally
-drops packets for the utun arriving on en0. Require the owned utun,
-the 100.64/10 route and IP_BOUND_IF even with `check_interface=0`.
+Require a kernel tunnel. On macOS require `check_interface=1`, which
+drops packets for the utun arriving on en0, and refuse when it is off.
+Also require the owned utun, the 100.64/10 route and IP_BOUND_IF.
 On Linux bind to tailscale0 where permitted and record any permission
 fallback to address-only binding. Verified ts-input rules add protection.
 With filtering off or unreadable, the same reply-path and invite checks

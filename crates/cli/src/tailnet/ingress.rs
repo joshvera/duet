@@ -88,9 +88,12 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str) -> Verdict {
     if !info.starts_with(&format!("{interface}:")) || !owns(info, ip) {
         return Refused("utun does not hold this node's IPv4");
     }
+    // Off, macOS accepts packets for the utun address that arrive on
+    // another interface (weak host), so a spoofed 100.x source could reach
+    // the listener. Refuse rather than lean on the reply path alone.
     let protection = match check.trim() {
         "1" => "check_interface on",
-        "0" => "check_interface off (reply-path only)",
+        "0" => return Refused("net.inet.ip.check_interface is off"),
         _ => return Refused("cannot verify net.inet.ip.check_interface"),
     };
     Verdict::Supported(Host {
@@ -301,11 +304,20 @@ mod tests {
 
     #[test]
     fn mac_host_supports_owned_prefix() {
-        for (value, reason) in [("1\n", "check_interface on"), ("0", "check_interface off")] {
-            let report = mac_host(LOCAL, ROUTES, INFO, value).to_string();
-            assert!(report.starts_with("supported (bind to utun9"), "{report}");
-            assert!(report.contains(reason) && report.contains("per-connection reply-path check"));
-        }
+        let report = mac_host(LOCAL, ROUTES, INFO, "1\n").to_string();
+        assert!(report.starts_with("supported (bind to utun9"), "{report}");
+        assert!(report.contains("check_interface on"), "{report}");
+        assert!(
+            report.contains("per-connection reply-path check"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn mac_host_refuses_when_check_interface_is_off() {
+        let report = mac_host(LOCAL, ROUTES, INFO, "0").to_string();
+        assert!(report.contains("check_interface is off"), "{report}");
+        assert!(matches!(mac_host(LOCAL, ROUTES, INFO, "0"), Refused(_)));
     }
 
     #[test]
