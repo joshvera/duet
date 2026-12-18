@@ -584,7 +584,7 @@ async fn local_share(mode: Mode) -> (Link, duet_relay::local::LocalGuest) {
 #[tokio::test]
 async fn handoff_refuses_a_mode_request_approved_after_the_offer() -> anyhow::Result<()> {
     let (mut link, guest) = local_share(Mode::Auto).await;
-    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let (surface, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![surface]);
     let sink = Sink::Inbox(Default::default());
     let ledger = Ledger::new(Cap::default());
@@ -621,6 +621,19 @@ async fn handoff_refuses_a_mode_request_approved_after_the_offer() -> anyhow::Re
     let response: serde_json::Value = serde_json::from_str(&reply)?;
     assert_eq!(response["result"]["isError"], true, "{response}");
     assert!(reply.contains("Not allowed"), "{reply}");
+    let told: Vec<_> = std::iter::from_fn(|| notes.try_recv().ok())
+        .map(|note| note.text)
+        .collect();
+    assert!(
+        told.iter().any(|note| note.contains("/duet withdraw")),
+        "{told:?}"
+    );
+    assert!(
+        told.iter().any(|note| note.contains("approved")
+            && note.contains("bypass")
+            && note.contains("codex")),
+        "{told:?}"
+    );
     Ok(())
 }
 

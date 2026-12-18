@@ -517,6 +517,14 @@ impl Link {
                 let outcome = if self.rights.mode_of(guest.as_ref(), crate::clock::now()) == mode {
                     Outcome::Done
                 } else {
+                    self.note(
+                        format!(
+                            "Refused {}'s approved request for mode {mode}.",
+                            guests::who(guest.as_ref())
+                        ),
+                        supervisor,
+                    )
+                    .await;
                     Outcome::NotAllowed
                 };
                 self.done(request_id, outcome, supervisor).await?;
