@@ -458,6 +458,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn node_origin_is_only_visible_to_the_host() -> Result<(), &'static str> {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let invite =
+            LocalInvite::new(InviteId(1), || Mode::Auto).on_node(&"nA".parse()?, "private-laptop");
+        let origin = invite.origin().ok_or("missing origin")?.to_owned();
+        let guest = session.invited(invite);
+        call(&guest, INIT).await;
+        let info = call(
+            &guest,
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_info"}}"#,
+        )
+        .await;
+        call(&guest, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"room_post","arguments":{"text":"hello"}}}"#).await;
+        let mut audits = 0;
+        while let Ok(message) = from_guests.try_recv() {
+            if let RelayMessage::Audit { entry } = message {
+                assert_eq!(entry.guest.ok_or("missing audit guest")?.client, origin);
+                audits += 1;
+            }
+        }
+        assert_eq!(audits, 3, "join and both tool calls");
+        let reader = session.guest();
+        call(&reader, INIT).await;
+        let room = call(&reader, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"room_read","arguments":{}}}"#).await;
+        assert!(room.to_string().contains("hello"), "{room}");
+        for reply in [room, info] {
+            let text = reply["result"]["content"][0]["text"]
+                .as_str()
+                .ok_or("missing tool response")?;
+            assert!(
+                text.contains("claude-code") && !text.contains("private-laptop"),
+                "{text}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn replacement_invalidates_only_the_old_connection_including_initialize()
     -> Result<(), &'static str> {
         let Opened {

@@ -95,6 +95,14 @@ struct Entry {
     usage: Option<GuestUsage>,
 }
 
+/// Authenticated node metadata belongs only on copies sent to the host.
+pub(crate) fn for_host(mut guest: Guest, invite: Option<&crate::local::LocalInvite>) -> Guest {
+    if let Some(origin) = invite.and_then(crate::local::LocalInvite::origin) {
+        guest.client = origin.to_owned();
+    }
+    guest
+}
+
 impl Entry {
     fn guest(&self) -> Guest {
         Guest {
@@ -316,7 +324,7 @@ impl Guests {
         self.entries
             .iter()
             .map(|entry| GuestStatus {
-                guest: entry.guest(),
+                guest: for_host(entry.guest(), entry.invite.as_ref()),
                 joined_secs: now.duration_since(entry.joined).as_secs(),
                 idle_secs: now.duration_since(entry.seen).as_secs(),
             })
@@ -467,9 +475,9 @@ mod tests {
             }
             changes
         };
-        admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None)?;
         assert_eq!(told(), [("g1".into(), GuestChange::Joined)]);
-        let busy = admit(&mut session, "codex", Role::Guest, Client::TUNNEL);
+        let busy = admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None);
         assert_eq!(busy.err(), Some(JoinError::Full), "g1 is not idle");
         assert_eq!(told(), []);
         let Some(entry) = session.guests.entries.first_mut() else {
@@ -479,7 +487,7 @@ mod tests {
             panic!("the clock started less than five minutes ago");
         };
         entry.seen = earlier;
-        let (g2, _, evicted) = admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        let (g2, _, evicted) = admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None)?;
         assert_eq!(
             (g2.id.as_str(), evicted.map(|g| g.id)),
             ("g2", Some("g1".into()))

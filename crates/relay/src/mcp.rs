@@ -133,6 +133,10 @@ pub(crate) async fn answer(
     let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
     // Code reads name a path: the audit keeps it, never what was read.
     let path = audited_path(tool, &call.params["arguments"]);
+    let audit_guest = tool_call.then(|| {
+        let invite = lock(session).guests.invite(&guest.id);
+        crate::guest::for_host(guest.clone(), invite.as_ref())
+    });
     let outcome = match call.method {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::offered(session, guest.role) })),
@@ -145,11 +149,11 @@ pub(crate) async fn answer(
         Err(_) => CallOutcome::Invalid,
     };
     let reply = reply_body(call.id, outcome).to_string();
-    if tool_call {
+    if let Some(audit_guest) = audit_guest {
         let sizes = (call.size, reply.len());
         lock(session)
             .audit
-            .call(guest, client, tool, audited, sizes, path);
+            .call(&audit_guest, client, tool, audited, sizes, path);
     }
     reply
 }
@@ -244,6 +248,7 @@ pub(crate) fn admit(
     client: &str,
     role: Role,
     from: Client,
+    invite: Option<crate::local::LocalInvite>,
 ) -> Result<Joined, JoinError> {
     let joined = session.guests.join(client, role);
     match &joined {
@@ -255,9 +260,13 @@ pub(crate) fn admit(
                     change: GuestChange::Left,
                 });
             }
-            session.audit.joined(guest, from);
+            let guest = crate::guest::for_host(guest.clone(), invite.as_ref());
+            if let Some(invite) = invite {
+                session.guests.bind(&guest.id, invite);
+            }
+            session.audit.joined(&guest, from);
             let _ = session.notify(RelayMessage::GuestChanged {
-                guest: guest.clone(),
+                guest,
                 change: GuestChange::Joined,
             });
         },
@@ -277,22 +286,13 @@ pub(crate) fn join_guest(
     params: &Value,
     invite: Option<crate::local::LocalInvite>,
 ) -> Result<Initialized, (Value, JoinError)> {
-    // Keep the authenticated origin visible even after set_name.
-    let client = invite
-        .as_ref()
-        .and_then(crate::local::LocalInvite::origin)
-        .or_else(|| params["clientInfo"]["name"].as_str())
-        .unwrap_or_default();
+    let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
     let joined = {
         let mut guard = lock(session);
         if invite.as_ref().is_some_and(|i| !i.live()) {
             Err(JoinError::Locked)
         } else {
-            let result = admit(&mut guard, client, role, from);
-            if let (Ok((guest, _, _)), Some(invite)) = (&result, invite) {
-                guard.guests.bind(&guest.id, invite);
-            }
-            result
+            admit(&mut guard, client, role, from, invite)
         }
     };
     match joined {

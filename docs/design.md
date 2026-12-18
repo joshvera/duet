@@ -2459,9 +2459,10 @@ Ordinary invites keep four concurrent tunnels and share limits across
 reconnects. Only the pairing preset's first tailnet invite replaces an
 existing connection. Replacement invalidates the old connection under
 the local session lock, removes its guest, cancels its tunnel and reports
-replacement to the host. The invite and its budget survive. Guest labels
+replacement to the host. The invite and its budget survive. Host guest lists
 and audit entries include the invite ID, eight hex digits of the stable
 ID hash and the node display name, clipped to the guest label limit.
+Guest-facing names and clients omit this origin, including in room posts.
 Only the full stable ID controls admission. There are no node-wide
 budgets, bans or owner/tag allow lists.
 
