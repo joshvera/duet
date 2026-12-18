@@ -99,7 +99,7 @@ pub struct LocalInvite {
     usage: Arc<watch::Sender<Option<GuestUsage>>>,
     revoked: Arc<watch::Sender<bool>>,
     replaced: Arc<watch::Sender<bool>>,
-    pub(crate) node: Option<String>,
+    node: Option<String>,
     mode: Arc<dyn Fn() -> Mode + Send + Sync>,
 }
 
@@ -147,12 +147,27 @@ impl LocalInvite {
     /// A connection has its own lifetime but shares the invite's rights,
     /// revocation, mute, usage and request bucket.
     #[must_use]
-    pub fn on_node(&self, display: String) -> Self {
+    pub fn on_node(&self, id: &duet_protocol::identity::StableNodeId, display: &str) -> Self {
+        use sha2::{Digest, Sha256};
+        // Keep the invite and a short disambiguator even on bounded displays.
+        // Only the full stable ID is used for admission.
+        let tag = hex::encode(Sha256::digest(id.to_string()));
+        let label = format!("{} {tag:.8} {display}", self.id);
         Self {
-            node: Some(format!("{} on {display}", self.id)),
+            node: Some(duet_protocol::guest::clean_guest_name(&label)),
             replaced: Arc::new(watch::Sender::new(false)),
             ..self.clone()
         }
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> Option<&str> {
+        self.node.as_deref()
+    }
+
+    #[must_use]
+    pub fn revoked(&self) -> bool {
+        *self.revoked.borrow()
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -443,21 +458,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replacement_invalidates_only_the_old_connection_including_initialize() {
+    async fn replacement_invalidates_only_the_old_connection_including_initialize()
+    -> Result<(), &'static str> {
         let Opened {
             session,
             mut from_guests,
         } = opened(Mode::ReadOnly, Duration::from_secs(60));
         let invite = LocalInvite::new(InviteId(1), || Mode::Auto);
-        let old = invite.on_node("laptop".into());
+        let node = "nA".parse()?;
+        let old = invite.on_node(&node, "laptop");
+        let long = "same-long-device-name-that-exceeds-the-limit";
+        assert_ne!(
+            invite.on_node(&node, long).origin(),
+            invite.on_node(&"nB".parse()?, long).origin()
+        );
         let guest = session.invited(old.clone());
         assert!(call(&guest, INIT).await.get("result").is_some());
         assert!(
             matches!(from_guests.recv().await, Some(RelayMessage::Audit {entry})
-            if entry.guest.as_ref().is_some_and(|g| g.client == "i1 on laptop"))
+            if entry.guest.as_ref().is_some_and(|g| g.client.starts_with("i1 ") && g.client.ends_with(" laptop")))
         );
         let _ = next(&mut from_guests).await;
         session.replace_connection(&old);
+        assert!(!old.live() && !old.revoked());
         assert!(matches!(
             next(&mut from_guests).await,
             Some(RelayMessage::GuestChanged {
@@ -467,10 +490,11 @@ mod tests {
         ));
         assert!(session.invite_of("g1").is_none());
         assert!(guest.mcp(INIT.as_bytes()).await.is_none());
-        let new = session.invited(invite.on_node("laptop".into()));
+        let new = session.invited(invite.on_node(&node, "laptop"));
         assert!(call(&new, INIT).await.get("result").is_some());
         session.revoke(&invite);
         assert!(new.mcp(INIT.as_bytes()).await.is_none());
+        Ok(())
     }
 
     #[tokio::test]

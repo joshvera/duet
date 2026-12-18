@@ -253,6 +253,11 @@ impl Route {
             // the prompt in its dialog, and a yes there still sends it to
             // the agent: duet stops waiting, counts and tells the guest
             // nothing more, and tells the person to deny it there.
+            let origin = self
+                .ended
+                .invite
+                .as_ref()
+                .and_then(|(invite, _)| invite.origin());
             let outcome = tokio::select! {
                 biased;
                 () = self.ended.over() => {
@@ -263,7 +268,7 @@ impl Route {
                     ));
                     Some(Outcome::Denied)
                 },
-                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => outcome,
+                outcome = guests::to_sheprd(chat, origin, guest.as_ref(), text, &self.kicked) => outcome,
             };
             if outcome != Some(Outcome::Done) {
                 self.ledger.withdraw(account.as_ref(), &input, text);

@@ -280,7 +280,7 @@ pub(crate) fn join_guest(
     // Keep the authenticated origin visible even after set_name.
     let client = invite
         .as_ref()
-        .and_then(|i| i.node.as_deref())
+        .and_then(crate::local::LocalInvite::origin)
         .or_else(|| params["clientInfo"]["name"].as_str())
         .unwrap_or_default();
     let joined = {
