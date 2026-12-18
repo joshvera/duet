@@ -94,6 +94,24 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// A response consumes its entry in resolve. Otherwise the caller timed
+/// out or withdrew the request, for example after a local pane answered.
+struct Pending<'a> {
+    peer: &'a Peer,
+    id: String,
+    dialog: bool,
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        let unanswered = locked(&self.peer.0.pending).remove(&self.id).is_some();
+        if unanswered && self.dialog {
+            self.peer
+                .notify("notifications/cancelled", json!({"requestId": self.id}));
+        }
+    }
+}
+
 impl Peer {
     /// A peer writing to `output`, and the receiver of incoming requests
     /// and notifications read from `input`. Both tasks end with the
@@ -167,20 +185,20 @@ impl Peer {
             "duet-{}",
             self.0.next_id.fetch_add(1, Ordering::Relaxed) + 1
         );
+        let permit = self.0.out.reserve().await.map_err(|_| PeerError::Closed)?;
         let (tx, rx) = oneshot::channel();
         locked(&self.0.pending).insert(id.clone(), tx);
-        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if self.0.out.send(message).await.is_err() {
-            locked(&self.0.pending).remove(&id);
-            return Err(PeerError::Closed);
-        }
-        let reply = match tokio::time::timeout(timeout, rx).await {
+        permit.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let _pending = Pending {
+            peer: self,
+            id,
+            dialog: method == "elicitation/create",
+        };
+        match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
             Ok(Err(_)) => Err(PeerError::Closed),
             Err(_) => Err(PeerError::Timeout),
-        };
-        locked(&self.0.pending).remove(&id);
-        reply
+        }
     }
 
     /// Hand a response to the request waiting for it. `false` when the
@@ -366,7 +384,10 @@ pub(crate) mod tests {
             .request("elicitation/create", json!({}), Duration::from_millis(20))
             .await;
         assert_eq!(waited, Err(PeerError::Timeout));
-        let _ = client.next().await?;
+        let expired = client.next().await?;
+        let cancelled = client.next().await?;
+        assert_eq!(cancelled["method"], "notifications/cancelled");
+        assert_eq!(cancelled["params"]["requestId"], expired["id"]);
         let asking = tokio::spawn({
             let peer = peer.clone();
             async move { peer.request("x", json!({}), Duration::from_secs(5)).await }

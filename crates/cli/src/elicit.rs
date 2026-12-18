@@ -233,9 +233,8 @@ fn after(request: &Request, inbox: bool, command: DuetCommand) -> (&'static str,
                 .into(),
         ),
         Request::Grant { .. } => (
-            "Give guests this",
-            "Your agent asks, but a guest may have asked it to: say yes only if you want it."
-                .into(),
+            "Allow this change",
+            "A guest may have suggested this. Say yes only if you want this change.".into(),
         ),
         Request::Input(_) if inbox => (
             "Put it in duet's inbox",
@@ -465,6 +464,26 @@ mod tests {
         let message = request["params"]["message"].as_str().unwrap_or_default();
         assert!(message.lines().all(|line| line.len() <= MAX_WIDTH));
         assert!(message.replace('\n', " ").contains("ENDMARK"), "{message}");
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_pane_denial_withdraws_the_harness_dialog() -> anyhow::Result<()> {
+        let (mut dialog, mut client) = elicitation(true, ANSWER_TIMEOUT);
+        dialog.width = Some(MAX_WIDTH);
+        let (pane, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog), pane]);
+        let mut pending =
+            crate::pair::Pair::new("Alice".into())?.ask(crate::host::tests::alex(), &supervisor);
+        let answer = tokio::spawn(async move { crate::pair::answered(&mut pending).await.1 });
+        let request = client.next().await?;
+        assert_eq!(request["method"], "elicitation/create");
+        assert!(questions.try_recv()?.reply.send(Answer::Deny).is_ok());
+        assert_eq!(answer.await?, Answer::Deny);
+        let cancelled = client.next().await?;
+        assert_eq!(cancelled["method"], "notifications/cancelled");
+        assert_eq!(cancelled["params"]["requestId"], request["id"]);
+        assert!(!request.to_string().contains("Your agent asks"));
         Ok(())
     }
 

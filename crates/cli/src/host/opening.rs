@@ -121,6 +121,8 @@ pub(crate) async fn open(
         idle: None,
         room: Room::default(),
         code,
+        pair: None,
+        pairing: None,
         watch: None,
         recorder,
         recording,

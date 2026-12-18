@@ -18,12 +18,14 @@ use serde::{Deserialize, Serialize};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream, unix::OwnedWriteHalf},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
+    task::JoinSet,
 };
 
 use crate::{
     host::{Answer, Event, Note, Question, printable},
     overlay::PREFIX,
+    surface::ChannelSurface,
 };
 
 mod pane;
@@ -114,22 +116,116 @@ fn owner_of_private_dir(dir: &Path) -> anyhow::Result<u32> {
     Ok(meta.uid())
 }
 
+/// Bind before splitting the pane. Cancellation drops the socket even if
+/// the server is blocked writing to a client.
+struct Socket {
+    path: PathBuf,
+    listener: UnixListener,
+    uid: u32,
+    live: Arc<AtomicBool>,
+}
+
+impl Socket {
+    fn bind(path: PathBuf, live: Arc<AtomicBool>) -> anyhow::Result<Self> {
+        let dir = path.parent().context("socket path has no directory")?;
+        let uid = owner_of_private_dir(dir)?;
+        let listener = UnixListener::bind(&path)?;
+        let socket = Self {
+            path,
+            listener,
+            uid,
+            live,
+        };
+        std::fs::set_permissions(&socket.path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(socket)
+    }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        self.live.store(false, Ordering::Relaxed);
+        let _ = std::fs::remove_file(&self.path);
+        if let Some(dir) = self.path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Dropping this before startup aborts the server, closing the pane's
+/// stream. Once started, the questions channel owns the server lifetime.
+pub(crate) struct StartingPane {
+    task: JoinSet<anyhow::Result<()>>,
+    link: watch::Sender<String>,
+    pub(crate) surface: Arc<ChannelSurface>,
+    pub(crate) connected: oneshot::Receiver<()>,
+}
+
+impl StartingPane {
+    pub(crate) fn bind(
+        path: PathBuf,
+        link: Option<&str>,
+        events: mpsc::Sender<Event>,
+    ) -> anyhow::Result<Self> {
+        let live = Arc::new(AtomicBool::new(false));
+        let socket = Socket::bind(path, live.clone())?;
+        let (questions_tx, questions) = mpsc::channel(16);
+        let (notes_tx, notes) = mpsc::channel(16);
+        let (ready, connected) = oneshot::channel();
+        let (link, updates) = watch::channel(link.unwrap_or("awaiting pairing consent").to_owned());
+        let mut task = JoinSet::new();
+        task.spawn(serve_ready(
+            socket,
+            updates,
+            questions,
+            notes,
+            events,
+            Some(ready),
+        ));
+        Ok(Self {
+            task,
+            link,
+            surface: Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)),
+            connected,
+        })
+    }
+
+    pub(crate) fn started(mut self, link: &str) {
+        self.link.send_if_modified(|old| {
+            if old == link {
+                return false;
+            }
+            link.clone_into(old);
+            true
+        });
+        self.task.detach_all();
+    }
+}
+
 /// Serve approvals on `path` until the questions channel closes. Questions
 /// asked while no `duet approve` is connected are answered `Unavailable`;
 /// `live` says whether one is, so the host knows the pane can show and ask.
 pub(crate) async fn serve(
     path: PathBuf,
     link: String,
-    mut questions: mpsc::Receiver<Question>,
-    mut notes: mpsc::Receiver<Note>,
+    questions: mpsc::Receiver<Question>,
+    notes: mpsc::Receiver<Note>,
     events: mpsc::Sender<Event>,
     live: Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
-    let dir = path.parent().context("socket path has no directory")?;
-    let our_uid = owner_of_private_dir(dir)?;
-    let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+    let socket = Socket::bind(path, live)?;
+    let (_sender, updates) = watch::channel(link);
+    serve_ready(socket, updates, questions, notes, events, None).await
+}
+
+async fn serve_ready(
+    socket: Socket,
+    mut link: watch::Receiver<String>,
+    mut questions: mpsc::Receiver<Question>,
+    mut notes: mpsc::Receiver<Note>,
+    events: mpsc::Sender<Event>,
+    mut ready: Option<oneshot::Sender<()>>,
+) -> anyhow::Result<()> {
+    let live = &socket.live;
     let mut client: Option<(
         tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
         OwnedWriteHalf,
@@ -146,14 +242,21 @@ pub(crate) async fn serve(
             }
         };
         tokio::select! {
-            accepted = listener.accept() => {
+            Ok(()) = link.changed() => {
+                if let Some((_, write)) = client.as_mut() {
+                    let hello = ToApprover::Hello { link: link.borrow_and_update().clone() };
+                    send(write, &hello).await;
+                }
+            },
+            accepted = socket.listener.accept() => {
                 let (stream, _) = accepted?;
                 // Only this user may supervise, whatever the file modes say.
-                if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(our_uid) {
+                if stream.peer_cred().map(|cred| cred.uid()).ok() != Some(socket.uid) {
                     continue;
                 }
                 let (read, mut write) = stream.into_split();
-                send(&mut write, &ToApprover::Hello { link: link.clone() }).await;
+                let hello = ToApprover::Hello { link: link.borrow_and_update().clone() };
+                send(&mut write, &hello).await;
                 // Re-show what is still open to the new approver.
                 for (id, (text, _)) in &waiting {
                     let question = ToApprover::Question { id: *id, text: text.clone() };
@@ -161,6 +264,9 @@ pub(crate) async fn serve(
                 }
                 client = Some((BufReader::new(read).lines(), write));
                 live.store(true, Ordering::Relaxed);
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
             },
             _ = prune.tick() => {
                 let withdrawn: Vec<u64> = waiting
@@ -221,9 +327,6 @@ pub(crate) async fn serve(
             },
         }
     }
-    live.store(false, Ordering::Relaxed);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_dir(dir);
     Ok(())
 }
 
@@ -386,20 +489,10 @@ mod tests {
         let (_notes_tx, notes) = mpsc::channel(4);
         let (events, _events_rx) = mpsc::channel(4);
         let live = Arc::new(AtomicBool::new(false));
-        let server = tokio::spawn(serve(
-            path.clone(),
-            "link".into(),
-            questions,
-            notes,
-            events,
-            live.clone(),
-        ));
-        let mut stream = loop {
-            if let Ok(stream) = UnixStream::connect(&path).await {
-                break stream;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let socket = Socket::bind(path.clone(), live.clone())?;
+        let (_link, updates) = watch::channel("link".to_owned());
+        let server = tokio::spawn(serve_ready(socket, updates, questions, notes, events, None));
+        let mut stream = UnixStream::connect(&path).await?;
         let (read, mut write) = stream.split();
         let mut lines = BufReader::new(read).lines();
         assert!(
@@ -464,20 +557,10 @@ mod tests {
         let (notes_tx, notes) = mpsc::channel(4);
         let (events, _events_rx) = mpsc::channel(4);
         let live = Arc::new(AtomicBool::new(false));
-        let server = tokio::spawn(serve(
-            path.clone(),
-            "link".into(),
-            questions,
-            notes,
-            events,
-            live,
-        ));
-        let stream = loop {
-            if let Ok(stream) = UnixStream::connect(&path).await {
-                break stream;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        };
+        let socket = Socket::bind(path.clone(), live.clone())?;
+        let (_link, updates) = watch::channel("link".to_owned());
+        let server = tokio::spawn(serve_ready(socket, updates, questions, notes, events, None));
+        let stream = UnixStream::connect(&path).await?;
         let mut lines = BufReader::new(stream).lines();
         lines.next_line().await?;
         for (text, whole) in [
@@ -497,3 +580,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod pairing;

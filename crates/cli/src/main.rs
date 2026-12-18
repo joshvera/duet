@@ -26,6 +26,7 @@ mod mcp_server;
 mod opencode;
 mod overlay;
 mod page;
+mod pair;
 mod pane;
 mod person;
 mod pi;
@@ -152,6 +153,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Share a recorded terminal via Sheprd for two hours, with one unverified connection.
+    Pair(pair::Args),
     /// Run an agent in a shared terminal and print a join link for it.
     Share {
         /// Guest permission mode: read-only, ask, auto (asks only for
@@ -291,6 +294,7 @@ enum HandoffCommand {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
+        Command::Pair(args) => std::process::exit(share::run(args.share()?).await?),
         Command::Share {
             mode,
             ttl_minutes,
@@ -306,10 +310,14 @@ async fn main() -> anyhow::Result<()> {
                 via: route.via(route.transport())?,
                 mode,
                 ttl,
-                code,
+                offer: host::Offer {
+                    reviewers: reviewer,
+                    code,
+                    ..Default::default()
+                },
+                pair: None,
                 cap: cap.cap()?,
                 record,
-                reviewer,
                 agent,
             })
             .await?;

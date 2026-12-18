@@ -1,0 +1,168 @@
+//! A label for out-of-band confirmation, never an authenticated identity.
+use std::{ffi::OsString, time::Duration};
+
+use anyhow::ensure;
+use duet_protocol::{Action, Decision, Mode, code::CodeAccess, guest::Guest};
+use futures_util::future::BoxFuture;
+
+use crate::{
+    Transport, guests,
+    host::{Answer, Offer, Via, escaped},
+    rights::tools::ask_grant,
+    share::ShareArgs,
+    surface::Supervisor,
+};
+
+const WARNING: &str = "Recording on. Saves what guests see and do, including private work.";
+const NOTICE: &str = "One unverified connection, even a viewer. No rejoin.";
+
+#[derive(clap::Args)]
+pub(crate) struct Args {
+    name: String,
+    #[arg(
+        long = "sheprd-relay",
+        env = "DUET_SHEPRD_RELAYS",
+        value_delimiter = ','
+    )]
+    relays: Vec<String>,
+    #[arg(last = true, required = true)]
+    agent: Vec<OsString>,
+}
+
+impl Args {
+    pub(crate) fn share(self) -> anyhow::Result<ShareArgs> {
+        let pair = Pair::new(self.name)?;
+        Ok(ShareArgs {
+            via: Via::Sheprd(self.relays),
+            mode: Pair::MODE,
+            ttl: Pair::TTL,
+            offer: pair.offer(CodeAccess::Ask),
+            cap: Default::default(),
+            record: Pair::RECORD,
+            pair: Some(pair),
+            agent: self.agent,
+        })
+    }
+}
+
+/// The name is escaped for display only. Never match a guest on it.
+pub(crate) struct Pair(String);
+
+impl Pair {
+    pub(crate) const MODE: Mode = Mode::ReadOnly;
+    pub(crate) const MINUTES: u64 = 120;
+    pub(crate) const TTL: Duration = Duration::from_secs(Self::MINUTES * 60);
+    pub(crate) const RECORD: bool = true;
+    pub(crate) const VIA: Transport = Transport::Sheprd;
+
+    pub(crate) fn new(name: String) -> anyhow::Result<Self> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control),
+            "pair needs a name of 1 to 64 bytes without control characters"
+        );
+        Ok(Self(escaped(name)))
+    }
+
+    pub(crate) fn offer(&self, code: CodeAccess) -> Offer {
+        Offer {
+            code,
+            admit: Some(1),
+            ..Offer::default()
+        }
+    }
+
+    pub(crate) fn warning(&self, label: &str) -> String {
+        format!(
+            "share {} read-only with {} via Sheprd for 2h. {WARNING} {NOTICE}",
+            escaped(label),
+            self.0
+        )
+    }
+
+    pub(crate) async fn consent(&self, label: &str, supervisor: &Supervisor) -> anyhow::Result<()> {
+        let question = ask_grant("duet pair", self.warning(label), false);
+        let answer = supervisor.clone().with_companion(None).ask(&question).await;
+        ensure!(
+            answer == Answer::Once,
+            "not shared: pairing needs local approval to record"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn ask(self, guest: Guest, supervisor: &Supervisor) -> Option<Pending> {
+        let action = Action::RequestMode { mode: Mode::Auto };
+        if Self::MODE.decide_as(guest.role, &action) != Decision::AskSupervisor {
+            return None;
+        }
+        let change = format!(
+            "give {} auto until share end (first connection, unverified). Confirm with {} out of band. Plain prompts pass. Keys and critical input still ask. Recording on.",
+            guests::who(Some(&guest)),
+            self.0
+        );
+        let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
+        Some(Pending { guest, answer })
+    }
+}
+
+/// Owned by the link so leaving, kicking or reducing rights withdraws
+/// the question, including a yes that hasn't been applied yet.
+pub(crate) struct Pending {
+    guest: Guest,
+    answer: BoxFuture<'static, Answer>,
+}
+
+pub(crate) async fn answered(pending: &mut Option<Pending>) -> (Guest, Answer) {
+    let Some(question) = pending else {
+        return std::future::pending().await;
+    };
+    let answer = question.answer.as_mut().await;
+    (question.guest.clone(), answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{host::tests::alex, surface::tests::live_channel};
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_still_accepts_a_yes_after_two_minutes() -> anyhow::Result<()> {
+        let (surface, mut questions, _notes, _live) = live_channel();
+        let supervisor = Supervisor::new(vec![surface]);
+        let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
+        let question = questions.try_recv()?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(180), answered(&mut pending))
+                .await
+                .is_err()
+        );
+        assert!(question.reply.send(Answer::Once).is_ok());
+        assert_eq!(answered(&mut pending).await.1, Answer::Once);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_retries_unavailable_but_stops_on_deny() -> anyhow::Result<()> {
+        let (surface, mut questions, _notes, _live) = live_channel();
+        let (page, mut remote, _notes2, _open) = live_channel();
+        let supervisor = Supervisor::new(vec![surface]).with_companion(Some(page));
+        let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
+        assert!(
+            questions
+                .try_recv()?
+                .reply
+                .send(Answer::Unavailable)
+                .is_ok()
+        );
+        let answer = tokio::spawn(async move { answered(&mut pending).await.1 });
+        let retry = tokio::time::timeout(Duration::from_secs(10), questions.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no retry"))?;
+        assert!(retry.reply.send(Answer::Deny).is_ok());
+        assert_eq!(answer.await?, Answer::Deny);
+        tokio::time::advance(Duration::from_secs(180)).await;
+        assert!(questions.try_recv().is_err());
+        assert!(remote.try_recv().is_err());
+        Ok(())
+    }
+}
