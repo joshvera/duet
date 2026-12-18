@@ -414,9 +414,6 @@ pub struct AuditEntry {
     pub secs: u64,
     /// Who: `None` for a guest that was turned away before it joined.
     pub guest: Option<Guest>,
-    /// Private tailnet label for the in-process host audit only.
-    #[serde(skip)]
-    pub node_origin: Option<String>,
     /// The guest's network address as the relay saw it.
     pub from: String,
     pub event: AuditEvent,
@@ -742,7 +739,6 @@ mod tests {
         let audit = RelayMessage::Audit {
             entry: AuditEntry {
                 seq: 3,
-                node_origin: None,
                 secs: 12,
                 guest: Some(Guest {
                     id: "g1".into(),

@@ -87,6 +87,8 @@ pub(crate) struct Note {
     /// rather than the person or duet: the `duet share` bar queues these, so
     /// a flood of them never holds back the person's own notes.
     pub(crate) from_guest: bool,
+    /// Local displays retain these separately from ordinary guest traffic.
+    pub(crate) node_join: bool,
 }
 
 impl Note {
@@ -95,6 +97,7 @@ impl Note {
             text,
             shown: None,
             from_guest: false,
+            node_join: false,
         }
     }
 
@@ -381,8 +384,14 @@ impl Link {
         // What changed before this link subscribed is told now, not at the
         // next change.
         self.report_usage(ledger, supervisor).await?;
+        let mut private_joins = supervisor.private_joins();
         while !self.handoff.stopping {
+            // Even if both join notifications were dropped, a full queue
+            // wakes this loop. Retry a missing or busy display even at idle.
+            let pending =
+                matches!(&self.conn, Conn::Local { session, .. } if private_joins(session));
             tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)), if pending => {},
                 changed = usage.changed() => {
                     if changed.is_ok() {
                         self.report_usage(ledger, supervisor).await?;
@@ -803,16 +812,6 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    // Agent output and recorded guest notes may be shared.
-                    if let Some(invite) = self.rights.invite(&guest.id)
-                        && let Some(origin) = invite.origin()
-                    {
-                        supervisor.private_guest_note(&format!(
-                            "{} joined from {}",
-                            escaped(&guest.id),
-                            escaped(origin)
-                        ));
-                    }
                     self.ask_pairing(&guest, supervisor);
                 }
                 let mut who = guests::who(Some(&guest));

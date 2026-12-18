@@ -18,12 +18,6 @@ use crate::{client::Client, limits::IpKey};
 /// Turned-away addresses remembered, so each is reported once.
 const MAX_TURNED_AWAY: usize = 64;
 
-/// Keep authenticated host metadata separate from the guest's claims.
-pub(crate) struct AuditGuest<'a> {
-    pub(crate) guest: &'a Guest,
-    pub(crate) origin: Option<&'a str>,
-}
-
 #[derive(Default)]
 pub(crate) struct Audit {
     session_id: String,
@@ -57,7 +51,7 @@ impl Audit {
         }
     }
 
-    pub(crate) fn joined(&mut self, guest: AuditGuest<'_>, client: Client) {
+    pub(crate) fn joined(&mut self, guest: &Guest, client: Client) {
         self.record(Some(guest), client, AuditEvent::Joined);
     }
 
@@ -71,7 +65,7 @@ impl Audit {
 
     pub(crate) fn call(
         &mut self,
-        guest: AuditGuest<'_>,
+        guest: &Guest,
         client: Client,
         tool: Option<GuestTool>,
         outcome: CallOutcome,
@@ -100,13 +94,12 @@ impl Audit {
         );
     }
 
-    fn record(&mut self, guest: Option<AuditGuest<'_>>, client: Client, event: AuditEvent) {
+    fn record(&mut self, guest: Option<&Guest>, client: Client, event: AuditEvent) {
         self.seq += 1;
         let entry = AuditEntry {
             seq: self.seq,
             secs: self.started.map_or(0, |start| start.elapsed().as_secs()),
-            node_origin: guest.as_ref().and_then(|g| g.origin).map(str::to_owned),
-            guest: guest.map(|g| g.guest.clone()),
+            guest: guest.cloned(),
             from: client.describe(),
             event,
         };
@@ -147,13 +140,6 @@ mod tests {
         }
     }
 
-    fn remote(guest: &Guest) -> AuditGuest<'_> {
-        AuditGuest {
-            guest,
-            origin: None,
-        }
-    }
-
     fn drain(rx: &mut mpsc::Receiver<RelayMessage>) -> Vec<AuditEntry> {
         std::iter::from_fn(|| match rx.try_recv() {
             Ok(RelayMessage::Audit { entry }) => Some(entry),
@@ -166,11 +152,11 @@ mod tests {
     fn records_joins_refusals_and_calls() {
         let (tx, mut rx) = mpsc::channel(16);
         let mut audit = Audit::new("s".into(), tx);
-        audit.joined(remote(&guest("g1")), client(1));
+        audit.joined(&guest("g1"), client(1));
         audit.turned_away(client(3));
         audit.turned_away(client(3));
         audit.call(
-            remote(&guest("g1")),
+            &guest("g1"),
             client(1),
             Some(GuestTool::SendPrompt),
             CallOutcome::Error,
@@ -208,10 +194,10 @@ mod tests {
     fn a_slow_host_sees_a_gap() {
         let (tx, mut rx) = mpsc::channel(1);
         let mut audit = Audit::new("s".into(), tx);
-        audit.joined(remote(&guest("g1")), client(1));
-        audit.joined(remote(&guest("g2")), client(2));
+        audit.joined(&guest("g1"), client(1));
+        audit.joined(&guest("g2"), client(2));
         let _ = rx.try_recv();
-        audit.joined(remote(&guest("g3")), client(3));
+        audit.joined(&guest("g3"), client(3));
         let seqs: Vec<_> = drain(&mut rx).iter().map(|e| e.seq).collect();
         assert_eq!(seqs, [3]);
     }

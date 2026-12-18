@@ -61,6 +61,7 @@ struct Inner {
     share: Mutex<command::Share>,
     notes: Mutex<VecDeque<String>>,
     private: Mutex<Option<String>>,
+    node_joins: Mutex<VecDeque<String>>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -83,6 +84,7 @@ impl Proxy {
                 share: Mutex::new(command::Share::Starting),
                 notes: Mutex::default(),
                 private: Mutex::default(),
+                node_joins: Mutex::default(),
             }),
         }
     }
@@ -119,7 +121,15 @@ impl Proxy {
     }
 
     pub(crate) fn note(&self, text: &str) {
-        let mut notes = lock(&self.inner.notes);
+        Self::remember(&self.inner.notes, text);
+    }
+
+    pub(crate) fn node_join(&self, text: &str) {
+        Self::remember(&self.inner.node_joins, text);
+    }
+
+    fn remember(notes: &Mutex<VecDeque<String>>, text: &str) {
+        let mut notes = lock(notes);
         if notes.len() == NOTES {
             notes.pop_front();
         }
@@ -133,6 +143,7 @@ impl Proxy {
     pub(crate) fn notes(&self) -> Vec<String> {
         lock(&self.inner.private)
             .iter()
+            .chain(lock(&self.inner.node_joins).iter())
             .chain(lock(&self.inner.notes).iter())
             .cloned()
             .collect()

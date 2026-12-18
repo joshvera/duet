@@ -1,7 +1,10 @@
 //! Guest authentication shared by the invite page and the MCP endpoint,
 //! and each session's guests.
 
-use std::time::{Duration, Instant};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
 
 use axum::http::StatusCode;
 use duet_protocol::{
@@ -12,6 +15,7 @@ use duet_protocol::{
 
 use crate::{
     AppState,
+    local::NodeJoin,
     session::{SharedSession, lock},
     token::{TokenHash, random_hex},
 };
@@ -106,10 +110,14 @@ impl Entry {
     }
 }
 
+const NODE_HISTORY: usize = 64;
+
 /// A session's guests. Each joins through the share's link and gets its
 /// own token, so the host can end one guest's access without the others'.
 pub(crate) struct Guests {
     entries: Vec<Entry>,
+    /// Local-only join history survives replacement and dropped notifications.
+    origins: VecDeque<NodeJoin>,
     next_id: u32,
     /// Closed to new guests by the host.
     pub(crate) locked: bool,
@@ -141,6 +149,7 @@ impl Guests {
     pub(crate) fn with_max(max: usize) -> Self {
         Self {
             entries: Vec::new(),
+            origins: Default::default(),
             next_id: 0,
             locked: false,
             max,
@@ -277,8 +286,23 @@ impl Guests {
 
     pub(crate) fn bind(&mut self, id: &str, invite: crate::local::LocalInvite) {
         if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            if let Some(origin) = invite.origin() {
+                if self.origins.len() == NODE_HISTORY {
+                    self.origins.pop_front();
+                }
+                self.origins.push_back(NodeJoin {
+                    sequence: self.next_id,
+                    guest: id.to_owned(),
+                    origin: origin.to_owned(),
+                });
+            }
             entry.invite = Some(invite);
         }
+    }
+
+    pub(crate) fn next_node_join(&self, after: u32) -> Option<NodeJoin> {
+        let index = self.origins.partition_point(|join| join.sequence <= after);
+        self.origins.get(index).cloned()
     }
 
     pub(crate) fn invite(&self, id: &str) -> Option<crate::local::LocalInvite> {
