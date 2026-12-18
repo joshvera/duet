@@ -119,3 +119,43 @@ async fn room_mute_survives_redial_and_can_be_lifted() -> anyhow::Result<()> {
     task.await??;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn missing_code_identity_resolves_the_pending_read() -> anyhow::Result<()> {
+    let (mut link, guest) = local_pair().await?;
+    link.conn
+        .send(&HostMessage::SetCode {
+            code: duet_protocol::code::CodeAccess::Ask,
+        })
+        .await?;
+    let read = guest.mcp(br#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"list_files","arguments":{}}}"#);
+    tokio::pin!(read);
+    assert!(futures_util::poll!(&mut read).is_pending());
+    let message = loop {
+        let msg = link.conn.recv().await.context("missing code call")?;
+        if matches!(msg, RelayMessage::Code { .. }) {
+            break msg;
+        }
+    };
+    link.conn
+        .send(&HostMessage::Kick { guest: "g1".into() })
+        .await?;
+    assert!(link.rights.identity("g1").is_none());
+    let (tx, _rx) = mpsc::channel(8);
+    link.on_relay(
+        message,
+        &tx,
+        &Sink::Inbox(crate::inbox::Inbox::default()),
+        &Supervisor::default(),
+        &Ledger::new(Cap::default()),
+    )
+    .await?;
+    let result = tokio::time::timeout(Duration::from_secs(1), read).await;
+    assert!(result.is_ok(), "the relay still waits for a code result");
+    let reply = result?.context("missing reply")?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&reply)?["result"]["isError"],
+        true
+    );
+    Ok(())
+}

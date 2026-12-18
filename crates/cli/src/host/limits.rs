@@ -42,9 +42,77 @@ impl Grant {
 }
 
 use super::{Event, Link};
-use crate::{guests, rights, surface::Supervisor};
+use crate::{code, guests, recording::events, rights, surface::Supervisor};
 
 impl Link {
+    pub(super) async fn code_read(
+        &mut self,
+        request_id: u64,
+        call: duet_protocol::code::CodeCall,
+        guest: Guest,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
+        // A read can ask the person, and runs git: it counts
+        // against the guest's requests a minute like input does.
+        if let Err(over) = self.rights.request(Some(&guest), crate::clock::now()) {
+            return self
+                .code_over_rate(request_id, &guest, over, supervisor)
+                .await;
+        }
+        let ended = super::Ended::of(&self.ended).for_guest(&self.rights, Some(&guest));
+        if ended.is_over() {
+            return self
+                .conn
+                .send(&HostMessage::CodeResult {
+                    request_id,
+                    result: CodeResult::Error {
+                        message: "Guest identity unavailable.".into(),
+                    },
+                })
+                .await;
+        }
+        let Some(admitted) = self.code.admit(&guest) else {
+            let result = CodeResult::Error {
+                message: code::BUSY.to_owned(),
+            };
+            return self
+                .conn
+                .send(&HostMessage::CodeResult { request_id, result })
+                .await;
+        };
+        let (code, kicked) = (self.code.clone(), self.kicked.clone());
+        let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
+
+        tokio::spawn(async move {
+            let _admitted = admitted;
+            let summary = call.clone();
+            // A read still waiting on the person when the share
+            // ends is withdrawn: nobody is left to answer.
+            let served = tokio::select! {
+                biased;
+                () = ended.over() => {
+                    let result = CodeResult::Error { message: "Code read cancelled.".into() };
+                    let _ = events_tx.send(Event::CodeResult { request_id, result }).await;
+                    return;
+                },
+                served = code.serve(&guest, call, &supervisor, &kicked) => served,
+            };
+            let result = served.result;
+            // Recorded like the audit log: the path, never the code.
+            let who = guests::who(Some(&guest));
+            let read = events::code_read(&who, &summary, &result);
+            let _ = events_tx.send(Event::Recorded(read)).await;
+            let _ = events_tx
+                .send(Event::CodeResult { request_id, result })
+                .await;
+            if served.end_share {
+                let _ = events_tx.send(Event::Stop).await;
+            }
+        });
+        Ok(())
+    }
+
     /// Refuse on one of the host's own limits or rules, saying which, and
     /// record the outcome as every other answer is (`record_outcome`).
     pub(super) async fn refuse(
