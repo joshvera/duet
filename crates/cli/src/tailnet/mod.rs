@@ -8,7 +8,13 @@ mod mac;
 use std::net::Ipv4Addr;
 
 pub(crate) async fn report(host: Option<Ipv4Addr>) {
-    let transport = client::Transport::discover().await;
+    let transport = match client::Transport::discover().await {
+        Ok(transport) => transport,
+        Err(err) => {
+            println!("tailscaled  unverified ({err}), ingress refused");
+            return;
+        },
+    };
     let label = transport.label();
     let status = match transport.status().await {
         Ok(status) => status,

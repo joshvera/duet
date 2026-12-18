@@ -2260,9 +2260,16 @@ The invalid cases are synthetic.
   [daemon socket](https://github.com/tailscale/tailscale/blob/v1.106.6/paths/paths.go)
   and on macOS the GUI's
   [sameuserproof publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go).
-  Prefer the read-only proof for the port named by
-  `/Library/Tailscale/ipnport`. For App Store builds, check the current
-  user's IPNExtension open files. Follow the
+  Require root ownership and mode 0755 on both `/Library/Tailscale`
+  and its `ipnport` symlink. Unlike upstream, prefer the root-owned
+  0644 `sameuserproof-ro-<port>`. Use the root:admin 0640 read-write
+  proof only if the read-only file is absent. Invalid or unreadable
+  proofs fail closed. For App Store builds, check the current user's
+  IPNExtension open files. At discovery and before each authenticated
+  request, require lsof to show one IPv4 listener on the exact loopback
+  endpoint, owned by root or a current-user process named Tailscale
+  or IPNExtension. Process names do not prove code identity and the
+  listener can change between inspection and connection. Follow the
   [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
   for loopback, Host and Basic auth. Disable proxies and redirects.
   Only missing discovery selects the CLI. A failed request or invalid
@@ -2276,7 +2283,8 @@ The invalid cases are synthetic.
 - Match stable node ID and ownership across status and whois. For users,
   require both the numeric user ID and the raw, case-sensitive login
   to match. Reusing a login for a new account fails closed.
-  Require the tagged-devices profile for tagged nodes. Reject shared nodes by sharer or foreign DNS suffix.
+  Require the tagged-devices profile for tagged nodes. Reject shared
+  nodes by sharer or foreign DNS suffix.
   Names are for display only. These conservative checks can refuse
   other control servers' ID and login formats. Dual-stack status is
   supported. Refuse IPv6 peer identities until ingress checks cover IPv6.

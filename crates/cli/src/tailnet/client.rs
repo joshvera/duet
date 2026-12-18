@@ -20,6 +20,9 @@ pub(super) enum Error {
     Size,
     #[error("expected a Unix socket owned by root or the current user")]
     Socket,
+    #[cfg(target_os = "macos")]
+    #[error("untrusted macOS proof or listener")]
+    Gui,
     #[error("LocalAPI request failed")]
     Request,
     #[error("LocalAPI returned {0}")]
@@ -82,10 +85,10 @@ fn trusted_socket(is_socket: bool, owner: u32) -> bool {
 }
 
 impl Transport {
-    pub(super) async fn discover() -> Self {
+    pub(super) async fn discover() -> Result<Self, Error> {
         use std::os::unix::fs::FileTypeExt;
         if let Some(path) = std::env::var_os("DUET_TAILSCALE_SOCKET") {
-            return Self::Override(path.into());
+            return Ok(Self::Override(path.into()));
         }
         const SOCKETS: &[&str] = &[
             #[cfg(target_os = "macos")]
@@ -98,14 +101,14 @@ impl Transport {
                 .await
                 .is_ok_and(|m| m.file_type().is_socket())
             {
-                return Self::Unix(path);
+                return Ok(Self::Unix(path));
             }
         }
         #[cfg(target_os = "macos")]
-        if let Some(gui) = crate::tailnet::mac::discover().await {
-            return gui;
+        if let Some(gui) = crate::tailnet::mac::discover().await? {
+            return Ok(gui);
         }
-        Self::Cli
+        Ok(Self::Cli)
     }
 
     pub(super) fn label(&self) -> &'static str {
@@ -184,6 +187,12 @@ impl Transport {
             };
         }
         let request = self.request(query)?;
+        #[cfg(target_os = "macos")]
+        if let Self::Gui(port, _) = self
+            && !crate::tailnet::mac::listener(*port).await
+        {
+            return Err(Error::Gui);
+        }
         let mut response = request.send().await.map_err(|_| Error::Request)?;
         if response.status() != StatusCode::OK {
             return Err(Error::Http(response.status()));
