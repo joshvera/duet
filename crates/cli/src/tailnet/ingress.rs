@@ -60,12 +60,18 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         let info = read("/sbin/ifconfig", &[interface])
             .await
             .unwrap_or_default();
-        let check = read("/usr/sbin/sysctl", &["-n", "net.inet.ip.check_interface"])
-            .await
-            .unwrap_or_default();
-        return mac_host(status.ip, &routes, &info, &check);
+        let check = sysctl("net.inet.ip.check_interface").await;
+        let v4 = sysctl("net.inet.ip.forwarding").await;
+        let v6 = sysctl("net.inet6.ip6.forwarding").await;
+        return mac_host(status.ip, &routes, &info, &check, &v4, &v6);
     }
     Refused("unsupported platform")
+}
+
+async fn sysctl(key: &str) -> String {
+    read("/usr/sbin/sysctl", &["-n", key])
+        .await
+        .unwrap_or_default()
 }
 
 fn prefix_interface(routes: &str) -> Option<&str> {
@@ -81,7 +87,7 @@ fn prefix_interface(routes: &str) -> Option<&str> {
         .then_some(name)
 }
 
-fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str) -> Verdict {
+fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str, v4: &str, v6: &str) -> Verdict {
     let Some(interface) = prefix_interface(routes) else {
         return Refused("missing or ambiguous 100.64/10 utun route");
     };
@@ -92,10 +98,21 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str) -> Verdict {
     // another interface (weak host), so a spoofed 100.x source could reach
     // the listener. Refuse rather than lean on the reply path alone.
     let protection = match check.trim() {
-        "1" => "check_interface on",
+        "1" => "check_interface on, IPv4 and IPv6 forwarding off",
         "0" => return Refused("net.inet.ip.check_interface is off"),
         _ => return Refused("cannot verify net.inet.ip.check_interface"),
     };
+    // XNU bypasses the IPv4 interface check when forwarding is enabled.
+    match v4.trim() {
+        "0" => {},
+        "1" => return Refused("net.inet.ip.forwarding is on"),
+        _ => return Refused("cannot verify net.inet.ip.forwarding"),
+    }
+    match v6.trim() {
+        "0" => {},
+        "1" => return Refused("net.inet6.ip6.forwarding is on"),
+        _ => return Refused("cannot verify net.inet6.ip6.forwarding"),
+    }
     Verdict::Supported(Host {
         ip,
         interface: interface.to_owned(),
@@ -303,8 +320,24 @@ mod tests {
     const INFO: &str = "utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n inet 100.64.1.2 --> 100.64.1.2";
 
     #[test]
+    fn forwarding_must_be_verifiably_disabled() {
+        for value in ["1", "", "2", "0 1"] {
+            for (v4, v6, key) in [
+                (value, "0", "net.inet.ip.forwarding"),
+                ("0", value, "net.inet6.ip6.forwarding"),
+            ] {
+                let verdict = mac_host(LOCAL, ROUTES, INFO, "1", v4, v6);
+                assert!(
+                    matches!(verdict, Refused(reason) if reason.contains(key)),
+                    "{key}={value}: {verdict}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mac_host_supports_owned_prefix() {
-        let report = mac_host(LOCAL, ROUTES, INFO, "1\n").to_string();
+        let report = mac_host(LOCAL, ROUTES, INFO, "1\n", "0", "0").to_string();
         assert!(report.starts_with("supported (bind to utun9"), "{report}");
         assert!(report.contains("check_interface on"), "{report}");
         assert!(
@@ -315,9 +348,12 @@ mod tests {
 
     #[test]
     fn mac_host_refuses_when_check_interface_is_off() {
-        let report = mac_host(LOCAL, ROUTES, INFO, "0").to_string();
+        let report = mac_host(LOCAL, ROUTES, INFO, "0", "0", "0").to_string();
         assert!(report.contains("check_interface is off"), "{report}");
-        assert!(matches!(mac_host(LOCAL, ROUTES, INFO, "0"), Refused(_)));
+        assert!(matches!(
+            mac_host(LOCAL, ROUTES, INFO, "0", "0", "0"),
+            Refused(_)
+        ));
     }
 
     #[test]
@@ -329,17 +365,26 @@ mod tests {
             "100.64/10 link#4 UBR utun9",
             &format!("{ROUTES}\n{ROUTES}"),
         ] {
-            assert!(matches!(mac_host(LOCAL, routes, INFO, "1"), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, routes, INFO, "1", "0", "0"),
+                Refused(_)
+            ));
         }
         for info in [
             "",
             &INFO.replace("utun9", "utun8"),
             &INFO.replace("1.2", "1.3"),
         ] {
-            assert!(matches!(mac_host(LOCAL, ROUTES, info, "1"), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, ROUTES, info, "1", "0", "0"),
+                Refused(_)
+            ));
         }
         for check in ["", "2", "1 0"] {
-            assert!(matches!(mac_host(LOCAL, ROUTES, INFO, check), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, ROUTES, INFO, check, "0", "0"),
+                Refused(_)
+            ));
         }
         let dev = r#"[{"ifname":"tailscale0","addr_info":[{"local":"100.64.1.2"}]}]"#;
         assert!(linux_owns(Some(dev), LOCAL));
