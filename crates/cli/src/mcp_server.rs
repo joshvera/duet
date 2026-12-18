@@ -64,7 +64,7 @@ struct Active {
     /// Whether guests may read the repository's code.
     code: CodeAccess,
     ttl: Duration,
-    link: String,
+    link: Option<String>,
     /// The person's name, for whose session the paste block says it is.
     host_name: Option<String>,
     /// The recording file, when recording.
@@ -788,7 +788,7 @@ async fn create(
         posts: String::new(),
         code,
         ttl,
-        link: join_link,
+        link: (!matches!(via, host::Via::Sheprd(_))).then_some(join_link),
         recording,
         review_link,
         reviews,

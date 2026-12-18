@@ -9,9 +9,11 @@ use crate::{inbox::Inbox, invite, source::Kind};
 /// The `share` reply: the paste blocks (or where the guests' is), how
 /// the share works, and what to do next.
 pub(super) fn shared(share: &Active) -> String {
+    if share.link.is_none() {
+        return guest_block(share);
+    }
     let give = match (&share.guest_block_file, &share.review_link) {
-        (Some(_), None) => return guest_block(share),
-        (Some(_), Some(_)) => {
+        (Some(_), _) => {
             "the reviewer block to send to a reviewer agent, and tell them the guests' block is in the file above; reviewers' notes show to the user and wait in share_reviews,"
         },
         (None, Some(_)) => {
@@ -43,10 +45,10 @@ pub(super) fn shared(share: &Active) -> String {
 /// Reviewers read this agent's conversation, so the guest link that
 /// would let them join as guests is never put in it.
 fn guest_block(share: &Active) -> String {
+    let Some(link) = &share.link else {
+        return "Invite i1 issued. The person was told locally.".into();
+    };
     match &share.guest_block_file {
-        Some(_) if share.review_link.is_none() => {
-            "Invite i1 issued. The person was told locally.".into()
-        },
         Some(file) => format!(
             "\nThe guests' paste block, with their join link, is in {}: tell the user to open \
              that file themselves, outside this shared terminal (in an editor or another \
@@ -59,7 +61,7 @@ fn guest_block(share: &Active) -> String {
             &share.label,
             share.rights.share_mode(),
             share.ttl,
-            &share.link,
+            link,
             share.host_name.as_deref(),
         ),
     }
@@ -68,10 +70,12 @@ fn guest_block(share: &Active) -> String {
 /// Where guests join, for `share_status`: the link, or on a share with
 /// reviewers the file that holds it.
 pub(super) fn guest_link(share: &Active) -> String {
+    let Some(link) = &share.link else {
+        return "(invite details provided locally)".into();
+    };
     match &share.guest_block_file {
-        Some(_) if share.review_link.is_none() => "(invite details provided locally)".into(),
         Some(file) => format!("(guest link in {})", file.path().display()),
-        None => format!("at {}", share.link),
+        None => format!("at {link}"),
     }
 }
 

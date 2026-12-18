@@ -194,3 +194,17 @@ async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Res
     assert!(recorded.contains("*****"));
     Ok(())
 }
+
+#[tokio::test]
+async fn revoking_i1_removes_its_private_file_before_share_end() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
+    let path = file.path().to_owned();
+    let _active_file = link.first_file(&Supervisor::new(vec![local]), Some(file))?;
+    assert!(notes.try_recv()?.text.contains(&path.display().to_string()));
+    assert!(path.exists());
+    link.revoke_invite("i1")?;
+    assert!(!path.exists());
+    Ok(())
+}

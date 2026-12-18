@@ -53,12 +53,13 @@ impl Link {
         supervisor: &Supervisor,
         file: Option<OwnerFile>,
     ) -> anyhow::Result<Option<OwnerFile>> {
-        if matches!(self.conn, Conn::Local { .. })
-            && let Some(file) = &file
-        {
-            notify(supervisor, InviteId(1), file)?;
-        }
-        Ok(file)
+        let Conn::Local { hosted, .. } = &mut self.conn else {
+            return Ok(file);
+        };
+        let file = file.ok_or_else(|| anyhow::anyhow!("Missing private invite file"))?;
+        notify(supervisor, InviteId(1), &file)?;
+        hosted.files.insert(InviteId(1), file);
+        Ok(None)
     }
 
     pub(super) fn invite_control(
