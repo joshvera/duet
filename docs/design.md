@@ -2312,37 +2312,32 @@ The JSON fixtures use anonymized, reduced examples based on published
 and the [whois response schema](https://github.com/tailscale/tailscale/blob/v1.106.6/tailcfg/tailcfg.go).
 The invalid cases are synthetic.
 
-- `DUET_TAILSCALE_SOCKET` pins a Unix socket and appears in doctor output.
-  Before each request, reject symlinks, non-sockets and owners other
-  than root or the current user. A same-user process can still supply
-  its own socket. This check alone cannot authenticate the daemon.
-  Without an override try the
-  [daemon socket](https://github.com/tailscale/tailscale/blob/v1.106.6/paths/paths.go)
-  and on macOS the GUI's
-  [sameuserproof publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go).
-  Require root ownership and mode 0755 on both `/Library/Tailscale`
-  and its `ipnport` symlink. Unlike upstream, prefer the root-owned
-  0644 `sameuserproof-ro-<port>`. Use the root:admin 0640 read-write
-  proof only if the read-only file is absent. Invalid or unreadable
-  proofs fail closed. Refuse App Store IPNExtension installations because
-  their proof layout is unsupported. Unprivileged macOS socket listings
-  can omit root listeners. At discovery and before each authenticated
-  request, reopen the publication and use bounded `/bin/ps` output
-  (numeric UID, state, elapsed time and executable path) to require one
-  live root daemon. Accept `tailscaled` or the macsys network extension
-  under `/Library/SystemExtensions/<UUID>/`. Require the link and every
-  present proof for its port to be at least as recent as the daemon's
-  start, allowing five seconds of skew. Refuse port changes. This assumes
-  the publishing daemon holds the port. Process names cannot prove code
-  identity, a fast restart can fall within the skew, and the listener can
-  change between inspection and connection. Follow the
-  [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
-  for loopback, Host and Basic auth. Disable proxies and redirects.
-  Only missing discovery selects the CLI. A failed request or invalid
-  answer stays failed. HTTP and command output each have a 2 MiB limit
-  and a three-second deadline per probe.
+- Linux uses `/var/run/tailscale/tailscaled.sock`. A
+  `DUET_TAILSCALE_SOCKET` override pins a different Linux path. Check
+  for a root-owned Unix socket before each request, refusing symlinks.
+  Use a trusted parent directory because the path can change between
+  inspection and connection. Report override errors without fallback.
+- macOS supports the macsys network extension only. Refuse the App Store
+  IPNExtension, a missing daemon or a socket override. Follow the
+  [macsys publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go)
+  to loopback. Require root ownership and mode 0755 on `/Library/Tailscale`
+  and its `ipnport` symlink, and root ownership and mode 0644 on
+  `sameuserproof-ro-<port>`. Open the directory and read-only proof
+  with O_NOFOLLOW. Recheck file identities and refuse port changes.
+  At discovery and before each authenticated request, use bounded
+  `/bin/ps` output to require one live root macsys extension under
+  `/Library/SystemExtensions/<UUID>/`. Require the link and read-only
+  proof to be at least as recent as the daemon start, allowing five
+  seconds of skew. This limits reuse of stale ports by local impostors.
+  It cannot detect every fast restart or listener change before connect.
+- Follow the [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
+  for Host and loopback Basic auth. Disable proxies and redirects.
+  If LocalAPI status fails without an override, doctor reports refusal
+  and may display `tailscale status --json` separately. CLI output
+  cannot supply admission status, preferences or whois. HTTP and command
+  output each have a 2 MiB limit and a three-second deadline per probe.
 - Run probes with an empty environment and fixed executable paths.
-  Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
+  Linux uses `/usr/bin/tailscale` and
   `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
   `/bin/ps`, `/usr/sbin/netstat`, `/usr/sbin/sysctl`, `/sbin/route` and
@@ -2397,7 +2392,8 @@ A wildcard listener would also accept packets addressed to the LAN IP.
 Local processes, including other OS users, can connect to the host's own
 tailnet address and appear to whois as the host itself.
 
-Doctor reports host prerequisites. It never binds or listens. For example,
+Doctor runs the same `ingress::host` prerequisite check as admission.
+It never binds or listens. For example,
 `tailnet route: supported (IP_BOUND_IF for replies only via utun9, check_interface on, IPv4 and IPv6 forwarding off, per-connection reply-path check)`.
 The listener applies these checks in order.
 
@@ -2414,7 +2410,7 @@ The listener applies these checks in order.
    (`ExitNodeStatus`, peer `ExitNode`). With `RouteAll` (accept-routes),
    inspect peer `PrimaryRoutes` and `AllowedIPs`. Exclude unselected
    exit offers (/0) and exact `TailscaleIPs` host entries in `AllowedIPs`.
-   Require readable prefs (LocalAPI or `tailscale debug prefs`) and peer map.
+   Require readable LocalAPI prefs and peer map.
 
    On macOS require a unique up route for 100.64.0.0/10 via the utun
    holding this node's IPv4. Require `net.inet.ip.check_interface=1`,
@@ -2423,17 +2419,14 @@ The listener applies these checks in order.
    drops packets for the utun arriving on en0 only with IPv4 forwarding
    off. Refuse unreadable or unexpected values for any of the three.
 
-   On Linux require the local IPv4 on tailscale0. To verify netfilter,
-   require mode on, a first INPUT jump to ts-input and a reachable
-   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
+   On Linux require the local IPv4 on tailscale0.
 2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
    local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
    using the kernel link index from `netstat -in`. This scopes outbound
    replies only. XNU can deliver mismatched arrivals to bound sockets,
-   so IP_BOUND_IF provides no ingress guarantee. Linux tries
-   SO_BINDTODEVICE on tailscale0 first (unprivileged initial binding
-   since Linux 5.7). Only permission denial with verified netfilter
-   may proceed. All other errors fail closed.
+   so IP_BOUND_IF provides no ingress guarantee. Linux requires
+   SO_BINDTODEVICE on tailscale0. Refuse every bind error, including
+   permission denial.
 3. **Call `Host::admit` on every accept** with current status and
    kernel endpoints. Refresh host checks. Require AF_INET at both ends.
    Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or

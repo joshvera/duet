@@ -26,14 +26,14 @@ pub(crate) async fn bind() -> anyhow::Result<(TcpListener, SocketAddrV4, Checks)
     let Verdict::Supported(host) = verdict else {
         anyhow::bail!("tailnet listener {verdict}");
     };
-    let (socket, binding) = host.bind_tcp(0).await?;
+    let socket = host.bind_tcp(0).await?;
     let address = socket
         .local_addr()?
         .as_socket_ipv4()
         .context("expected IPv4")?;
     socket.set_nonblocking(true)?;
     socket.listen(16)?;
-    tracing::debug!(?binding, %address, "tailnet listener");
+    tracing::debug!(%address, "tailnet listener");
     let checks = Checks {
         transport,
         host,

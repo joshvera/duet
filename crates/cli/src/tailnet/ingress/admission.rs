@@ -43,7 +43,11 @@ impl Host {
             status,
             peer,
             expected,
-            self.reply_path(local, peer),
+            async {
+                // Refresh source policy.
+                matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
+                    && self.reply_path(local, peer).await
+            },
             transport.whois(status, SocketAddr::V4(peer)),
         )
         .await
@@ -174,7 +178,6 @@ mod tests {
         let host = Host {
             ip: status.ip,
             interface: "utun9".into(),
-            protection: crate::tailnet::ingress::Protection::Mac,
         };
         Ok((status, host))
     }
@@ -208,9 +211,15 @@ mod tests {
             assert_eq!(result.err(), Some(reason), "{ip}");
         }
         assert_eq!(
-            host.admit(&status, &Transport::Cli, PEER.into(), PEER.into(), None)
-                .await
-                .err(),
+            host.admit(
+                &status,
+                &Transport::Unix("/dev/null/missing".into()),
+                PEER.into(),
+                PEER.into(),
+                None
+            )
+            .await
+            .err(),
             Some(Refusal::HostChanged)
         );
         status.tun = false;
@@ -239,9 +248,15 @@ mod tests {
             let v6 = SocketAddr::new(ip.parse()?, 1234);
             for (listener, peer) in [(v6, PEER.into()), (local, v6)] {
                 assert_eq!(
-                    host.admit(&status, &Transport::Cli, listener, peer, None)
-                        .await
-                        .err(),
+                    host.admit(
+                        &status,
+                        &Transport::Unix("/dev/null/missing".into()),
+                        listener,
+                        peer,
+                        None
+                    )
+                    .await
+                    .err(),
                     Some(Refusal::RequiresIpv4)
                 );
             }

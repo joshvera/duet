@@ -282,13 +282,18 @@ Refuse selected exit nodes and accepted subnets overlapping
 source prefixes to include other tailnet addresses. Require AF_INET at
 both ends and reject mapped or translated identities.
 
+Admission requires LocalAPI through a root-owned Linux Unix socket or
+macOS macsys loopback with the read-only proof. Only Linux supports
+`DUET_TAILSCALE_SOCKET`. Doctor can display CLI status after refusal,
+but it cannot use that status to qualify a host.
+
 Require a kernel tunnel. On macOS require `check_interface=1` and both
 IPv4 and IPv6 forwarding off. IPv4 forwarding bypasses the check that
 drops packets for the utun arriving on en0.
 Also require the owned utun, the 100.64/10 route and IP_BOUND_IF.
 IP_BOUND_IF scopes replies only. Do not rely on it for ingress filtering.
-On Linux require SO_BINDTODEVICE on tailscale0. Only verified ts-input
-spoof protection permits continuing after permission denial.
+On Linux require SO_BINDTODEVICE on tailscale0. Refuse any bind error,
+including permission denial.
 See the [host and admission checks](design.md#tailnet-tcp-admission).
 Doctor opens no listener.
 
