@@ -3,16 +3,18 @@
 use anyhow::{Context, ensure};
 use duet_protocol::{
     Mode,
-    identity::{Admission, Ceiling, InviteId},
+    identity::{
+        Admission, Ceiling, InviteId, Prerequisites, StableNodeId, TailnetDecision, admit_tailnet,
+    },
 };
 use duet_relay::local::{LocalInvite, LocalSession};
 use p256::elliptic_curve::subtle::ConstantTimeEq;
-use sheprd_relay::{Endpoint, RouteId, client, wire::Key};
+use sheprd_relay::{RouteId, client, wire::Key};
 use tokio::sync::watch;
 
 use super::{
     keys::{dial_key, guest_keys},
-    link::{Invite, Secret},
+    link::{Destination, Invite, Secret},
 };
 use crate::rights::Rights;
 
@@ -28,6 +30,9 @@ pub(super) struct Record {
     limit: Ceiling,
     pub(super) dial: Key,
     tunnel: [u8; 32],
+    pin: Option<StableNodeId>,
+    pairing: bool,
+    paired: Option<LocalInvite>,
 }
 
 impl Record {
@@ -54,7 +59,7 @@ pub(super) struct Registry {
     pub(super) records: watch::Sender<Vec<Record>>,
     pub(super) rights: Rights,
     session: LocalSession,
-    relays: Vec<Endpoint>,
+    pub(super) destination: Destination,
     route: RouteId,
     fingerprint: [u8; 32],
 }
@@ -63,7 +68,7 @@ impl Registry {
     pub(super) fn new(
         session: LocalSession,
         mode: Mode,
-        relays: Vec<Endpoint>,
+        destination: Destination,
         route: RouteId,
         fingerprint: [u8; 32],
     ) -> Self {
@@ -71,18 +76,24 @@ impl Registry {
             records: watch::Sender::new(Vec::new()),
             rights: Rights::local(mode, session.clone()),
             session,
-            relays,
+            destination,
             route,
             fingerprint,
         }
     }
 
-    /// Only the host event loop mutates the registry after startup.
+    /// Only the host event loop issues invites.
     pub(super) fn issue(
         &self,
         handle: String,
-        limit: Ceiling,
+        pairing: bool,
+        pin: Option<StableNodeId>,
     ) -> anyhow::Result<(InviteId, Invite)> {
+        ensure!(
+            pin.is_none() || matches!(self.destination, Destination::Tailnet(_)),
+            "node pin requires tailnet"
+        );
+        let limit = Ceiling(if pairing { Mode::Auto } else { Mode::Bypass });
         let count = self.records.borrow().len();
         ensure!(count < MAX_INVITES, "This share has issued its 16 invites.");
         ensure!(
@@ -96,6 +107,9 @@ impl Registry {
             slots: std::sync::Arc::new(tokio::sync::Semaphore::new(TUNNELS_PER_INVITE)),
             display: crate::host::escaped(&handle),
             handle,
+            pin,
+            pairing,
+            paired: None,
             limit,
             dial: client::public(&dial_key(&secret.bytes()?)),
             tunnel: guest_keys(&secret.bytes()?).identity().x25519(),
@@ -104,12 +118,59 @@ impl Registry {
         Ok((
             id,
             Invite {
-                relays: self.relays.clone(),
+                destination: self.destination.clone(),
                 route: self.route,
                 fingerprint: self.fingerprint,
                 secret,
             },
         ))
+    }
+
+    /// The write lock serializes all contenders. Never use the pre-handshake
+    /// snapshot for pinning or replacement.
+    pub(super) fn bind(
+        &self,
+        id: InviteId,
+        peer: &crate::tailnet::tcp::Peer,
+        host: Prerequisites,
+    ) -> Result<LocalInvite, TailnetDecision> {
+        let mut result = Err(TailnetDecision::Revoked);
+        self.records.send_modify(|records| {
+            let Some(record) = records.iter_mut().find(|r| r.invite.id == id) else {
+                return;
+            };
+            let state = if record.invite.live() {
+                Admission::Live(record.limit)
+            } else {
+                Admission::Revoked
+            };
+            let decision = admit_tailnet(
+                state,
+                record.pin.as_ref(),
+                record.paired.is_some(),
+                Some(&peer.id),
+                host,
+            );
+            match decision {
+                TailnetDecision::Bind => record.pin = Some(peer.id.clone()),
+                TailnetDecision::Replace => {
+                    if let Some(old) = record.paired.take() {
+                        self.session.replace_connection(&old);
+                    }
+                },
+                TailnetDecision::Admit => {},
+                refusal => {
+                    result = Err(refusal);
+                    return;
+                },
+            }
+            let connection = record.invite.on_node(&peer.id, &peer.display);
+            if record.pairing {
+                record.paired = Some(connection.clone());
+            }
+            result = Ok(connection);
+        });
+        result
     }
 
     pub(super) fn revoke(&self, query: &str) -> anyhow::Result<InviteId> {

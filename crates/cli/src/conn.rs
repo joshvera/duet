@@ -96,9 +96,10 @@ impl Conn {
             Self::Local {
                 session,
                 from_guests,
-                ..
+                hosted,
             } => {
                 tokio::select! {
+                    () = hosted.stopped() => None,
                     message = from_guests.recv() => message,
                     () = tokio::time::sleep_until(session.expires_at()) => None,
                 }
@@ -112,6 +113,9 @@ impl Conn {
     pub(crate) fn ended(&self) -> &'static str {
         match self {
             Self::Relay(_) => "relay connection lost; the share ended",
+            Self::Local { hosted, .. } if hosted.tailnet() => {
+                "tailnet listener stopped or share expired"
+            },
             Self::Local { .. } => "the share expired; guests can no longer join",
             #[cfg(test)]
             Self::Fake { .. } => "the fake relay ended",

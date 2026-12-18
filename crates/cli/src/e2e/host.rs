@@ -8,7 +8,7 @@ use crate::rights::Rights;
 use anyhow::{Context, bail};
 use duet_protocol::{
     Mode,
-    identity::{Ceiling, InviteId},
+    identity::{InviteId, StableNodeId},
 };
 use duet_relay::local::LocalSession;
 use p256::ecdsa::SigningKey;
@@ -29,7 +29,7 @@ use super::{
     AbortOnDrop,
     invites::{Registry, dial_keys},
     keys::relay_key,
-    link::Invite,
+    link::{Destination, Invite},
     relays::Relay,
     serve,
 };
@@ -68,7 +68,21 @@ pub(crate) struct Hosted {
     share: Arc<Share>,
 }
 
+pub(super) mod direct;
+
 impl Hosted {
+    pub(crate) fn tailnet(&self) -> bool {
+        matches!(self.share.registry.destination, Destination::Tailnet(_))
+    }
+
+    pub(crate) async fn stopped(&mut self) {
+        if self.tailnet() {
+            let _ = self.listeners.join_next().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn add_listener(&mut self, state: watch::Receiver<Published>) {
         self.published.push(state);
@@ -126,7 +140,15 @@ impl Hosted {
     }
 
     pub(crate) fn issue(&self, handle: String) -> anyhow::Result<(InviteId, Invite)> {
-        self.share.registry.issue(handle, Ceiling(Mode::Bypass))
+        self.issue_pinned(handle, None)
+    }
+
+    pub(crate) fn issue_pinned(
+        &self,
+        handle: String,
+        pin: Option<StableNodeId>,
+    ) -> anyhow::Result<(InviteId, Invite)> {
+        self.share.registry.issue(handle, false, pin)
     }
 
     pub(crate) fn revoke(&self, query: &str) -> anyhow::Result<InviteId> {
@@ -217,22 +239,34 @@ pub(crate) fn prepare(
     mode: Mode,
     pair: Option<String>,
 ) -> anyhow::Result<(Hosted, Invite)> {
+    prepare_for(
+        session,
+        Destination::Relays(relays.iter().map(|r| r.endpoint.clone()).collect()),
+        mode,
+        pair,
+        None,
+    )
+}
+
+fn prepare_for(
+    session: LocalSession,
+    destination: Destination,
+    mode: Mode,
+    pair: Option<String>,
+    pin: Option<StableNodeId>,
+) -> anyhow::Result<(Hosted, Invite)> {
     let route_key = relay_key()?;
     let keys = Keys::generate()?;
     let identity = keys.identity();
     let registry = Registry::new(
         session.clone(),
         mode,
-        relays.iter().map(|r| r.endpoint.clone()).collect(),
+        destination,
         client::route(&route_key),
         identity.fingerprint(),
     );
-    let limit = if pair.is_some() {
-        Mode::Auto
-    } else {
-        Mode::Bypass
-    };
-    let (_, invite) = registry.issue(pair.unwrap_or_else(|| "default".into()), Ceiling(limit))?;
+    let pairing = pair.is_some();
+    let (_, invite) = registry.issue(pair.unwrap_or_else(|| "default".into()), pairing, pin)?;
     let share = Arc::new(Share {
         route: client::route(&route_key),
         route_key,
@@ -348,43 +382,65 @@ async fn guest(
 }
 
 async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    mut io: S,
+    io: S,
     dial: sheprd_relay::wire::Key,
     share: &Share,
     slots: &tokio::sync::Semaphore,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
-    let (tunnel, invite, _invite_slot, _relay_slot) = tokio::time::timeout_at(deadline, async {
-        let record = share
-            .registry
-            .records
-            .borrow()
-            .iter()
-            .find(|r| r.accepts_dial(&dial))
-            .cloned()
-            .context("unknown invite")?;
-
-        let invite_slot = record.slots.clone().try_acquire_owned().context("invite full")?;
-        let relay_slot = slots.try_acquire().context("relay full")?;
-        io.write_all(&share.hello).await?;
-        io.flush().await?;
-        let responder = Responder::session(&share.keys, share.route.as_bytes())?;
-        let tunnel = tokio::select! {
-            biased;
-            () = record.invite.cancelled() => bail!("invite revoked"),
-            accepted = stream::accept(io,&share.keys,responder,|remote|record.accepts(&dial,remote)) => accepted?,
-        };
-        anyhow::Ok((tunnel, record.invite, invite_slot, relay_slot))
-    })
-    .await??;
+    let _relay_slot = slots.try_acquire().context("relay full")?;
+    let (tunnel, invite, _invite_slot) =
+        tokio::time::timeout_at(deadline, handshake(io, dial, share)).await??;
     let _pump = AbortOnDrop(tunnel.task);
+    serve_invite(share, tunnel.io, invite).await;
+    Ok(())
+}
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut io: S,
+    dial: sheprd_relay::wire::Key,
+    share: &Share,
+) -> anyhow::Result<(
+    stream::Tunnel,
+    duet_relay::local::LocalInvite,
+    tokio::sync::OwnedSemaphorePermit,
+)> {
+    let record = share
+        .registry
+        .records
+        .borrow()
+        .iter()
+        .find(|r| r.accepts_dial(&dial))
+        .cloned()
+        .context("unknown invite")?;
+
+    let invite_slot = record
+        .slots
+        .clone()
+        .try_acquire_owned()
+        .context("invite full")?;
+    io.write_all(&share.hello).await?;
+    io.flush().await?;
+    let responder = Responder::session(&share.keys, share.route.as_bytes())?;
+    let tunnel = tokio::select! {
+        biased;
+        () = record.invite.cancelled() => bail!("invite revoked"),
+        accepted = stream::accept(io,&share.keys,responder,|remote|record.accepts(&dial,remote)) => accepted?,
+    };
+    anyhow::Ok((tunnel, record.invite, invite_slot))
+}
+
+async fn serve_invite(
+    share: &Share,
+    io: tokio::io::DuplexStream,
+    invite: duet_relay::local::LocalInvite,
+) {
     debug!("a guest joined over the end-to-end tunnel");
     tokio::select! {
         biased;
         () = invite.cancelled() => {},
-        () = serve::connection(tunnel.io, share.session.clone(),share.session.invited(invite.clone())) => {},
+        () = serve::connection(io, share.session.clone(),share.session.invited(invite.clone())) => {},
     }
-    Ok(())
 }
 
 #[cfg(test)]

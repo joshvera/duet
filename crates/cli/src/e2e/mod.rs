@@ -33,7 +33,7 @@ mod serve;
 pub(crate) use dial::{Dialed, Keep, dial};
 #[cfg(test)]
 pub(crate) use host::prepare;
-pub(crate) use host::{Hosted, host};
+pub(crate) use host::{Hosted, direct::tailnet, host};
 pub(crate) use link::Invite;
 pub(crate) use relays::choose as choose_relays;
 #[cfg(test)]
