@@ -481,7 +481,12 @@ changes that touch files the clone does not track or land where it ignores
 files, since `git status` would not show them. Approving the offer makes
 all guests read-only before the package leaves, even if the relay refuses
 it. The share stays open unless you choose `then: stop`, which ends it
-when the host receives the take notification.
+when the host receives the take notification. While an offer is outstanding,
+the host refuses to raise guest rights. Use `/duet withdraw` (or
+`share_handoff_withdraw`) to remove the package, including after a lost
+notice. Once the relay confirms removal you can raise rights again.
+Older relays ignore withdrawal. If it stays unconfirmed, stop the share
+and update the relay. Withdrawal cannot recall a copy already taken.
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/duet guests` lists who is connected, `/duet kick <name>`

@@ -283,7 +283,8 @@ Hosts: `duet share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `share_wait`, `share_post`, `share_audit`, the guest tools
    (`share_guests`, `share_kick`, `share_lock`, `share_guest_mode`,
    `share_limits`, `share_rules`, `share_cap`), the room's `share_room_*`
-   tools (see [Room](#room)), `share_handoff` (see [Handoff](#handoff)),
+   tools (see [Room](#room)), `share_handoff` and
+   `share_handoff_withdraw` (see [Handoff](#handoff)),
    `specialists`, and `ask_specialist` (see [Specialists](#specialists)),
    plus a `/duet` slash command per harness.
 2. The agent calls `share` when asked (or on `/duet share`) ("share this with Alex") or
@@ -939,7 +940,7 @@ nothing is read from anywhere but the host's own disk, by the host.
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
 conversation update, mode change, guest note, room message or room
-opening and closing (`room`), handoff offer, and when the session ends.
+opening and closing (`room`), handoff offer or withdrawal, and when the session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -1082,10 +1083,23 @@ client's dialog can ask one (in the shared session, like a mode request).
 - **After** (the link's side: `crates/cli/src/host/handoff.rs`): before
   sending either offer, the host sets the share to read-only and takes
   back higher guest modes (`Rights::cap`, #23), even on a read-only share.
-  Refusal leaves these limits in place. On `HandoffTaken`, the host notes
-  the take and reapplies read-only (default) or ends the share (`then: stop`).
-  A full queue can lose that notice, leaving the share open. A recorded share (`--record`)
-  keeps the offer, a refusal, and the take as events in its audit trail,
+  Refusal leaves these limits in place. While an offer is outstanding,
+  the host refuses raises for the share and individual guests, including
+  pairing approvals (`Mode::allowed_during_handoff`). A take queued before
+  a replacement offer's reply belongs to the previous offer.
+  On `HandoffTaken`, the host notes the take and reapplies read-only
+  (default) or ends the share (`then: stop`).
+  A full queue can lose that notice, leaving the share open and raises blocked.
+- **Withdrawal** (`share_handoff_withdraw`, `/duet withdraw`) sends
+  `HandoffWithdraw { request_id }`. Under the session lock the relay drops
+  the package (including any copy retained for retries), returns its memory
+  budget and answers `HandoffWithdrawn { request_id }` even if already empty.
+  Withdrawal cannot recall a copy already delivered. Only a matching reply
+  for the current offer lifts the restriction. Rights stay read-only until
+  explicitly raised. An older relay ignores the request and may keep the
+  package, so a guest list alone never confirms withdrawal.
+- **Recording** A recorded share (`--record`)
+  keeps the offer, a refusal, withdrawal and the take as events in its audit trail,
   never the package: the host's patches stay out of recordings. Guest
   messages can be recorded, so the instructions tell the new driver to
   deliver any return link or credential privately out of band.
@@ -1298,12 +1312,12 @@ and say "not allowed".
   sixty at most. `default` puts the guest back on the share's mode now.
 - Without a guest, sets the share's mode (bypass for ten minutes, as the
   key does). Setting the share's mode to the same or a lower one, by this
-  tool, the key, the host page, or a handoff offer, also ends every
-  guest's own mode above the new one: it takes rights back from everyone
-  at once. During a bypass, a raise is compared with the mode the share
-  returns to, not with bypass, so a mode set then cannot outlast the
-  bypass unasked; choosing bypass again is asked too, since it starts
-  its ten minutes again.
+  tool, the key, the host page, a handoff offer, or a taken handoff,
+  also ends every guest's own mode above the new one. This takes rights
+  back from everyone at once. During a bypass, a raise is compared with
+  the mode the share returns to. A mode set during bypass cannot outlast
+  it unasked. Choosing bypass again also requires approval because it
+  restarts the ten minutes.
 - The bypass running out is not a choice of mode: it returns to the mode
   before it and takes no guest's own mode back ("bypass ended: guests are
   now in mode ..."). So a guest's own mode given during a share bypass is
