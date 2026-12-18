@@ -2264,6 +2264,11 @@ The invalid cases are synthetic.
   Only missing discovery selects the CLI. A failed request or invalid
   answer stays failed. HTTP and command output each have a 2 MiB limit
   and a three-second deadline per probe.
+- Run probes with an empty environment and fixed executable paths.
+  Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
+  `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
+  `/usr/sbin/lsof`, `/sbin/route` and `/sbin/ifconfig`.
 - Match stable node ID and ownership across status and whois. For users,
   require both the numeric user ID and the raw, case-sensitive login
   to match. Reusing a login for a new account fails closed.

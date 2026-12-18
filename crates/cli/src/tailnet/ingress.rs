@@ -31,7 +31,7 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         let Ok(prefs) = transport.prefs().await else {
             return Refused("cannot read netfilter preferences");
         };
-        let rules = read("iptables", &["-S"]).await;
+        let rules = read("/usr/sbin/iptables", &["-S"]).await;
         return linux(status.ip, &prefs, rules.as_deref());
     }
     Refused("outbound routes cannot prove tunnel-only IPv4 ingress")
@@ -93,7 +93,12 @@ pub(super) async fn guest(status: &Status, ip: Ipv4Addr) -> Verdict {
     }
     let address = ip.to_string();
     if cfg!(target_os = "linux") {
-        let route = read("ip", &["-j", "-4", "route", "get", &address]).await;
+        let program = if std::path::Path::new("/usr/sbin/ip").is_file() {
+            "/usr/sbin/ip"
+        } else {
+            "/sbin/ip"
+        };
+        let route = read(program, &["-j", "-4", "route", "get", &address]).await;
         return linux_route(route.as_deref(), ip, status.ip);
     }
     if cfg!(target_os = "macos")

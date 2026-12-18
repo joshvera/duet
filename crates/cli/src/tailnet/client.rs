@@ -27,8 +27,12 @@ pub(super) enum Error {
 }
 
 pub(super) async fn output(program: &str, args: &[&str]) -> Result<Vec<u8>, Error> {
+    if !std::path::Path::new(program).is_absolute() {
+        return Err(Error::Command);
+    }
     timeout(DEADLINE, async {
         let mut child = Command::new(program)
+            .env_clear()
             .args(args)
             .stdin(Stdio::null())
             .stderr(Stdio::null())
@@ -150,10 +154,10 @@ impl Transport {
 
     async fn get(&self, query: Query) -> Result<Vec<u8>, Error> {
         if matches!(self, Self::Cli) {
-            let program = if cfg!(target_os = "macos") && std::path::Path::new(APP).is_file() {
-                APP
+            let program = if cfg!(target_os = "macos") {
+                "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
             } else {
-                "tailscale"
+                "/usr/bin/tailscale"
             };
             return match query {
                 Query::Status => output(program, &["status", "--json"]).await,
@@ -178,7 +182,6 @@ impl Transport {
         Ok(bytes)
     }
 }
-const APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
 
 #[cfg(test)]
 mod tests {
@@ -207,15 +210,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn refuses_path_lookup_even_for_an_installed_command() {
+        assert!(matches!(
+            output("echo", &["shim"]).await,
+            Err(Error::Command)
+        ));
+    }
+
+    #[tokio::test]
     async fn rejects_excessive_output_and_nonzero_exit() {
-        assert!(matches!(output("yes", &[]).await, Err(Error::Size)));
-        assert!(matches!(output("false", &[]).await, Err(Error::Command)));
+        assert!(matches!(
+            output("/usr/bin/yes", &[]).await,
+            Err(Error::Size)
+        ));
+        assert!(matches!(
+            output("/usr/bin/false", &[]).await,
+            Err(Error::Command)
+        ));
     }
 
     #[tokio::test(start_paused = true)]
     async fn bounds_a_silent_child() {
         assert!(matches!(
-            output("sleep", &["60"]).await,
+            output("/bin/sleep", &["60"]).await,
             Err(Error::Timeout)
         ));
     }
