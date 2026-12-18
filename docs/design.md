@@ -2285,7 +2285,8 @@ The invalid cases are synthetic.
   Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
   `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
-  `/bin/ps`, `/sbin/route` and `/sbin/ifconfig`.
+  `/bin/ps`, `/usr/sbin/netstat`, `/usr/sbin/sysctl`, `/sbin/route` and
+  `/sbin/ifconfig`.
 - Match stable node ID and ownership across status and whois. For users,
   require both the numeric user ID and the raw, case-sensitive login
   to match. Reusing a login for a new account fails closed.
@@ -2294,19 +2295,63 @@ The invalid cases are synthetic.
   Names are for display only. These conservative checks can refuse
   other control servers' ID and login formats. Dual-stack status is
   supported. Refuse IPv6 peer identities until ingress checks cover IPv6.
-- Linux requires kernel networking, LocalAPI prefs with netfilter on,
-  and visible iptables rules with a first INPUT jump to ts-input and
-  a reachable [CGNAT drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
-  Exclude the ChromeOS exception (100.115.92.0/23) from usable addresses.
-  On Linux, run as root to verify ingress with `iptables -S`.
-  Unreadable rules and native nftables-only setups fail closed.
-- macOS refuses host ingress. On the GUI 1.106.6 machine,
-  `netstat -rn -f inet` showed 100.64/10 via utun9. This describes
-  outbound selection and cannot exclude spoofed input on another
-  interface. The guest checks the selected utun's local address with
-  `ifconfig`. Linux checks the device and preferred source from
-  `ip -j -4 route get`. These are snapshots. A future connection needs
-  a fresh check.
+- The guest route probe checks the utun's local address on macOS, or
+  the device and preferred source from `ip -j -4 route get` on Linux.
+
+#### Tailnet TCP admission
+
+The future listener will trust `whois(source IP)` as a second factor.
+The guest must still prove possession of the invite secret. The threat
+is a connection with a tailnet source address that arrived outside
+Tailscale. A LAN attacker spoofing a peer's IPv4 address cannot see
+the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
+the handshake would require infeasible blind prediction of the server's
+initial sequence number. This argument applies only to TCP.
+
+If tailscaled stops, a route disappears, or an exit node or subnet
+router changes the reply path, an on-path LAN attacker (including one
+using ARP spoofing) could see the SYN-ACK and complete the handshake.
+A wildcard listener would also accept packets addressed to the LAN IP.
+Local processes, including other OS users, can connect to the host's own
+tailnet address and appear to whois as the host itself.
+
+Doctor reports host prerequisites. It never binds or listens. For example,
+`tailnet route: supported (bind to utun9, check_interface on, per-connection reply-path check)`.
+The future listener must use the following checks in order.
+
+1. **Check the host.** Require running kernel networking. Userspace
+   networking proxies peer addresses and has no suitable tunnel device.
+   On macOS require a unique up route for 100.64.0.0/10 via the utun
+   holding this node's IPv4. On the tested Mac, `netstat -rn -f inet`
+   showed utun9 and `net.inet.ip.check_interface` was 1.
+   [XNU's hybrid mode](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c)
+   normally drops packets addressed to that utun arriving on en0.
+   Forwarding can disable this protection. Value 0 explicitly reports
+   reply-path-only support. Refuse unreadable or unexpected values.
+   On Linux require the local IPv4 on tailscale0. Netfilter on with
+   a first INPUT jump to ts-input and a reachable
+   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go)
+   gives extra protection. Unreadable rules (common without root),
+   unverified preferences, nodivert and off still allow the route.
+   The TCP reply-path argument holds independently of packet filtering.
+2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
+   local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
+   using the kernel link index from `netstat -in`. Linux tries
+   SO_BINDTODEVICE and records address-only binding on permission
+   denial. All other binding errors fail closed.
+3. **Call `Host::admit` on every accept** with current status and
+   kernel endpoints. Reject local endpoint or tunnel changes, loopback,
+   self, addresses outside 100.64.0.0/10 and the ChromeOS exception
+   100.115.92.0/23. Recheck local address ownership and require the
+   exact peer route via the same device. macOS uses `route -n get`,
+   Linux uses `ip -j -4 route get` with the local source and TCP ports.
+   Only then validate whois for that peer, including its /32, ownership
+   and tailnet. Reject this host's stable node ID even if ownership
+   differs. A successful result supplies a node for invite verification.
+
+Route lookups are snapshots. They cannot reconstruct the SYN-ACK path
+if routes changed during the handshake. Bound simultaneous probes when
+adding the listener. No listener or invite exchange ships in this step.
 
 ## Decisions
 
