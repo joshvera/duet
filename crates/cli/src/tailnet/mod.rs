@@ -2,7 +2,7 @@
 mod client;
 mod identity;
 mod ingress;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 mod mac;
 
 use std::net::Ipv4Addr;

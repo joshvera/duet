@@ -2264,12 +2264,18 @@ The invalid cases are synthetic.
   and its `ipnport` symlink. Unlike upstream, prefer the root-owned
   0644 `sameuserproof-ro-<port>`. Use the root:admin 0640 read-write
   proof only if the read-only file is absent. Invalid or unreadable
-  proofs fail closed. For App Store builds, check the current user's
-  IPNExtension open files. At discovery and before each authenticated
-  request, require lsof to show one IPv4 listener on the exact loopback
-  endpoint, owned by root or a current-user process named Tailscale
-  or IPNExtension. Process names do not prove code identity and the
-  listener can change between inspection and connection. Follow the
+  proofs fail closed. Refuse App Store IPNExtension installations because
+  their proof layout is unsupported. Unprivileged macOS socket listings
+  can omit root listeners. At discovery and before each authenticated
+  request, reopen the publication and use bounded `/bin/ps` output
+  (numeric UID, state, elapsed time and executable path) to require one
+  live root daemon. Accept `tailscaled` or the macsys network extension
+  under `/Library/SystemExtensions/<UUID>/`. Require the link and every
+  present proof for its port to be at least as recent as the daemon's
+  start, allowing five seconds of skew. Refuse port changes. This assumes
+  the publishing daemon holds the port. Process names cannot prove code
+  identity, a fast restart can fall within the skew, and the listener can
+  change between inspection and connection. Follow the
   [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
   for loopback, Host and Basic auth. Disable proxies and redirects.
   Only missing discovery selects the CLI. A failed request or invalid
@@ -2279,7 +2285,7 @@ The invalid cases are synthetic.
   Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
   `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
-  `/usr/sbin/lsof`, `/sbin/route` and `/sbin/ifconfig`.
+  `/bin/ps`, `/sbin/route` and `/sbin/ifconfig`.
 - Match stable node ID and ownership across status and whois. For users,
   require both the numeric user ID and the raw, case-sensitive login
   to match. Reusing a login for a new account fails closed.

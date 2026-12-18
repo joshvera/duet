@@ -23,8 +23,8 @@ pub(super) enum Error {
     #[error("socket owner must be root or the current user")]
     SocketOwner,
     #[cfg(target_os = "macos")]
-    #[error("untrusted macOS proof or listener")]
-    Gui,
+    #[error(transparent)]
+    Gui(#[from] crate::tailnet::mac::Refusal),
     #[error("LocalAPI request failed")]
     Request,
     #[error("LocalAPI returned {0}")]
@@ -192,13 +192,15 @@ impl Transport {
                 Query::Prefs => Err(Error::Request),
             };
         }
-        let request = self.request(query)?;
-        #[cfg(target_os = "macos")]
-        if let Self::Gui(port, _) = self
-            && !crate::tailnet::mac::listener(*port).await
-        {
-            return Err(Error::Gui);
-        }
+        let request = match self {
+            // Reopen the publication so the checked proof is the one we send.
+            #[cfg(target_os = "macos")]
+            Self::Gui(port, _) => match crate::tailnet::mac::discover().await? {
+                Some(ref gui @ Self::Gui(now, _)) if now == *port => gui.request(query)?,
+                _ => return Err(crate::tailnet::mac::Refusal::Changed.into()),
+            },
+            _ => self.request(query)?,
+        };
         let mut response = request.send().await.map_err(|_| Error::Request)?;
         if response.status() != StatusCode::OK {
             return Err(Error::Http(response.status()));

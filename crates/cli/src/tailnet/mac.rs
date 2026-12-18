@@ -1,245 +1,248 @@
-//! https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go
-//! readMacsysProof and readMacosSameUserProof. Prefer the read-only proof.
-use crate::tailnet::client::Transport;
-use secrecy::SecretString;
+//! macsys publication: https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go
+use std::{
+    os::unix::fs::MetadataExt,
+    path::Path,
+    time::{Duration, SystemTime},
+};
 
-fn proof(port: &str, token: &str) -> Option<Transport> {
-    let number = port.parse::<u16>().ok()?;
-    let token = token.strip_suffix('\n').unwrap_or(token);
-    if number == 0
-        || number.to_string() != port
-        || token.len() != 20
-        || !token.bytes().all(|b| b.is_ascii_hexdigit())
-    {
+use rustix::fs::OFlags;
+use secrecy::SecretString;
+use tokio::{fs, io::AsyncReadExt};
+
+use crate::tailnet::client::{Error, Transport, output};
+
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Refusal {
+    #[error("root Tailscale daemon not running")]
+    Absent,
+    #[error("multiple root Tailscale daemons")]
+    Ambiguous,
+    #[error("unsupported App Store IPNExtension proof layout")]
+    AppStore,
+    #[error("cannot determine Tailscale daemon start time")]
+    Start,
+    #[error("macOS proof or ipnport files older than daemon")]
+    Stale,
+    #[error("wrong ownership, type or mode on macOS Tailscale directory, link or proof")]
+    Permissions,
+    #[error("cannot read macOS Tailscale publication")]
+    Read,
+    #[error("invalid macOS ipnport or proof contents")]
+    Invalid,
+    #[error("macOS Tailscale publication changed")]
+    Changed,
+}
+
+fn macsys(command: &str) -> bool {
+    let Some((uuid, suffix)) = command
+        .strip_prefix("/Library/SystemExtensions/")
+        .and_then(|path| path.split_once('/'))
+    else {
+        return false;
+    };
+    suffix
+        == "io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension"
+        && uuid.len() == 36
+        && uuid.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+// Darwin ps etime is [[days-]hh:]mm:ss, including 60:00 at exactly one hour.
+fn elapsed(value: &str) -> Option<Duration> {
+    let (days, clock) = value.split_once('-').unwrap_or(("0", value));
+    let (left, seconds) = clock.rsplit_once(':')?;
+    let (hours, minutes) = left.split_once(':').unwrap_or(("0", left));
+    let days = days.parse::<u32>().ok()?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u32>().ok()?;
+    let seconds = seconds.parse::<u32>().ok()?;
+    if hours > 24 || minutes > 60 || seconds >= 60 {
         return None;
     }
-    Some(Transport::Gui(number, SecretString::from(token)))
+    Some(Duration::from_secs(
+        u64::from(days) * 86400 + u64::from(hours * 3600 + minutes * 60 + seconds),
+    ))
 }
 
-fn app_store(output: &str) -> Option<Transport> {
-    let mut proofs = output.lines().filter_map(|line| {
-        let (_, name) = line
-            .strip_prefix('n')?
-            .split_once(".tailscale.ipn.macos/sameuserproof-")?;
-        let (port, token) = name.split_once('-')?;
-        proof(port, token)
-    });
-    let only = proofs.next()?;
-    proofs.next().is_none().then_some(only)
-}
-
-// Require a single IPv4 listener on exactly the address we will dial.
-// lsof may include a file descriptor field even without -Ff.
-fn trusted_listener(output: &str, port: u16, uid: u32) -> bool {
-    let mut fields = output.lines();
-    let Some(pid) = fields.next().and_then(|s| s.strip_prefix('p')) else {
-        return false;
-    };
-    if !pid.parse::<u32>().is_ok_and(|id| id > 0) {
-        return false;
-    }
-    let mut command = None;
-    let mut owner = None;
-    let mut address = None;
-    for field in fields {
-        match field.as_bytes().first() {
-            Some(b'c') if command.is_none() => command = Some(&field[1..]),
-            Some(b'u') if owner.is_none() => {
-                let Ok(id) = field[1..].parse::<u32>() else {
-                    return false;
-                };
-                owner = Some(id);
-            },
-            Some(b'n') if address.is_none() => address = Some(&field[1..]),
-            Some(b'f') => {},
-            _ => return false,
+fn daemon_start(rows: &str, now: SystemTime) -> Result<Option<SystemTime>, Refusal> {
+    let mut start = None;
+    let mut app_store = false;
+    for row in rows.lines() {
+        let mut fields = row.split_ascii_whitespace();
+        let (Some(uid), Some(state), Some(age)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if state.starts_with('Z') {
+            continue;
         }
+        let Some(command) = fields.next() else {
+            continue;
+        };
+        if fields.next().is_some() {
+            continue;
+        }
+        let name = command.rsplit('/').next();
+        app_store |= name == Some("IPNExtension");
+        if uid != "0" || !(macsys(command) || name == Some("tailscaled")) {
+            continue;
+        }
+        if start.is_some() {
+            return Err(Refusal::Ambiguous);
+        }
+        start = Some(
+            now.checked_sub(elapsed(age).ok_or(Refusal::Start)?)
+                .ok_or(Refusal::Start)?,
+        );
     }
-    address == Some(format!("127.0.0.1:{port}").as_str())
-        && (owner == Some(0)
-            || (owner == Some(uid) && matches!(command, Some("Tailscale" | "IPNExtension"))))
+    if start.is_none() && app_store {
+        return Err(Refusal::AppStore);
+    }
+    Ok(start)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) async fn listener(port: u16) -> bool {
-    let Ok(bytes) = crate::tailnet::client::output(
-        "/usr/sbin/lsof",
-        &[
-            "-nP",
-            "+c",
-            "0",
-            &format!("-i4TCP:{port}"),
-            "-sTCP:LISTEN",
-            "-Fpcun",
-        ],
-    )
-    .await
-    else {
-        return false;
-    };
-    std::str::from_utf8(&bytes)
-        .is_ok_and(|s| trusted_listener(s, port, rustix::process::getuid().as_raw()))
+async fn running() -> Result<Option<SystemTime>, Error> {
+    let bytes = output("/bin/ps", &["-axww", "-o", "uid=,state=,etime=,comm="]).await?;
+    // Sampling after ps conservatively rounds the start time later.
+    Ok(daemon_start(
+        &String::from_utf8_lossy(&bytes),
+        SystemTime::now(),
+    )?)
 }
 
-#[cfg(target_os = "macos")]
-pub(super) async fn discover() -> Result<Option<Transport>, crate::tailnet::client::Error> {
-    use crate::tailnet::client::{Error, output};
-    let root = std::path::Path::new("/Library/Tailscale");
-    match tokio::fs::symlink_metadata(root.join("ipnport")).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-        _ => {
-            // macOS admin group is gid 80.
-            return discover_at(root, 0, 80, listener)
-                .await
-                .map(Some)
-                .ok_or(Error::Gui);
-        },
-    }
-    let uid = format!("-u{}", rustix::process::getuid().as_raw());
-    let Ok(bytes) = output(
-        "/usr/sbin/lsof",
-        &["-n", "-a", &uid, "-c", "IPNExtension", "-F"],
-    )
-    .await
-    else {
-        return Ok(None);
-    };
-    let gui = app_store(std::str::from_utf8(&bytes).map_err(|_| Error::Gui)?);
-    if let Some(Transport::Gui(port, _)) = &gui
-        && !listener(*port).await
+pub(super) async fn discover() -> Result<Option<Transport>, Error> {
+    let root = Path::new("/Library/Tailscale");
+    if let Err(e) = fs::symlink_metadata(root.join("ipnport")).await
+        && e.kind() == std::io::ErrorKind::NotFound
     {
-        return Err(Error::Gui);
+        // Identify unsupported App Store installs before considering CLI fallback.
+        running().await?;
+        return Ok(None);
     }
-    Ok(gui)
+    // macOS admin group is gid 80.
+    discover_at(root, 0, 80, running).await.map(Some)
 }
 
-#[cfg(target_os = "macos")]
 async fn discover_at(
-    root: &std::path::Path,
+    root: &Path,
     owner: u32,
     admin: u32,
-    listening: impl AsyncFn(u16) -> bool,
-) -> Option<Transport> {
-    use rustix::fs::OFlags;
-    use std::os::unix::fs::MetadataExt;
-    use tokio::{fs, io::AsyncReadExt};
-
+    running: impl AsyncFn() -> Result<Option<SystemTime>, Error>,
+) -> Result<Transport, Error> {
     let directory =
         checked_open(root, owner, 0o40755, OFlags::DIRECTORY | OFlags::NOFOLLOW).await?;
     let link = root.join("ipnport");
     let ipnport = checked_open(&link, owner, 0o120755, OFlags::SYMLINK).await?;
-    let target = fs::read_link(&link).await.ok()?;
-    let port = target.to_str()?;
-    let number = port.parse::<u16>().ok()?;
+    let target = fs::read_link(&link).await.map_err(|_| Refusal::Read)?;
+    let port = target.to_str().ok_or(Refusal::Invalid)?;
+    let number = port.parse::<u16>().map_err(|_| Refusal::Invalid)?;
     if number == 0 || number.to_string() != port {
-        return None;
+        return Err(Refusal::Invalid.into());
     }
 
     let ro = root.join(format!("sameuserproof-ro-{port}"));
-    let file = match fs::symlink_metadata(&ro).await {
+    let rw = root.join(format!("sameuserproof-{port}"));
+    let mut oldest = modified(&ipnport).await?;
+    let (path, mut file) = match fs::symlink_metadata(&ro).await {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let rw = root.join(format!("sameuserproof-{port}"));
             let file = checked_open(&rw, owner, 0o100640, OFlags::NOFOLLOW).await?;
-            if file.metadata().await.ok()?.gid() != admin {
-                return None;
+            if file.metadata().await.map_err(|_| Refusal::Read)?.gid() != admin {
+                return Err(Refusal::Permissions.into());
             }
-            file
+            (rw, file)
         },
-        _ => checked_open(&ro, owner, 0o100644, OFlags::NOFOLLOW).await?,
+        _ => {
+            let file = checked_open(&ro, owner, 0o100644, OFlags::NOFOLLOW).await?;
+            // Non-admin users can stat the companion proof but cannot read it.
+            match fs::symlink_metadata(&rw).await {
+                Ok(meta) => {
+                    if meta.uid() != owner || meta.gid() != admin || meta.mode() != 0o100640 {
+                        return Err(Refusal::Permissions.into());
+                    }
+                    oldest = oldest.min(meta.modified().map_err(|_| Refusal::Read)?);
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
+                Err(_) => return Err(Refusal::Read.into()),
+            }
+            (ro, file)
+        },
     };
+    oldest = oldest.min(modified(&file).await?);
     let mut token = String::new();
-    file.take(22).read_to_string(&mut token).await.ok()?;
-    let gui = proof(port, &token)?;
+    (&mut file)
+        .take(22)
+        .read_to_string(&mut token)
+        .await
+        .map_err(|_| Refusal::Read)?;
+    let token = token.strip_suffix('\n').unwrap_or(&token);
+    if token.len() != 20 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Refusal::Invalid.into());
+    }
+    let start = running().await?.ok_or(Refusal::Absent)?;
+    if start
+        .duration_since(oldest)
+        .is_ok_and(|age| age > Duration::from_secs(5))
+    {
+        return Err(Refusal::Stale.into());
+    }
     if !still_published(root, &directory).await
         || !still_published(&link, &ipnport).await
-        || !listening(number).await
+        || !still_published(&path, &file).await
     {
-        return None;
+        return Err(Refusal::Changed.into());
     }
-    Some(gui)
+    Ok(Transport::Gui(number, SecretString::from(token)))
 }
 
-#[cfg(target_os = "macos")]
+async fn modified(file: &fs::File) -> Result<SystemTime, Refusal> {
+    file.metadata()
+        .await
+        .and_then(|m| m.modified())
+        .map_err(|_| Refusal::Read)
+}
+
 async fn checked_open(
-    path: &std::path::Path,
+    path: &Path,
     uid: u32,
     mode: u32,
-    flags: rustix::fs::OFlags,
-) -> Option<tokio::fs::File> {
-    use std::os::unix::fs::MetadataExt;
-    use tokio::fs;
-    let before = fs::symlink_metadata(path).await.ok()?;
+    flags: OFlags,
+) -> Result<fs::File, Refusal> {
+    let before = fs::symlink_metadata(path)
+        .await
+        .map_err(|_| Refusal::Read)?;
     if before.uid() != uid || before.mode() != mode {
-        return None;
+        return Err(Refusal::Permissions);
     }
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(
-            (flags | rustix::fs::OFlags::NONBLOCK)
+            (flags | OFlags::NONBLOCK)
                 .bits()
                 .try_into()
-                .ok()?,
+                .map_err(|_| Refusal::Read)?,
         )
         .open(path)
         .await
-        .ok()?;
-    let after = file.metadata().await.ok()?;
+        .map_err(|_| Refusal::Read)?;
+    let after = file.metadata().await.map_err(|_| Refusal::Read)?;
     (after.dev() == before.dev()
         && after.ino() == before.ino()
         && after.uid() == uid
         && after.mode() == mode)
         .then_some(file)
+        .ok_or(Refusal::Changed)
 }
 
-#[cfg(target_os = "macos")]
-async fn still_published(path: &std::path::Path, file: &tokio::fs::File) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    match (
-        tokio::fs::symlink_metadata(path).await,
-        file.metadata().await,
-    ) {
+async fn still_published(path: &Path, file: &fs::File) -> bool {
+    match (fs::symlink_metadata(path).await, file.metadata().await) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
 }
 
-#[test]
-fn listener_requires_one_matching_loopback_owner() {
-    let good = "p123\ncIPNExtension\nu501\nf8\nn127.0.0.1:4321\n";
-    assert!(trusted_listener(good, 4321, 501));
-    assert!(trusted_listener(&good.replace("u501", "u0"), 4321, 501));
-    assert!(trusted_listener(
-        &good.replace("IPNExtension", "Tailscale"),
-        4321,
-        501
-    ));
-    for bad in [
-        good.replace("u501", "u502"),
-        good.replace("IPNExtension", "shim"),
-        good.replace("127.0.0.1", "*"),
-        good.replace("4321", "1234"),
-        format!("{good}{good}"),
-        String::new(),
-    ] {
-        assert!(!trusted_listener(&bad, 4321, 501));
-    }
-}
-
-#[test]
-fn parses_both_proof_formats_and_refuses_ambiguity() {
-    let line = "n/path/group.io.tailscale.ipn.macos/sameuserproof-4321-0123456789abcdef0123";
-    assert!(matches!(app_store(line), Some(Transport::Gui(4321, _))));
-    assert!(app_store(&format!("{line}\n{line}")).is_none());
-    assert!(matches!(
-        proof("1234", "0123456789abcdef0123\n"),
-        Some(Transport::Gui(1234, _))
-    ));
-    assert!(proof("0", "0123456789abcdef0123").is_none());
-    assert!(proof("1234", "bad").is_none());
-    assert!(proof("1234", "0123456789abcdef0123\n\n").is_none());
-}
-
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use secrecy::ExposeSecret;
@@ -256,8 +259,53 @@ mod tests {
         }
     }
 
+    const MACSYS: &str = "/Library/SystemExtensions/01234567-89AB-CDEF-0123-456789ABCDEF/io.tailscale.ipn.macsys.network-extension.systemextension/Contents/MacOS/io.tailscale.ipn.macsys.network-extension";
+
+    #[test]
+    fn recognizes_only_live_root_daemons() -> anyhow::Result<()> {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(200_000);
+        let gui = "501 S 00:30 /Applications/Tailscale.app/Contents/MacOS/Tailscale";
+        for row in [
+            format!("501 S 00:01 {MACSYS}"),
+            format!("0 Z 00:01 {MACSYS}"),
+            format!("0 S 00:01 {MACSYS}.fake"),
+            format!("0 S 00:01 {}", MACSYS.replace("01234567", "bad")),
+            format!("0 S 00:01 /tmp{MACSYS}"),
+            "0 S 00:01 /tmp/faketailscaled".into(),
+            "501 S 00:01 tailscaled".into(),
+        ] {
+            assert!(
+                daemon_start(&format!("{gui}\n{row}"), now)?.is_none(),
+                "{row}"
+            );
+        }
+        for (row, seconds) in [
+            (format!("0 Ss 01-01:02:03 {MACSYS}"), 90123),
+            ("0 S 02:03:04 /usr/local/bin/tailscaled".into(), 7384),
+            ("0 R 01:01 tailscaled".into(), 61),
+        ] {
+            assert_eq!(
+                daemon_start(&format!("{gui}\n{row}"), now)?,
+                Some(now - Duration::from_secs(seconds))
+            );
+        }
+        assert!(matches!(
+            daemon_start("501 S 00:01 /path/IPNExtension", now),
+            Err(Refusal::AppStore)
+        ));
+        assert!(matches!(
+            daemon_start("0 S invalid tailscaled", now),
+            Err(Refusal::Start)
+        ));
+        assert!(matches!(
+            daemon_start("0 S 00:01 tailscaled\n0 R 00:02 tailscaled", now),
+            Err(Refusal::Ambiguous)
+        ));
+        Ok(())
+    }
+
     #[tokio::test]
-    async fn discovery_requires_a_trusted_listener_and_secure_publication() -> anyhow::Result<()> {
+    async fn discovery_requires_a_root_daemon_and_secure_publication() -> anyhow::Result<()> {
         let uid = rustix::process::getuid().as_raw();
         let gid = rustix::process::getgid().as_raw();
         let path = std::env::temp_dir().join(format!(
@@ -276,40 +324,83 @@ mod tests {
         fs::set_permissions(&rw, fs::Permissions::from_mode(0o640))?;
         fs::write(&ro, "bbbbbbbbbbbbbbbbbbbb\n")?;
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o644))?;
-        let listening = async |port| port == 4321;
+        let processes = format!("    0 Ss 01-00:00:00 {MACSYS}\n");
+        let now = fs::symlink_metadata(&link)?.modified()?;
+        let running = async || Ok(daemon_start(&processes, now)?);
         let token = |gui| match gui {
-            Some(Transport::Gui(4321, token)) => Some(token.expose_secret().to_owned()),
+            Ok(Transport::Gui(4321, token)) => Some(token.expose_secret().to_owned()),
             _ => None,
         };
         assert_eq!(
-            token(discover_at(root, uid, gid, listening).await).as_deref(),
+            token(discover_at(root, uid, gid, running).await).as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbb")
         );
+        assert!(matches!(
+            discover_at(root, uid, gid, async || Ok(None)).await,
+            Err(Error::Gui(Refusal::Absent))
+        ));
+        assert!(matches!(
+            discover_at(root, uid ^ 1, gid, running).await,
+            Err(Error::Gui(Refusal::Permissions))
+        ));
+
+        // Hold both proofs newer than the link to isolate the skew boundary.
+        let fresh = now + Duration::from_secs(10);
+        let stale = now - Duration::from_secs(6);
+        for proof in [&ro, &rw] {
+            fs::File::open(proof)?.set_modified(fresh)?;
+        }
         assert!(
-            discover_at(root, uid, gid, async |_| false).await.is_none(),
-            "untrusted listener"
+            discover_at(root, uid, gid, async || Ok(Some(
+                now + Duration::from_secs(5)
+            )))
+            .await
+            .is_ok()
         );
-        assert!(discover_at(root, uid ^ 1, gid, listening).await.is_none());
+        assert!(matches!(
+            discover_at(root, uid, gid, async || Ok(Some(
+                now + Duration::from_secs(6)
+            )))
+            .await,
+            Err(Error::Gui(Refusal::Stale))
+        ));
+        for proof in [&ro, &rw] {
+            let file = fs::File::open(proof)?;
+            file.set_modified(stale)?;
+            assert!(
+                matches!(
+                    discover_at(root, uid, gid, async || Ok(Some(now))).await,
+                    Err(Error::Gui(Refusal::Stale))
+                ),
+                "stale {proof:?}"
+            );
+            file.set_modified(fresh)?;
+        }
         fs::set_permissions(root, fs::Permissions::from_mode(0o777))?;
-        assert!(discover_at(root, uid, gid, listening).await.is_none());
+        assert!(discover_at(root, uid, gid, running).await.is_err());
         fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o666))?;
-        assert!(discover_at(root, uid, gid, listening).await.is_none());
+        assert!(discover_at(root, uid, gid, running).await.is_err());
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o644))?;
-        fs::write(&ro, "bad")?;
-        assert!(discover_at(root, uid, gid, listening).await.is_none());
+        for bad in ["bad", "bbbbbbbbbbbbbbbbbbbb\n\n", "zzzzzzzzzzzzzzzzzzzz"] {
+            fs::write(&ro, bad)?;
+            assert!(matches!(
+                discover_at(root, uid, gid, running).await,
+                Err(Error::Gui(Refusal::Invalid))
+            ));
+        }
         fs::remove_file(&ro)?;
         symlink(&rw, &ro)?;
-        assert!(discover_at(root, uid, gid, listening).await.is_none());
+        assert!(discover_at(root, uid, gid, running).await.is_err());
         fs::remove_file(&ro)?;
         assert_eq!(
-            token(discover_at(root, uid, gid, listening).await).as_deref(),
+            token(discover_at(root, uid, gid, running).await).as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaa")
         );
-        assert!(discover_at(root, uid, gid ^ 1, listening).await.is_none());
+        assert!(discover_at(root, uid, gid ^ 1, running).await.is_err());
         fs::remove_file(&link)?;
         symlink("04321", &link)?;
-        assert!(discover_at(root, uid, gid, listening).await.is_none());
+        assert!(discover_at(root, uid, gid, running).await.is_err());
         Ok(())
     }
 }
