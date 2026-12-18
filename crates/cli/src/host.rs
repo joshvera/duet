@@ -40,6 +40,7 @@ use crate::{
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) mod handoff;
+pub(crate) mod invites;
 mod opening;
 mod owner;
 mod record;
@@ -153,6 +154,7 @@ pub(crate) enum Event {
     ListGuests(oneshot::Sender<Vec<GuestStatus>>),
     /// End one guest's access, by id.
     Kick(String),
+    Invite(invites::Control),
     /// Close the share to new guests, or open it again.
     Lock(bool),
     /// A handoff's snapshot or offer (`host::handoff`).
@@ -493,7 +495,13 @@ impl Link {
                 mode,
                 lasting,
             } => {
-                self.pairing = None;
+                if self
+                    .rights
+                    .invite(&guest)
+                    .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1))
+                {
+                    self.pairing = None;
+                }
                 self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
                     .await?
             },
@@ -524,7 +532,17 @@ impl Link {
                 self.lists.push_back((reply, self.rights.counted()));
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
+            Event::Invite(command) => self.invite_control(command, events_tx, supervisor),
             Event::Kick(guest) => {
+                if let Some(invite) = self.rights.invite(&guest) {
+                    self.revoke_invite(&invite.id.to_string())?;
+                    self.note(format!("revoked invite {}", invite.id), supervisor)
+                        .await;
+                    return Ok(true);
+                }
+                if matches!(self.conn, Conn::Local { .. }) {
+                    return Ok(true);
+                }
                 self.pairing = None;
                 self.rights.forget(&guest);
                 let text = format!("the host removed guest {}", printable(&guest, 40));
@@ -628,7 +646,7 @@ impl Link {
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                     ledger: ledger.clone(),
-                    ended: Ended::of(&self.ended),
+                    ended: Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref()),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -648,6 +666,12 @@ impl Link {
                         .over_rate(request_id, guest.as_ref(), over, supervisor)
                         .await;
                 }
+                if guest
+                    .as_ref()
+                    .is_some_and(|g| !self.rights.permits(&g.id, mode))
+                {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 let current = self.rights.mode_of(guest.as_ref(), now);
                 let asked = Action::RequestMode { mode };
                 if current.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
@@ -656,13 +680,17 @@ impl Link {
                 if mode <= current {
                     return self.done(request_id, Outcome::Done, supervisor).await;
                 }
+                let mut who = guests::who(guest.as_ref());
+                if let Some(label) = guest.as_ref().and_then(|g| self.invite_label(g)) {
+                    who.push_str(&format!(" and all holders of {label}"));
+                }
                 let answer = supervisor.ask(&Asked {
-                    who: guests::who(guest.as_ref()),
+                    who,
                     request: Request::Mode(mode),
                 });
                 let events_tx = events_tx.clone();
                 let kicked = self.kicked.clone();
-                let ended = Ended::of(&self.ended);
+                let ended = Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref());
                 tokio::spawn(async move {
                     // Withdrawn when the share ends: it grants nothing then.
                     let Some(answer) = ended.answer(answer).await else {
@@ -722,21 +750,34 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    if let Some(pair) = self.pair.take()
+                    if self
+                        .rights
+                        .invite(&guest.id)
+                        .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1))
+                        && let Some(pair) = self.pair.take()
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))
                     {
                         self.pairing = pair.ask(guest.clone(), supervisor);
                     }
                 }
-                let who = guests::who(Some(&guest));
+                let mut who = guests::who(Some(&guest));
+                if let Some(label) = self.invite_label(&guest) {
+                    who = format!("{label}, {who}");
+                }
                 let what = match change {
                     GuestChange::Joined => "joined".to_owned(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {
-                    self.pairing = None;
+                    if self
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|p| p.guest.id == guest.id)
+                    {
+                        self.pairing = None;
+                    }
                     self.rights.forget(&guest.id);
                 }
                 let code = match change {
@@ -786,6 +827,9 @@ impl Link {
                         .code_over_rate(request_id, &guest, over, supervisor)
                         .await;
                 }
+                if self.rights.identity(&guest.id).is_none() {
+                    return Ok(());
+                }
                 let Some(admitted) = self.code.admit(&guest) else {
                     let result = CodeResult::Error {
                         message: code::BUSY.to_owned(),
@@ -797,7 +841,7 @@ impl Link {
                 };
                 let (code, kicked) = (self.code.clone(), self.kicked.clone());
                 let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
-                let ended = Ended::of(&self.ended);
+                let ended = Ended::of(&self.ended).for_guest(&self.rights, Some(&guest));
                 tokio::spawn(async move {
                     let _admitted = admitted;
                     let summary = call.clone();

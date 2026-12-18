@@ -14,7 +14,8 @@ use crate::{
 };
 
 const WARNING: &str = "Recording on. Saves what guests see and do, including private work.";
-const NOTICE: &str = "One unverified connection, even a viewer. No rejoin.";
+const NOTICE: &str =
+    "One reusable invite. Approving auto covers every holder until reduced or revoked.";
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -56,18 +57,15 @@ impl Pair {
     pub(crate) const VIA: Transport = Transport::Sheprd;
 
     pub(crate) fn new(name: String) -> anyhow::Result<Self> {
-        let name = name.trim();
-        ensure!(
-            !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control),
-            "pair needs a name of 1 to 64 bytes without control characters"
-        );
-        Ok(Self(escaped(name)))
+        Ok(Self(
+            crate::host::invites::handle(&name).map_err(anyhow::Error::msg)?,
+        ))
     }
 
     pub(crate) fn offer(&self, code: CodeAccess) -> Offer {
         Offer {
             code,
-            admit: Some(1),
+            pair: Some(self.0.clone()),
             ..Offer::default()
         }
     }
@@ -76,7 +74,7 @@ impl Pair {
         format!(
             "share {} read-only with {} via Sheprd for 2h. {WARNING} {NOTICE}",
             escaped(label),
-            self.0
+            escaped(&self.0)
         )
     }
 
@@ -96,9 +94,9 @@ impl Pair {
             return None;
         }
         let change = format!(
-            "give {} auto until share end (first connection, unverified). Confirm with {} out of band. Plain prompts pass. Keys and critical input still ask. Recording on.",
+            "give {} and all holders of this invite auto until share end, including reconnects. Confirm with {} out of band. Plain prompts pass. Keys and critical input still ask. Recording on.",
             guests::who(Some(&guest)),
-            self.0
+            escaped(&self.0)
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
         Some(Pending { guest, answer })
@@ -108,7 +106,7 @@ impl Pair {
 /// Owned by the link so leaving, kicking or reducing rights withdraws
 /// the question, including a yes that hasn't been applied yet.
 pub(crate) struct Pending {
-    guest: Guest,
+    pub(crate) guest: Guest,
     answer: BoxFuture<'static, Answer>,
 }
 

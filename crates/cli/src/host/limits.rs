@@ -190,7 +190,11 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
         if self.rights.expire(&guest, lease) {
-            self.pairing = None;
+            // The lease key survives reconnect. An unrelated invite's
+            // timer must not withdraw the initial pairing grant.
+            if guest == duet_protocol::identity::InviteId(1).to_string() {
+                self.pairing = None;
+            }
             self.conn
                 .send(&HostMessage::GuestMode { guest, mode: None })
                 .await?;
