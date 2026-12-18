@@ -9,7 +9,7 @@ use duet_protocol::{
 };
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use tokio::sync::{mpsc, watch};
 
 use super::{Answer, Event, printable};
@@ -228,13 +228,24 @@ impl Route {
             {
                 return self.refuse_for_cap(request_id, guest, usage, note).await;
             }
+            let mut delivery =
+                std::pin::pin!(guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked));
+            let mut started = false;
             let result = tokio::select! {
                 biased;
                 () = self.ended.over() => Err("the share ended"),
                 () = revoked => Err("guest rights changed"),
-                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => Ok(outcome),
+                outcome = async {
+                    started = true;
+                    delivery.as_mut().await
+                } => Ok(outcome),
             };
             let outcome = match result {
+                // Cancellation can win the same poll as a delivery ack.
+                // Never start a new send just to check for that ack.
+                Err(_) if started && delivery.now_or_never() == Some(Some(Outcome::Done)) => {
+                    return self.done(request_id, Outcome::Done).await;
+                },
                 Err(reason) => {
                     self.supervisor.note(format!(
                         "{reason}; {}'s prompt still waits in Sheprd: deny it there, \

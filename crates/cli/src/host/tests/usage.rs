@@ -111,6 +111,37 @@ async fn sheprd_holds_a_capped_guests_next_prompt() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn ready_sheprd_delivery_wins_over_simultaneous_revocation() -> anyhow::Result<()> {
+    let (mut route, _asked, mut reported, _commands) = sheprd_route(None)?;
+    let (surface, _questions, mut notes, _live) = crate::surface::tests::live_channel();
+    route.supervisor = Supervisor::new(vec![surface]);
+    route.ledger = capped();
+    let Sink::Sheprd(chat) = &mut route.sink else {
+        bail!("expected a Sheprd chat");
+    };
+    let rights = route.rights.clone();
+    chat.after_delivery = Some(Arc::new(move || {
+        rights.set_share_mode(Mode::ReadOnly, crate::clock::now());
+        // Hold the confirmed reply until the next poll, when both are ready.
+        Box::pin(tokio::task::yield_now())
+    }));
+    route
+        .clone()
+        .run(1, Decision::AskSupervisor, Some(alex()), prompt("one"))
+        .await;
+    let usage = route.ledger.budget(Some(&alex())).1;
+    assert_eq!(
+        (outcome(&mut reported).await, usage.prompts, usage.waiting),
+        (Some(Outcome::Done), 1, true)
+    );
+    assert!(
+        !std::iter::from_fn(|| notes.try_recv().ok())
+            .any(|note| note.text.contains("still waits in Sheprd"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn sheprd_delivery_survives_a_read_only_downgrade() -> anyhow::Result<()> {
     confirmed_delivery(Mode::Ask, |rights| {
         rights.set_share_mode(Mode::ReadOnly, crate::clock::now());
@@ -141,6 +172,7 @@ async fn confirmed_delivery(mode: Mode, revoke: fn(&Rights)) -> anyhow::Result<(
     chat.after_delivery = Some(Arc::new(move || {
         assert!(send.send(ledger.budget(Some(&alex())).1).is_ok());
         revoke(&rights);
+        Box::pin(std::future::ready(()))
     }));
     route
         .clone()

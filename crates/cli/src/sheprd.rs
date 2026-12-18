@@ -64,6 +64,9 @@ pub(crate) enum GuestAck {
 
 type Waiting = Arc<Mutex<HashMap<CommandId, oneshot::Sender<Option<Rejection>>>>>;
 
+#[cfg(test)]
+type AfterDelivery = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// A connection to the chat this process serves.
 #[derive(Clone)]
 pub(crate) struct SheprdChat {
@@ -73,7 +76,7 @@ pub(crate) struct SheprdChat {
     legacy: Arc<AtomicBool>,
     /// Run after delivery is confirmed, before the route processes the reply.
     #[cfg(test)]
-    pub(crate) after_delivery: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) after_delivery: Option<AfterDelivery>,
 }
 
 /// What connecting returns: the chat, its agent's name, and its
@@ -163,7 +166,7 @@ impl SheprdChat {
                 if answer == Outcome::Done
                     && let Some(after_delivery) = &self.after_delivery
                 {
-                    after_delivery();
+                    after_delivery().await;
                 }
                 Ok(GuestAck::Answered(answer))
             },
