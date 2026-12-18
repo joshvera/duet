@@ -952,7 +952,7 @@ fn arm_lease(lease: u64, until: std::time::Instant, events_tx: &mpsc::Sender<Eve
 }
 
 /// What a guest joined as; a relay that predates roles has only guests.
-fn role_of(guest: Option<&Guest>) -> Role {
+pub(crate) fn role_of(guest: Option<&Guest>) -> Role {
     guest.map_or(Role::Guest, |guest| guest.role)
 }
 

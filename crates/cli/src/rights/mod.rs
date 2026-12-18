@@ -14,16 +14,17 @@ pub(crate) mod tools;
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Weak},
     time::{Duration, Instant},
 };
 
 use budget::Usage;
+use tokio::sync::Notify;
 
 use crate::host::BYPASS_LEASE;
 pub(crate) use budget::{Budget, Over};
 use duet_protocol::{
-    Input, Mode,
+    Action, Decision, Input, Mode,
     guest::Guest,
     wire::{Budget as Kind, Refusal},
 };
@@ -71,8 +72,18 @@ pub(crate) struct ShareChange {
     pub(crate) others_keep_theirs: bool,
 }
 
+/// Owned by the waiting route. Rights keeps only weak references so a
+/// completed prompt and its text are released immediately.
+struct PendingInput {
+    id: String,
+    role: duet_protocol::guest::Role,
+    action: Action,
+    revoked: Notify,
+}
+
 #[derive(Default)]
 struct State {
+    pending: Vec<Weak<PendingInput>>,
     share_mode: Option<Mode>,
     /// Set while the share is in bypass, and only then.
     share_lease: Option<ShareLease>,
@@ -94,6 +105,34 @@ fn key(guest: Option<&Guest>) -> &str {
 }
 
 impl State {
+    fn mode_of(&self, id: &str, now: Instant) -> Mode {
+        self.own
+            .get(id)
+            .filter(|lease| lease.until.is_none_or(|until| now < until))
+            .map_or(self.share_mode_at(now), |lease| lease.mode)
+    }
+
+    /// Record the loss at the mutation, even if rights are restored
+    /// before the waiting task runs. Sheprd supplies its own approval.
+    fn recheck_pending(&self, now: Instant) {
+        for pending in self.pending.iter().filter_map(Weak::upgrade) {
+            let mode = self.mode_of(&pending.id, now);
+            if mode.decide_as(pending.role, &pending.action) == Decision::Deny {
+                pending.revoked.notify_one();
+            }
+        }
+    }
+
+    fn clear(&mut self, id: &str) -> bool {
+        let now = crate::clock::now();
+        self.recheck_pending(now);
+        if self.own.remove(id).is_none() {
+            return false;
+        }
+        self.recheck_pending(now);
+        true
+    }
+
     fn lasting_share_mode(&self) -> Mode {
         self.share_lease
             .map_or(self.share_mode.unwrap_or(Mode::ReadOnly), |lease| {
@@ -161,6 +200,26 @@ impl Rights {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Register synchronously before the route's final permission check.
+    pub(crate) fn input_revoked(
+        &self,
+        guest: Option<&Guest>,
+        input: &Input,
+    ) -> impl Future<Output = ()> + use<> {
+        let pending = Arc::new(PendingInput {
+            id: key(guest).to_owned(),
+            role: crate::host::role_of(guest),
+            action: Action::SendInput {
+                input: input.clone(),
+            },
+            revoked: Notify::new(),
+        });
+        let mut state = self.lock();
+        state.pending.retain(|entry| entry.strong_count() > 0);
+        state.pending.push(Arc::downgrade(&pending));
+        async move { pending.revoked.notified().await }
+    }
+
     /// The share's mode: every guest's without one of its own, newcomers'.
     pub(crate) fn share_mode(&self) -> Mode {
         self.lock().share_mode.unwrap_or(Mode::ReadOnly)
@@ -194,6 +253,8 @@ impl Rights {
     /// everyone; a higher one leaves guests' own modes alone.
     pub(crate) fn set_share_mode(&self, mode: Mode, now: Instant) -> ShareChange {
         let mut state = self.lock();
+        // A lease may already have expired before its timer ran.
+        state.recheck_pending(now);
         let previous = state.share_mode.unwrap_or(Mode::ReadOnly);
         let lease = if mode == Mode::Bypass {
             let restore = match (previous, state.share_lease) {
@@ -216,6 +277,7 @@ impl Rights {
         } else {
             Vec::new()
         };
+        state.recheck_pending(now);
         let others_keep_theirs = state.own.values().any(|lease| lease.mode != mode);
         ShareChange {
             lease,
@@ -246,6 +308,7 @@ impl Rights {
             .restore;
         state.share_lease = None;
         state.share_mode = Some(restore);
+        state.recheck_pending(crate::clock::now());
         let others_keep_theirs = state.own.values().any(|own| own.mode != restore);
         Some((restore, others_keep_theirs))
     }
@@ -253,12 +316,7 @@ impl Rights {
     /// The mode a guest acts in now: its own while it lasts, else the
     /// share's.
     pub(crate) fn mode_of(&self, guest: Option<&Guest>, now: Instant) -> Mode {
-        let state = self.lock();
-        state
-            .own
-            .get(key(guest))
-            .filter(|lease| lease.until.is_none_or(|until| now < until))
-            .map_or(state.share_mode_at(now), |lease| lease.mode)
+        self.lock().mode_of(key(guest), now)
     }
 
     /// Give a guest a mode of its own, for `lasting` or until changed.
@@ -271,6 +329,7 @@ impl Rights {
         now: Instant,
     ) -> u64 {
         let mut state = self.lock();
+        state.recheck_pending(now);
         state.next_lease += 1;
         let lease = Lease {
             mode,
@@ -278,6 +337,7 @@ impl Rights {
             id: state.next_lease,
         };
         state.own.insert(id.to_owned(), lease);
+        state.recheck_pending(now);
         lease.id
     }
 
@@ -293,7 +353,7 @@ impl Rights {
     /// and count go.
     pub(crate) fn forget(&self, id: &str) {
         let mut state = self.lock();
-        state.own.remove(id);
+        state.clear(id);
         state.usage.remove(id);
     }
 
@@ -315,15 +375,14 @@ impl Rights {
 
     /// Put a guest back on the share's mode. Returns whether it had one.
     pub(crate) fn clear(&self, id: &str) -> bool {
-        self.lock().own.remove(id).is_some()
+        self.lock().clear(id)
     }
 
     /// A lease's time is up: end it, unless it was replaced since.
     pub(crate) fn expire(&self, id: &str, lease: u64) -> bool {
         let mut state = self.lock();
         if state.own.get(id).is_some_and(|own| own.id == lease) {
-            state.own.remove(id);
-            return true;
+            return state.clear(id);
         }
         false
     }

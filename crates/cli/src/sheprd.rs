@@ -212,15 +212,14 @@ impl SheprdChat {
 pub(crate) fn fake_chat(
     answer: Option<Rejection>,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
-    fake_chat_after(answer, Duration::ZERO)
+    fake_chat_after(answer, || {})
 }
 
-/// [`fake_chat`], answering each command only `after` it came: the person
-/// taking that long to decide in Sheprd's dialog.
+/// [`fake_chat`], waiting for the test to release each answer.
 #[cfg(test)]
 pub(crate) fn fake_chat_after(
     answer: Option<Rejection>,
-    after: Duration,
+    before_ack: impl Fn() + Send + 'static,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
     let (ours, mut theirs) = UnixStream::pair()?;
     let (seen, commands) = std::sync::mpsc::channel();
@@ -236,7 +235,7 @@ pub(crate) fn fake_chat_after(
                 continue;
             };
             let _ = seen.send(command);
-            std::thread::sleep(after);
+            before_ack();
             let ack = ServerMessage::Ack {
                 id,
                 rejected: answer,

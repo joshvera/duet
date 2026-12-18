@@ -159,14 +159,18 @@ pub(super) async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Se
 
 impl Route {
     /// Recheck the live guest mode without charging the input budget twice.
-    /// A successful show alone cannot satisfy a newly required approval.
-    /// Sheprd supplies its own approval gate before delivery.
-    fn still_allowed(&self, guest: Option<&Guest>, input: &Input, has_approval_gate: bool) -> bool {
+    fn live_decision(&self, guest: Option<&Guest>, input: &Input) -> Decision {
         let action = Action::SendInput {
             input: input.clone(),
         };
         let mode = self.rights.mode_of(guest, crate::clock::now());
-        match mode.decide_as(super::role_of(guest), &action) {
+        mode.decide_as(super::role_of(guest), &action)
+    }
+
+    /// A successful show alone cannot satisfy a newly required approval.
+    /// Sheprd supplies its own approval gate before delivery.
+    fn still_allowed(&self, guest: Option<&Guest>, input: &Input, has_approval_gate: bool) -> bool {
+        match self.live_decision(guest, input) {
             Decision::Allow => true,
             Decision::AskSupervisor if has_approval_gate => true,
             Decision::Deny | Decision::AskSupervisor => {
@@ -206,6 +210,7 @@ impl Route {
             // Sheprd asks and delivers itself, and its protocol (revision
             // 6) has no way to withdraw a guest prompt: a share already
             // over sends nothing.
+            let revoked = self.rights.input_revoked(guest.as_ref(), &input);
             if self.ended.is_over() || !self.still_allowed(guest.as_ref(), &input, true) {
                 return self.done(request_id, Outcome::Denied).await;
             }
@@ -223,21 +228,33 @@ impl Route {
             {
                 return self.refuse_for_cap(request_id, guest, usage, note).await;
             }
-            // The share may end while the person decides. Sheprd keeps
-            // the prompt in its dialog, and a yes there still sends it to
-            // the agent: duet stops waiting, counts and tells the guest
-            // nothing more, and tells the person to deny it there.
-            let outcome = tokio::select! {
+            let result = tokio::select! {
                 biased;
-                () = self.ended.over() => {
+                () = self.ended.over() => Err("the share ended"),
+                () = revoked => Err("guest rights changed"),
+                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => Ok(outcome),
+            };
+            let outcome = match result {
+                Err(reason) => {
                     self.supervisor.note(format!(
-                        "the share ended; {}'s prompt still waits in Sheprd: deny it there, \
+                        "{reason}; {}'s prompt still waits in Sheprd: deny it there, \
                          as allowing it still sends it to the agent",
                         asked.who
                     ));
                     Some(Outcome::Denied)
                 },
-                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => outcome,
+                // A lease can expire before the link handles its timer,
+                // especially on waking from sleep. Sheprd has answered
+                // already, so do not claim its dialog is still open.
+                Ok(_) if self.live_decision(guest.as_ref(), &input) == Decision::Deny => {
+                    self.supervisor.note(format!(
+                        "guest rights changed before Sheprd replied for {}; \
+                         an approval there still sends the prompt to the agent",
+                        asked.who
+                    ));
+                    Some(Outcome::Denied)
+                },
+                Ok(outcome) => outcome,
             };
             if outcome != Some(Outcome::Done) {
                 self.ledger.withdraw(guest.as_ref(), &input, text);

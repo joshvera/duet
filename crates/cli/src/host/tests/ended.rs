@@ -151,20 +151,68 @@ async fn ending_a_share_withdraws_its_questions() -> anyhow::Result<()> {
 /// there later is not reported as delivered.
 #[tokio::test]
 async fn a_prompt_in_sheprds_dialog_is_given_up_when_the_share_ends() -> anyhow::Result<()> {
-    let (chat, commands) = crate::sheprd::fake_chat_after(None, Duration::from_millis(1_500))?;
+    pending_in_sheprd(Change::End).await
+}
+
+#[tokio::test]
+async fn sheprd_wait_ends_when_the_share_becomes_read_only() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Share).await
+}
+
+#[tokio::test]
+async fn sheprd_wait_ends_on_handoff_offer() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Offer).await
+}
+
+#[tokio::test]
+async fn restoring_guest_rights_does_not_revive_a_pending_sheprd_prompt() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Restore).await
+}
+
+#[tokio::test]
+async fn another_guests_downgrade_leaves_the_sheprd_prompt_open() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::OtherGuest).await
+}
+
+#[tokio::test]
+async fn a_sheprd_reply_cannot_outlive_a_guest_lease_before_its_timer_runs() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Expired).await
+}
+
+enum Change {
+    Expired,
+    End,
+    Share,
+    Offer,
+    Restore,
+    OtherGuest,
+}
+
+async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
+    let (allow, decision) = std::sync::mpsc::channel();
+    let (chat, commands) = crate::sheprd::fake_chat_after(None, move || {
+        let _ = decision.recv();
+    })?;
     let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
     let (events, mut reported) = mpsc::channel(4);
-    let link = watch::Sender::new(false);
+    let (mut link, _guest) = rights::local_share(Mode::Ask).await;
+    if matches!(change, Change::Expired) {
+        let now = crate::clock::now();
+        link.rights.set_share_mode(Mode::ReadOnly, now);
+        link.rights
+            .grant(&alex().id, Mode::Ask, Some(Duration::from_secs(60)), now);
+    }
+    let ledger = Ledger::new(Cap::default());
     let route = Route {
         sink: Sink::Sheprd(chat),
         events,
         supervisor: Supervisor::new(vec![surface]),
         kicked: Kicked::default(),
-        rights: Rights::new(Mode::Ask),
-        ledger: Ledger::new(Cap::default()),
-        ended: Ended::of(&link),
+        rights: link.rights.clone(),
+        ledger: ledger.clone(),
+        ended: Ended::of(&link.ended),
     };
-    let running = tokio::spawn(route.run(
+    let running = tokio::spawn(route.clone().run(
         1,
         Decision::AskSupervisor,
         Some(alex()),
@@ -174,26 +222,70 @@ async fn a_prompt_in_sheprds_dialog_is_given_up_when_the_share_ends() -> anyhow:
     tokio::task::spawn_blocking(move || commands.recv_timeout(Duration::from_secs(5)))
         .await?
         .context("never sent to Sheprd")?;
-    // The share ends, as `Link::run` ends it.
-    let _ = link.send(true);
-    tokio::time::timeout(Duration::from_millis(500), running)
+    assert_eq!(ledger.budget(Some(&alex())).1.prompts, 1);
+    match change {
+        Change::End => {
+            link.ended.send_replace(true);
+        },
+        Change::Offer | Change::Share => {
+            let event = if matches!(change, Change::Offer) {
+                let (kept, _reply) = oneshot::channel();
+                Event::Handoff(handoff::Ask::Offer {
+                    guest: None,
+                    package: Box::default(),
+                    then: Default::default(),
+                    kept,
+                })
+            } else {
+                Event::SetMode(Mode::ReadOnly)
+            };
+            link.on_event(event, &route.events, &route.sink, &route.supervisor)
+                .await?;
+        },
+        Change::Expired => {
+            crate::clock::tests::suspend(Duration::from_secs(61));
+            allow.send(())?;
+        },
+        Change::Restore => {
+            link.rights
+                .grant(&alex().id, Mode::ReadOnly, None, crate::clock::now());
+            assert!(link.rights.clear(&alex().id));
+        },
+        Change::OtherGuest => {
+            link.rights
+                .grant("g2", Mode::ReadOnly, None, crate::clock::now());
+            allow.send(())?;
+            tokio::time::timeout(Duration::from_secs(5), running).await??;
+            assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
+            assert_eq!(ledger.budget(Some(&alex())).1.prompts, 1);
+            return Ok(());
+        },
+    }
+    tokio::time::timeout(Duration::from_secs(2), running)
         .await
-        .context("still waiting on Sheprd after the share ended")??;
+        .context("still waiting on Sheprd after losing rights")??;
     let Some(Event::Done { outcome, .. }) = reported.recv().await else {
         bail!("no outcome");
     };
     assert_eq!(outcome, Outcome::Denied);
+    assert_eq!(ledger.budget(Some(&alex())).1.prompts, 0);
+    if matches!(change, Change::Expired) {
+        assert!(notes.try_recv()?.text.contains("guest rights changed"));
+        return Ok(());
+    }
     let mut told = Vec::new();
     while let Ok(note) = notes.try_recv() {
         told.push(note.text);
     }
     assert!(
         told.iter()
-            .any(|text| text.contains("still waits in Sheprd: deny it there")),
+            .any(|text| text.contains("still waits in Sheprd: deny it there")
+                && text.contains("allowing it still sends it to the agent")),
         "{told:?}"
     );
     // The person allows it in Sheprd after all: duet reports nothing more.
-    tokio::time::sleep(Duration::from_millis(1_500)).await;
-    assert!(reported.try_recv().is_err(), "a late yes was reported");
+    allow.send(())?;
+    drop(route);
+    assert!(reported.recv().await.is_none(), "a late yes was reported");
     Ok(())
 }

@@ -557,7 +557,7 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
     Ok(())
 }
 
-async fn local_share(mode: Mode) -> (Link, duet_relay::local::LocalGuest) {
+pub(super) async fn local_share(mode: Mode) -> (Link, duet_relay::local::LocalGuest) {
     let duet_relay::local::Opened {
         session,
         from_guests,
