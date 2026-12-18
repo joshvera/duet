@@ -650,6 +650,8 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
     )
     .await;
     link.join_link = first_link.to_string();
+    link.room
+        .protect(secrecy::SecretString::from(link.join_link.clone()));
     link.pair = Some(crate::pair::Pair::new("Alice".into())?);
     Ok((link, connection))
 }

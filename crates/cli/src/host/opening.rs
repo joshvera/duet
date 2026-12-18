@@ -111,6 +111,10 @@ pub(crate) async fn open(
         Conn::Local { hosted, .. } => hosted.rights(),
         _ => Rights::new(mode),
     };
+    let room = Room::new(rights.clone());
+    if session.review_link.is_some() || matches!(session.conn, Conn::Local { .. }) {
+        room.protect(secrecy::SecretString::from(session.join_link.clone()));
+    }
     Ok(Link {
         conn: session.conn,
         join_link: session.join_link,
@@ -120,7 +124,7 @@ pub(crate) async fn open(
         page: session.host_link.as_ref().map(|_| Page::new()),
         host_link: session.host_link,
         audit: AuditLog::default(),
-        room: Room::new(rights.clone()),
+        room,
         rights,
         lists: VecDeque::new(),
         kicked: Kicked::default(),

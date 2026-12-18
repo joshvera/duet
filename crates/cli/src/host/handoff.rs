@@ -34,6 +34,17 @@ pub(crate) struct State {
 }
 
 impl Link {
+    fn contains_invite(&self, package: &Package) -> bool {
+        let unsafe_text = |text: &str| self.mask_text(text.to_owned()) != text;
+        unsafe_text(&package.from)
+            || unsafe_text(&package.note)
+            || unsafe_text(&package.conversation)
+            || package
+                .git
+                .as_ref()
+                .is_some_and(|git| unsafe_text(&git.render()))
+    }
+
     pub(super) async fn on_handoff(&mut self, ask: Ask) -> anyhow::Result<()> {
         match ask {
             Ask::Snapshot(reply) => {
@@ -45,6 +56,11 @@ impl Link {
                 then,
                 kept,
             } => {
+                // Reject the whole package. Editing a patch would corrupt it.
+                if self.contains_invite(&package) {
+                    let _ = kept.send(false);
+                    return Ok(());
+                }
                 self.handoff.after = Some(then);
                 self.handoff.offered = Some(kept);
                 self.conn

@@ -208,3 +208,56 @@ async fn revoking_i1_removes_its_private_file_before_share_end() -> anyhow::Resu
     assert!(!path.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn room_refuses_invite_before_queueing_a_post() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
+    let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
+    link.first_file(&Supervisor::new(vec![local]), Some(file))?;
+    let (tx, mut rx) = mpsc::channel(8);
+    let secret = link.join_link.split_once('#').context("fragment")?.1;
+    for text in [
+        link.join_link.clone(),
+        format!("{} {}", &secret[..5], &secret[5..12]),
+    ] {
+        let args = serde_json::json!({"text":text});
+        let post = crate::room::tool("share_room_post", &tx, &link.room, &args);
+        tokio::select! {
+            result = post => assert!(result.unwrap_err().contains("invite")),
+            _ = rx.recv() => panic!("credential queued for room"),
+        }
+        assert!(rx.try_recv().is_err());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
+    use duet_protocol::handoff::{GitState, Package};
+    let (mut link, _guest) = local_pair().await?;
+    for package in [
+        Package {
+            note: link.join_link.clone(),
+            ..Default::default()
+        },
+        Package {
+            git: Some(GitState {
+                uncommitted: format!("+{}\n", link.join_link),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    ] {
+        let (kept, mut result) = oneshot::channel();
+        link.on_handoff(handoff::Ask::Offer {
+            guest: None,
+            package: Box::new(package),
+            then: Default::default(),
+            kept,
+        })
+        .await?;
+        assert_eq!(result.try_recv(), Ok(false), "unsafe offer left the host");
+    }
+    Ok(())
+}

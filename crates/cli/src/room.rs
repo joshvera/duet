@@ -17,6 +17,7 @@ use duet_protocol::{
     injection::{scan, untrusted_block, warning},
     room::{Author, ROOM_HISTORY, ROOM_READ_MAX, RoomMessage, check_text},
 };
+use secrecy::{ExposeSecret, SecretString};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -36,6 +37,7 @@ pub(crate) struct Room {
 
 #[derive(Default)]
 struct Inner {
+    protected: Vec<SecretString>,
     messages: VecDeque<RoomMessage>,
     /// Guests the host muted; their messages are dropped here too.
     muted: HashSet<String>,
@@ -53,6 +55,10 @@ impl Room {
             rights,
             state: Arc::default(),
         }
+    }
+
+    pub(crate) fn protect(&self, link: SecretString) {
+        self.inner().protected.push(link);
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -298,6 +304,14 @@ fn ended<T>(_: T) -> String {
 /// Post as the host, once the relay has kept it.
 async fn post(events: &mpsc::Sender<Event>, room: &Room, text: &str) -> Result<String, String> {
     let text = check_text(text).map_err(|refused| format!("Not posted: {refused}."))?;
+    if room
+        .inner()
+        .protected
+        .iter()
+        .any(|link| crate::host::withhold::conversation(text.clone(), link.expose_secret()) != text)
+    {
+        return Err("Not posted: the message appears to contain an invite.".into());
+    }
     if !room.expect(&text) {
         return Err("Too many posts wait for the relay; try again shortly.".into());
     }

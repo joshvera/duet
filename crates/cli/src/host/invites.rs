@@ -138,6 +138,7 @@ impl Link {
                             return Err(error);
                         },
                     };
+                    self.room.protect(secret.clone());
                     self.screen.add(secret);
                     hosted.files.insert(id, file);
                     Ok((id, text))

@@ -46,7 +46,7 @@ mod owner;
 mod record;
 mod route;
 mod text;
-mod withhold;
+pub(crate) mod withhold;
 
 pub(crate) use opening::{Offer, Probe, open, probe, starts_on_demand};
 pub(crate) use record::Closer;

@@ -118,7 +118,7 @@ impl Matcher {
 
 /// `text` without the guests' join link: the whole link, and every run of
 /// its token's characters, become [`WITHHELD`].
-pub(super) fn conversation(text: String, join_link: &str) -> String {
+pub(crate) fn conversation(text: String, join_link: &str) -> String {
     let Some(token) = token(join_link) else {
         return text;
     };
