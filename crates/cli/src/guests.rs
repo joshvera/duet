@@ -62,9 +62,9 @@ pub(crate) fn who(guest: Option<&Guest>) -> String {
 
 /// The name Sheprd shows for a guest: its name and id, so two guests who
 /// pick the same name stay apart ("Alex (g2) via duet").
-fn sheprd_name(guest: Option<&Guest>, origin: Option<&str>) -> String {
+fn sheprd_name(guest: Option<&Guest>) -> String {
     match guest.map(Guest::cleaned) {
-        Some(guest) => format!("{} ({})", origin.unwrap_or(&guest.name), guest.id),
+        Some(guest) => format!("{} ({})", guest.name, guest.id),
         None => duet_protocol::guest::UNNAMED.into(),
     }
 }
@@ -74,7 +74,6 @@ fn sheprd_name(guest: Option<&Guest>, origin: Option<&str>) -> String {
 /// back to duet's own approval.
 pub(crate) async fn to_sheprd(
     chat: &SheprdChat,
-    origin: Option<&str>,
     guest: Option<&Guest>,
     text: &str,
     kicked: &Kicked,
@@ -82,7 +81,7 @@ pub(crate) async fn to_sheprd(
     if kicked.contains(guest) {
         return Some(Outcome::Denied);
     }
-    match chat.guest_prompt(&sheprd_name(guest, origin), text).await {
+    match chat.guest_prompt(&sheprd_name(guest), text).await {
         Ok(GuestAck::Answered(outcome)) => Some(outcome),
         Ok(GuestAck::Unsupported) => None,
         Err(_) => Some(Outcome::Failed),
@@ -274,14 +273,9 @@ mod tests {
     #[test]
     fn sheprd_names_keep_guests_apart() {
         let alex = status("g2", "Alex").guest;
-        assert_eq!(sheprd_name(Some(&alex), None), "Alex (g2)");
-        assert!(
-            sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex), None), "duet").is_valid()
-        );
-        assert_eq!(sheprd_name(None, None), "guest");
-        let approved = sheprd_name(Some(&alex), Some("i1 12345678 laptop"));
-        assert_eq!(approved, "i1 12345678 laptop (g2)");
-        assert!(sheprd_chat_protocol::Guest::new(approved, "duet").is_valid());
+        assert_eq!(sheprd_name(Some(&alex)), "Alex (g2)");
+        assert!(sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex)), "duet").is_valid());
+        assert_eq!(sheprd_name(None), "guest");
     }
 
     #[tokio::test]
