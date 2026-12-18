@@ -278,8 +278,19 @@ impl LocalGuest {
     /// Answer one JSON-RPC message, as the relay's MCP endpoint would:
     /// `None` for a notification, or once the session expired.
     pub async fn mcp(&self, body: &[u8]) -> Option<String> {
+        match &self.inner.invite {
+            Some(invite) => tokio::select! {
+                biased;
+                () = invite.cancelled() => None,
+                reply = self.answer(body) => reply.filter(|_|invite.live()),
+            },
+            None => self.answer(body).await,
+        }
+    }
+
+    async fn answer(&self, body: &[u8]) -> Option<String> {
         let session = &self.inner.session;
-        if lock(session).is_expired() || self.inner.invite.as_ref().is_some_and(|i| !i.live()) {
+        if lock(session).is_expired() {
             return None;
         }
         let request = match mcp::parse(body) {
@@ -712,7 +723,7 @@ mod tests {
         for guest in [&first, &sibling, &other] {
             assert!(call(guest, INIT).await.get("result").is_some());
         }
-        assert_eq!(session.invite_of("g2").unwrap().id, a.id);
+        assert_eq!(session.invite_of("g2").map(|i| i.id), Some(a.id));
         let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
         for _ in 0..2 * GUEST_CALLS_PER_MINUTE {
             if call(&first, ping).await.get("error").is_some() {
@@ -724,7 +735,7 @@ mod tests {
         assert!(
             call(&redial, INIT).await["error"]["message"]
                 .as_str()
-                .unwrap()
+                .unwrap_or_default()
                 .starts_with("Too many")
         );
         assert!(call(&other, ping).await.get("result").is_some());
@@ -733,5 +744,34 @@ mod tests {
         assert!(sibling.mcp(ping.as_bytes()).await.is_none());
         assert!(session.invited(a).mcp(INIT.as_bytes()).await.is_none());
         assert!(call(&other, ping).await.get("result").is_some());
+    }
+
+    #[tokio::test]
+    async fn revocation_cancels_an_in_flight_local_call() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::Ask, Duration::from_secs(60));
+        let invite = LocalInvite::new(InviteId(1), || Mode::Ask);
+        let guest = session.invited(invite.clone());
+        assert!(call(&guest, INIT).await.get("result").is_some());
+        let _ = next(&mut from_guests).await;
+        let pending = tokio::spawn(async move {
+            guest.mcp(br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_prompt","arguments":{"text":"hello"}}}"#).await
+        });
+        assert!(matches!(
+            next(&mut from_guests).await,
+            Some(RelayMessage::Input { .. })
+        ));
+        session.revoke(&invite);
+        assert!(
+            matches!(
+                tokio::time::timeout(Duration::from_secs(1), pending).await,
+                Ok(Ok(None))
+            ),
+            "a revoked request still waited for approval"
+        );
+        Ok(())
     }
 }
