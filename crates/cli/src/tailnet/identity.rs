@@ -332,8 +332,8 @@ mod tests {
     #[test]
     fn even_a_matching_ipv6_address_cannot_establish_identity() {
         assert_eq!(
-            lookup("[fd7a:115c:a1e0::1]:80", WHO).unwrap_err(),
-            Invalid::Address
+            lookup("[fd7a:115c:a1e0::1]:80", WHO).err(),
+            Some(Invalid::Address)
         );
     }
 
@@ -378,13 +378,13 @@ mod tests {
     fn logged_out_status_with_null_fields_is_stopped() {
         let status = include_str!("fixtures/logged-out.json");
         assert_eq!(
-            Status::parse(status.as_bytes()).unwrap_err(),
-            Invalid::Stopped
+            Status::parse(status.as_bytes()).err(),
+            Some(Invalid::Stopped)
         );
         let invalid = status.replace("NeedsLogin", "Running");
         assert_eq!(
-            Status::parse(invalid.as_bytes()).unwrap_err(),
-            Invalid::Response
+            Status::parse(invalid.as_bytes()).err(),
+            Some(Invalid::Response)
         );
     }
 
