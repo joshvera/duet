@@ -30,7 +30,7 @@ pub(super) struct DisplayName(String);
 
 #[derive(Debug, PartialEq)]
 enum Owner {
-    User(LoginName),
+    User { id: u64, login: LoginName },
     Tagged(Vec<Tag>),
 }
 
@@ -206,7 +206,10 @@ impl RawNode {
                 {
                     return Err(Invalid::Owner);
                 }
-                Owner::User(LoginName(login.clone()))
+                Owner::User {
+                    id: self.user,
+                    login: LoginName(login.clone()),
+                }
             },
         };
         Ok(Node {
@@ -305,8 +308,21 @@ mod tests {
         assert_eq!(node.id, StableNodeId("nTestLaptopCNTRL".into()));
         assert_eq!(
             node.owner,
-            Owner::User(LoginName("Alice+dev@Example.org".into()))
+            Owner::User {
+                id: 42,
+                login: LoginName("Alice+dev@Example.org".into())
+            }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn account_replacement_or_login_case_change_breaks_identity() -> anyhow::Result<()> {
+        let local = Status::parse(STATUS.as_bytes())?.local;
+        for json in [WHO.replace(": 42", ": 99"), WHO.replace("Alice", "alice")] {
+            let node = lookup("100.64.1.2:80", &json)?;
+            assert!(!local.same_identity(&node), "{node:?}");
+        }
         Ok(())
     }
 

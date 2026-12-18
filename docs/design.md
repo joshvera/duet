@@ -2264,8 +2264,9 @@ The invalid cases are synthetic.
   Only missing discovery selects the CLI. A failed request or invalid
   answer stays failed. HTTP and command output each have a 2 MiB limit
   and a three-second deadline per probe.
-- Match stable node ID and ownership across status and whois. Preserve
-  email-shaped logins exactly. Require the tagged-devices profile for
+- Match stable node ID and ownership across status and whois. For users,
+  require both the numeric user ID and the raw, case-sensitive login
+  to match. Reusing a login for a new account fails closed. Require the tagged-devices profile for
   tagged nodes. Reject shared nodes by sharer or foreign DNS suffix.
   Names are for display only. These conservative checks can refuse
   other control servers' ID and login formats.
