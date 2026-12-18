@@ -2472,11 +2472,13 @@ existing connection. Replacement invalidates the old connection under
 the local session lock, removes its guest, cancels its tunnel and reports
 replacement to the host. If the standing pairing question was still open,
 the host withdraws it and asks again when the replacement initializes.
-The invite, any existing grant and its budget survive. Host guest lists
-and audit entries include the invite ID, eight hex digits of the stable
-ID hash and the node display name, clipped to the guest label limit.
-Guest-facing names and clients omit this origin, including in room posts
-and Sheprd guest turns.
+The invite, any existing grant and its budget survive. Private supervisor join notes
+and in-process audit entries include the invite ID, eight hex digits of the
+stable ID hash and the node display name, clipped to the guest label limit.
+This label stays separate from the claimed client and is never serialized.
+Guest lists, change notifications, room posts and Sheprd turns use the
+guest's own identity. The host agent's tool replies (including `share_guests`
+and `share_audit`) can appear on the shared screen and omit the label.
 Only the full stable ID controls admission. There are no node-wide
 budgets, bans or owner/tag allow lists.
 

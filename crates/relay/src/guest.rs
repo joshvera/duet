@@ -95,14 +95,6 @@ struct Entry {
     usage: Option<GuestUsage>,
 }
 
-/// Authenticated node metadata belongs only on copies sent to the host.
-pub(crate) fn for_host(mut guest: Guest, invite: Option<&crate::local::LocalInvite>) -> Guest {
-    if let Some(origin) = invite.and_then(crate::local::LocalInvite::origin) {
-        guest.client = origin.to_owned();
-    }
-    guest
-}
-
 impl Entry {
     fn guest(&self) -> Guest {
         Guest {
@@ -324,7 +316,7 @@ impl Guests {
         self.entries
             .iter()
             .map(|entry| GuestStatus {
-                guest: for_host(entry.guest(), entry.invite.as_ref()),
+                guest: entry.guest(),
                 joined_secs: now.duration_since(entry.joined).as_secs(),
                 idle_secs: now.duration_since(entry.seen).as_secs(),
             })

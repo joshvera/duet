@@ -475,12 +475,26 @@ mod tests {
         .await;
         call(&guest, r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"room_post","arguments":{"text":"hello"}}}"#).await;
         let mut audits = 0;
+        let mut joined = false;
         while let Ok(message) = from_guests.try_recv() {
-            if let RelayMessage::Audit { entry } = message {
-                assert_eq!(entry.guest.ok_or("missing audit guest")?.client, origin);
+            if let RelayMessage::GuestChanged { guest, change } = message {
+                assert_eq!(guest.client, "claude-code");
+                joined = change == GuestChange::Joined;
+            } else if let RelayMessage::Audit { entry } = message {
+                assert_eq!(entry.node_origin.as_deref(), Some(origin.as_str()));
+                assert!(
+                    !serde_json::to_string(&entry)
+                        .map_err(|_| "serialize audit")?
+                        .contains("private-laptop")
+                );
+                assert_eq!(
+                    entry.guest.ok_or("missing audit guest")?.client,
+                    "claude-code"
+                );
                 audits += 1;
             }
         }
+        assert!(joined);
         assert_eq!(audits, 3, "join and both tool calls");
         let reader = session.guest();
         call(&reader, INIT).await;
@@ -517,7 +531,7 @@ mod tests {
         assert!(call(&guest, INIT).await.get("result").is_some());
         assert!(
             matches!(from_guests.recv().await, Some(RelayMessage::Audit {entry})
-            if entry.guest.as_ref().is_some_and(|g| g.client.starts_with("i1 ") && g.client.ends_with(" laptop")))
+            if entry.node_origin.as_deref().is_some_and(|label| label.starts_with("i1 ") && label.ends_with(" laptop")))
         );
         let _ = next(&mut from_guests).await;
         session.replace_connection(&old);
@@ -526,8 +540,8 @@ mod tests {
             next(&mut from_guests).await,
             Some(RelayMessage::GuestChanged {
                 change: GuestChange::Replaced,
-                ..
-            })
+                guest,
+            }) if guest.client == "claude-code"
         ));
         assert!(session.invite_of("g1").is_none());
         assert!(guest.mcp(INIT.as_bytes()).await.is_none());

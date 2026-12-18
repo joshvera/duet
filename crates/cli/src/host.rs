@@ -754,6 +754,16 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
+                    // Agent output and recorded guest notes may be shared.
+                    if let Some(invite) = self.rights.invite(&guest.id)
+                        && let Some(origin) = invite.origin()
+                    {
+                        supervisor.private_guest_note(&format!(
+                            "{} joined from {}",
+                            escaped(&guest.id),
+                            escaped(origin)
+                        ));
+                    }
                     if let Some(pair) = &self.pair
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))

@@ -862,7 +862,10 @@ async fn guest_notes_cannot_evict_private_invite_paths() {
     for _ in 0..16 {
         dialog.show_from_guest("guest post");
     }
+    let supervisor = crate::surface::Supervisor::new(vec![std::sync::Arc::new(dialog)]);
+    supervisor.private_guest_note("private node");
     let notes = rig.proxy.notes();
+    assert!(notes.iter().any(|note| note == "private node"));
     assert!(notes.iter().any(|note| note == "private path"));
     assert!(notes.iter().any(|note| note == "guest post"));
 }
