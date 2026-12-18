@@ -242,8 +242,7 @@ impl Link {
         let id = hosted.revoke(query)?;
         hosted.files.remove(&id);
         if id == InviteId(1) {
-            self.pairing = None;
-            self.pair = None;
+            self.finish_pairing();
         }
         Ok(id)
     }

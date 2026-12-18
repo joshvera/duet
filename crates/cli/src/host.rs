@@ -204,6 +204,8 @@ pub(crate) enum Via {
 }
 
 pub(crate) struct Link {
+    // Keep the preset armed across failed grants. Only the current
+    // question belongs to a particular connection.
     pub(crate) pair: Option<crate::pair::Pair>,
     pairing: Option<crate::pair::Pending>,
     conn: Conn,
@@ -264,6 +266,19 @@ pub(crate) enum Watched {
 }
 
 impl Link {
+    // Guest ids are unique per share. A leave notification can be delayed
+    // or dropped, and the reusable invite can outlive that connection.
+    fn pair_invite(&self, guest: &Guest) -> Option<duet_relay::local::LocalInvite> {
+        self.rights
+            .invite(&guest.id)
+            .filter(|invite| invite.id == duet_protocol::identity::InviteId(1))
+    }
+
+    fn finish_pairing(&mut self) {
+        self.pairing = None;
+        self.pair = None;
+    }
+
     /// Also tell `to` when a guest joins or sends a note.
     pub(crate) fn watch(&mut self, to: mpsc::Sender<Watched>) {
         self.watch = Some(to);
@@ -312,7 +327,7 @@ impl Link {
         };
         // Requests still waiting on the person are withdrawn, and a yes
         // given since delivers nothing.
-        self.pairing = None;
+        self.finish_pairing();
         let _ = self.ended.send(true);
         if expired {
             self.note(EXPIRED, &supervisor).await;
@@ -354,13 +369,20 @@ impl Link {
                     }
                 },
                 (guest, answer) = crate::pair::answered(&mut self.pairing) => {
-                    let invite = self.pairing.take().and_then(|p| p.invite);
+                    self.pairing = None;
                     match answer {
                         Answer::Once => {
+                            let invite = self.pair_invite(&guest);
                             let grant = Grant::requested(guest, invite, Mode::Auto);
                             self.apply_grant(grant, None, events_tx, supervisor).await?;
+                            if self.pair.is_some() {
+                                supervisor.guest_note(
+                                    "Auto was not granted. Duet will ask again if this invite reconnects.",
+                                );
+                            }
                         },
                         Answer::Revoke => {
+                            self.finish_pairing();
                             // This loop drains the queue. Never wait for space in it.
                             if events_tx.try_send(Event::Stop).is_err() {
                                 self.on_event(Event::Stop, events_tx, sink, supervisor).await?;
@@ -368,6 +390,7 @@ impl Link {
                             }
                         },
                         Answer::Deny | Answer::Unavailable => {
+                            self.finish_pairing();
                             supervisor.guest_note("Pairing not approved. The guest remains read-only.");
                         },
                     }
@@ -398,7 +421,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
-        self.pairing = None;
+        self.finish_pairing();
         let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         for guest in change.taken_back {
@@ -517,7 +540,7 @@ impl Link {
                 if matches!(self.conn, Conn::Local { .. }) {
                     return Ok(true);
                 }
-                self.pairing = None;
+                self.finish_pairing();
                 self.rights.forget(&guest);
                 let text = format!("the host removed guest {}", printable(&guest, 40));
                 self.record(Entry::Event(&text), supervisor).await;
@@ -731,16 +754,16 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    if let Some(invite) = self.rights.invite(&guest.id)
-                        && invite.id == duet_protocol::identity::InviteId(1)
-                        && let Some(pair) = self.pair.take()
+                    if let Some(pair) = &self.pair
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))
+                        && self.pair_invite(&guest).is_some()
+                        && self
+                            .pairing
+                            .as_ref()
+                            .is_none_or(|p| self.pair_invite(&p.guest).is_none())
                     {
-                        self.pairing = pair.ask(guest.clone(), supervisor).map(|mut question| {
-                            question.invite = Some(invite);
-                            question
-                        });
+                        self.pairing = pair.ask(guest.clone(), supervisor);
                     }
                 }
                 let mut who = guests::who(Some(&guest));
