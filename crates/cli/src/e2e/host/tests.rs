@@ -14,7 +14,14 @@ async fn connect(
     let key = client::public(&keys::dial_key(&dial.secret.bytes()?));
     let share = host.share.clone();
     tokio::spawn(async move {
-        accept(peer, key, &share, tokio::time::Instant::now() + HANDSHAKE).await
+        accept(
+            peer,
+            key,
+            &share,
+            &tokio::sync::Semaphore::new(MAX_GUESTS),
+            tokio::time::Instant::now() + HANDSHAKE,
+        )
+        .await
     });
     let identity = Identity::from_bytes(&read_frame(&mut io).await?)?;
     assert_eq!(identity.fingerprint(), tunnel.fingerprint);
@@ -80,4 +87,34 @@ async fn invite_keys_must_match_and_only_revoked_tunnels_close() -> anyhow::Resu
         anyhow::Ok(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn four_tunnels_leave_room_for_a_different_invite() -> anyhow::Result<()> {
+    let opened = duet_relay::local::open(
+        Mode::ReadOnly,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    );
+    let (host, a) = prepare(opened.session, &[], Mode::ReadOnly, None)?;
+    let (_, b) = host.issue("Bob".into())?;
+    let mut siblings = Vec::new();
+    for _ in 0..4 {
+        let (mut stream, pump) = connect(&host, &a, &a).await?;
+        call(&mut stream, "initialize").await?;
+        siblings.push((stream, pump));
+    }
+    assert!(
+        connect(&host, &a, &a).await.is_err(),
+        "fifth tunnel accepted"
+    );
+    let (mut other, _pump) = connect(&host, &b, &b).await?;
+    call(&mut other, "initialize").await?;
+    drop(siblings.pop());
+    let slots = host.share.registry.records.borrow()[0].slots.clone();
+    drop(timeout(Duration::from_secs(2), slots.acquire()).await??);
+    let (mut again, _task) = connect(&host, &a, &a).await?;
+    call(&mut again, "initialize").await
 }

@@ -265,6 +265,7 @@ async fn listen_once(
     }
     debug!(relay = %relay.endpoint, "listening");
     let mut guests = JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_GUESTS));
     loop {
         tokio::select! {
             changed = records.changed() => {
@@ -275,12 +276,15 @@ async fn listen_once(
             },
             pending = listener.next_stream() => {
                 let pending = pending?;
-                if guests.len() >= MAX_GUESTS {
+                // Bound pending headers separately from admitted sessions.
+                // A rejected fifth dial never takes a serving slot.
+                if guests.len() >= MAX_GUESTS * 2 {
                     continue;
                 }
                 let share = Arc::clone(share);
+                let slots = Arc::clone(&slots);
                 guests.spawn(async move {
-                    if let Err(error) = guest(pending, &share).await {
+                    if let Err(error) = guest(pending, &share, &slots).await {
                         debug!("guest session ended: {error:#}");
                     }
                 });
@@ -293,13 +297,18 @@ async fn listen_once(
 
 /// One dial: send the host's identity, run the handshake as the
 /// responder, accept only the link's guest key, then serve MCP.
-async fn guest(pending: Pending, share: &Share) -> anyhow::Result<()> {
+async fn guest(
+    pending: Pending,
+    share: &Share,
+    slots: &tokio::sync::Semaphore,
+) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + HANDSHAKE;
     let incoming = tokio::time::timeout_at(deadline, pending.incoming()).await??;
     accept(
         tokio::io::join(incoming.recv, incoming.send),
         incoming.key,
         share,
+        slots,
         deadline,
     )
     .await
@@ -309,9 +318,10 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut io: S,
     dial: sheprd_relay::wire::Key,
     share: &Share,
+    slots: &tokio::sync::Semaphore,
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
-    let (tunnel, invite) = tokio::time::timeout_at(deadline, async {
+    let (tunnel, invite, _invite_slot, _relay_slot) = tokio::time::timeout_at(deadline, async {
         let record = share
             .registry
             .records
@@ -321,6 +331,8 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             .cloned()
             .context("unknown invite")?;
 
+        let invite_slot = record.slots.clone().try_acquire_owned().context("invite full")?;
+        let relay_slot = slots.try_acquire().context("relay full")?;
         io.write_all(&share.hello).await?;
         io.flush().await?;
         let responder = Responder::session(&share.keys, share.route.as_bytes())?;
@@ -329,7 +341,7 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             () = record.invite.cancelled() => bail!("invite revoked"),
             accepted = stream::accept(io,&share.keys,responder,|remote|record.accepts(&dial,remote)) => accepted?,
         };
-        anyhow::Ok((tunnel, record.invite))
+        anyhow::Ok((tunnel, record.invite, invite_slot, relay_slot))
     })
     .await??;
     let _pump = AbortOnDrop(tunnel.task);

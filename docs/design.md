@@ -2189,7 +2189,9 @@ sequenceDiagram
   `conn::Conn` feeds it what it would send the `/host` WebSocket, so the
   host's mode check and approvals are unchanged. Each tunnel carries
   newline-delimited JSON-RPC (1 MiB per message, 8 requests in flight,
-  8 guests per relay), and ends when the share expires or stops. All
+  8 guests per relay), and ends when the share expires or stops. One
+  invite can hold four concurrent tunnels across all relays, counting
+  handshakes from the moment the host recognizes the dial key. All
   tunnels of one invite share a bucket of 600 requests, refilling at
   600 per minute. A different invite has its own bucket. Each
   tunnel is one guest, as one `Mcp-Session-Id` is on the relay: it joins

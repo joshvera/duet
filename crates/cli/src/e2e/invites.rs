@@ -17,10 +17,12 @@ use super::{
 use crate::rights::Rights;
 
 const MAX_INVITES: usize = 16;
+const TUNNELS_PER_INVITE: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct Record {
     pub(super) invite: LocalInvite,
+    pub(super) slots: std::sync::Arc<tokio::sync::Semaphore>,
     handle: String,
     pub(super) display: String,
     limit: Ceiling,
@@ -91,6 +93,7 @@ impl Registry {
         let secret = Secret::random()?;
         let record = Record {
             invite: self.rights.register(id, limit),
+            slots: std::sync::Arc::new(tokio::sync::Semaphore::new(TUNNELS_PER_INVITE)),
             display: crate::host::escaped(&handle),
             handle,
             limit,
