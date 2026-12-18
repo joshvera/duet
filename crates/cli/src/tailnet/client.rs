@@ -189,7 +189,7 @@ impl Transport {
                 Query::Whois(addr) => {
                     output(program, &["whois", "--json", &addr.to_string()]).await
                 },
-                Query::Prefs => Err(Error::Request),
+                Query::Prefs => output(program, &["debug", "prefs"]).await,
             };
         }
         let request = match self {

@@ -2359,10 +2359,14 @@ The invalid cases are synthetic.
 
 #### Tailnet TCP admission
 
-The future listener will trust `whois(source IP)` as a second factor.
-The guest must still prove possession of the invite secret. The threat
-is a connection with a tailnet source address that arrived outside
-Tailscale. A LAN attacker spoofing a peer's IPv4 address cannot see
+The future listener PR must run Sheprd's per-invite Noise handshake
+over the tailnet TCP connection with a fresh challenge on every connection.
+Whois maps an address to a node at lookup time. It cannot prove which
+peer opened this TCP connection. Use it as a second factor bound to the
+invite's expected `StableNodeId`. On reconnect repeat both checks.
+Identity changes invalidate sessions and pending approvals.
+
+A LAN attacker spoofing a peer's IPv4 address cannot see
 the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
 the handshake would require infeasible blind prediction of the server's
 initial sequence number. This argument applies only to TCP.
@@ -2375,38 +2379,56 @@ Local processes, including other OS users, can connect to the host's own
 tailnet address and appear to whois as the host itself.
 
 Doctor reports host prerequisites. It never binds or listens. For example,
-`tailnet route: supported (bind to utun9, check_interface on, per-connection reply-path check)`.
+`tailnet route: supported (IP_BOUND_IF for replies only via utun9, check_interface on, IPv4 and IPv6 forwarding off, per-connection reply-path check)`.
 The future listener must use the following checks in order.
 
 1. **Check the host.** Require running kernel networking. Userspace
    networking proxies peer addresses and has no suitable tunnel device.
+   On both platforms refuse a selected exit node or accepted subnet
+   routes overlapping `100.64.0.0/10` or `fd7a:115c:a1e0::/48`.
+   [Tailscale v1.106.6](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/ipnlocal/local.go#L6099-L6110)
+   expands the peer's permitted source prefixes
+   for these routes. A router could then claim another node's source.
+   Check [Prefs](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/prefs.go)
+   (`ExitNodeID`, `ExitNodeIP`, `AutoExitNode`, `RouteAll`) and
+   [Status](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/ipnstate/ipnstate.go)
+   (`ExitNodeStatus`, peer `ExitNode`). With `RouteAll` (accept-routes),
+   inspect peer `PrimaryRoutes` and `AllowedIPs`. Exclude unselected
+   exit offers (/0) and exact `TailscaleIPs` host entries in `AllowedIPs`.
+   Require readable prefs (LocalAPI or `tailscale debug prefs`) and peer map.
+
    On macOS require a unique up route for 100.64.0.0/10 via the utun
-   holding this node's IPv4. On the tested Mac, `netstat -rn -f inet`
-   showed utun9 and `net.inet.ip.check_interface` was 1.
+   holding this node's IPv4. Require `net.inet.ip.check_interface=1`,
+   `net.inet.ip.forwarding=0` and `net.inet6.ip6.forwarding=0`.
    [XNU's hybrid mode](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c)
-   normally drops packets addressed to that utun arriving on en0.
-   Forwarding can disable this protection. Value 0 explicitly reports
-   reply-path-only support. Refuse unreadable or unexpected values.
-   On Linux require the local IPv4 on tailscale0. Netfilter on with
-   a first INPUT jump to ts-input and a reachable
-   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go)
-   gives extra protection. Unreadable rules (common without root),
-   unverified preferences, nodivert and off still allow the route.
-   The TCP reply-path argument holds independently of packet filtering.
+   drops packets for the utun arriving on en0 only with IPv4 forwarding
+   off. Refuse unreadable or unexpected values for any of the three.
+
+   On Linux require the local IPv4 on tailscale0. To verify netfilter,
+   require mode on, a first INPUT jump to ts-input and a reachable
+   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
 2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
    local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
-   using the kernel link index from `netstat -in`. Linux tries
-   SO_BINDTODEVICE and records address-only binding on permission
-   denial. All other binding errors fail closed.
+   using the kernel link index from `netstat -in`. This scopes outbound
+   replies only. XNU can deliver mismatched arrivals to bound sockets,
+   so IP_BOUND_IF provides no ingress guarantee. Linux tries
+   SO_BINDTODEVICE on tailscale0 first (unprivileged initial binding
+   since Linux 5.7). Only permission denial with verified netfilter
+   may proceed. All other errors fail closed.
 3. **Call `Host::admit` on every accept** with current status and
-   kernel endpoints. Reject local endpoint or tunnel changes, loopback,
-   self, addresses outside 100.64.0.0/10 and the ChromeOS exception
+   kernel endpoints. Refresh host checks. Require AF_INET at both ends.
+   Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or
+   4via6) without converting them to IPv4. Reject local endpoint or
+   tunnel changes, loopback, self, addresses outside 100.64.0.0/10 and the ChromeOS exception
    100.115.92.0/23. Recheck local address ownership and require the
    exact peer route via the same device. macOS uses `route -n get`,
    Linux uses `ip -j -4 route get` with the local source and TCP ports.
-   Only then validate whois for that peer, including its /32, ownership
-   and tailnet. Reject this host's stable node ID even if ownership
-   differs. A successful result supplies a node for invite verification.
+   Then require an exact peer /32 in `Node.Addresses`, valid ownership
+   and tailnet, and an unexpired key (`Node.Expired` false and any
+   nonzero `KeyExpiry` strictly in the future). Refuse self even if
+   ownership differs. Supply the invite's expected `StableNodeId`.
+4. **Authenticate before granting access.** Complete the Noise exchange
+   on that same stream. Never resume a session from a whois result alone.
 
 Route lookups are snapshots. They cannot reconstruct the SYN-ACK path
 if routes changed during the handshake. Bound simultaneous probes when

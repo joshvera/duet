@@ -1,18 +1,20 @@
 use crate::tailnet::{
     client::{Error, Transport},
-    identity::{Node, Status, tail_ip},
-    ingress::{Host, ip_command, linux_owns, owns, read, tunnel},
+    identity::{Node, StableNodeId, Status, tail_ip},
+    ingress::{Host, Verdict, host, ip_command, read, tunnel},
 };
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 #[derive(Debug, PartialEq)]
 pub(in crate::tailnet) enum Refusal {
     HostChanged,
+    RequiresIpv4,
     Loopback,
     SelfNode,
     OutsideTailnet,
     ReplyPath,
     Whois,
+    InviteMismatch,
 }
 
 impl Host {
@@ -22,16 +24,26 @@ impl Host {
         &self,
         status: &Status,
         transport: &Transport,
-        local: SocketAddrV4,
-        peer: SocketAddrV4,
+        local: SocketAddr,
+        peer: SocketAddr,
+        expected: Option<&StableNodeId>,
     ) -> Result<Node, Refusal> {
+        // Keep the kernel address family. Never canonicalize mapped peers.
+        let (SocketAddr::V4(local), SocketAddr::V4(peer)) = (local, peer) else {
+            return Err(Refusal::RequiresIpv4);
+        };
         if *local.ip() != self.ip {
             return Err(Refusal::HostChanged);
         }
         self.check(
             status,
             peer,
-            self.reply_path(local, peer),
+            expected,
+            async {
+                // Refresh source policy and any ts-input protection relied on at bind.
+                matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
+                    && self.reply_path(local, peer).await
+            },
             transport.whois(status, SocketAddr::V4(peer)),
         )
         .await
@@ -43,6 +55,7 @@ impl Host {
         &self,
         status: &Status,
         peer: SocketAddrV4,
+        expected: Option<&StableNodeId>,
         route: impl Future<Output = bool>,
         whois: impl Future<Output = Result<Node, Error>>,
     ) -> Result<Node, Refusal> {
@@ -66,29 +79,20 @@ impl Host {
         if status.local.same_node(&node) {
             return Err(Refusal::SelfNode);
         }
+        if expected.is_some_and(|id| id != node.stable_id()) {
+            return Err(Refusal::InviteMismatch);
+        }
         Ok(node)
     }
 
     async fn reply_path(&self, local: SocketAddrV4, peer: SocketAddrV4) -> bool {
         let ip = *peer.ip();
         if cfg!(target_os = "macos") {
-            let info = read("/sbin/ifconfig", &[&self.interface]).await;
-            if !info.is_some_and(|s| owns(&s, self.ip)) {
-                return false;
-            }
             return read("/sbin/route", &["-n", "get", &ip.to_string()])
                 .await
                 .is_some_and(|s| self.mac_reply(&s, ip));
         }
         if cfg!(target_os = "linux") {
-            let addresses = read(
-                ip_command(),
-                &["-j", "-4", "addr", "show", "dev", &self.interface],
-            )
-            .await;
-            if !linux_owns(addresses.as_deref(), self.ip) {
-                return false;
-            }
             // Include source and ports for policy routing. Don't force an oif.
             return read(
                 ip_command(),
@@ -170,7 +174,7 @@ mod tests {
         let host = Host {
             ip: status.ip,
             interface: "utun9".into(),
-            protection: "check_interface on",
+            protection: crate::tailnet::ingress::Protection::Mac,
         };
         Ok((status, host))
     }
@@ -196,6 +200,7 @@ mod tests {
                 .check(
                     &status,
                     SocketAddrV4::new(ip, 1),
+                    None,
                     async { panic!("route probe for rejected peer {ip}") },
                     async { panic!("whois before route verification") },
                 )
@@ -203,12 +208,14 @@ mod tests {
             assert_eq!(result.err(), Some(reason), "{ip}");
         }
         assert_eq!(
-            host.admit(&status, &Transport::Cli, PEER, PEER).await.err(),
+            host.admit(&status, &Transport::Cli, PEER.into(), PEER.into(), None)
+                .await
+                .err(),
             Some(Refusal::HostChanged)
         );
         status.tun = false;
         assert_eq!(
-            host.check(&status, PEER, ready(true), async {
+            host.check(&status, PEER, None, ready(true), async {
                 panic!("whois before route verification")
             })
             .await
@@ -219,10 +226,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn both_kernel_endpoints_must_be_af_inet() -> anyhow::Result<()> {
+        let (status, host) = fixture()?;
+        let local = SocketAddr::from((status.ip, 443));
+        for ip in [
+            "::ffff:100.64.1.2",
+            "::ffff:100.64.1.3",
+            "64:ff9b::6440:103",
+            "fd7a:115c:a1e0:b1a::6440:103",
+            "fd7a:115c:a1e0::3",
+        ] {
+            let v6 = SocketAddr::new(ip.parse()?, 1234);
+            for (listener, peer) in [(v6, PEER.into()), (local, v6)] {
+                assert_eq!(
+                    host.admit(&status, &Transport::Cli, listener, peer, None)
+                        .await
+                        .err(),
+                    Some(Refusal::RequiresIpv4)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn route_failure_precedes_whois() -> anyhow::Result<()> {
         let (status, host) = fixture()?;
         assert_eq!(
-            host.check(&status, PEER, ready(false), async {
+            host.check(&status, PEER, None, ready(false), async {
                 panic!("whois before route verification")
             })
             .await
@@ -267,6 +298,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invite_requires_the_expected_stable_id() -> anyhow::Result<()> {
+        let (status, host) = fixture()?;
+        let expected = status.whois(PEER.into(), remote().as_bytes())?;
+        for (id, allowed) in [("nRemoteCNTRL", true), ("nOtherCNTRL", false)] {
+            let answer = remote().replace("nRemoteCNTRL", id);
+            let peer = status.whois(PEER.into(), answer.as_bytes())?;
+            let result = host
+                .check(
+                    &status,
+                    PEER,
+                    Some(expected.stable_id()),
+                    ready(true),
+                    ready(Ok(peer)),
+                )
+                .await;
+            assert_eq!(result.is_ok(), allowed, "{id}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn require_valid_remote_identity() -> anyhow::Result<()> {
         let (status, host) = fixture()?;
         let lookup = |json: &str| {
@@ -283,7 +335,9 @@ mod tests {
             ready(Err(Error::Timeout)),
         ] {
             assert_eq!(
-                host.check(&status, PEER, ready(true), answer).await.err(),
+                host.check(&status, PEER, None, ready(true), answer)
+                    .await
+                    .err(),
                 Some(Refusal::Whois)
             );
         }
@@ -291,7 +345,7 @@ mod tests {
             .replace("100.64.1.2", "100.64.1.3")
             .replace("Alice", "alice");
         assert_eq!(
-            host.check(&status, PEER, ready(true), lookup(&alias))
+            host.check(&status, PEER, None, ready(true), lookup(&alias))
                 .await
                 .err(),
             Some(Refusal::SelfNode)
@@ -300,6 +354,7 @@ mod tests {
             .check(
                 &status,
                 PEER,
+                None,
                 ready(host.mac_reply(ROUTE, *PEER.ip())),
                 lookup(&remote()),
             )

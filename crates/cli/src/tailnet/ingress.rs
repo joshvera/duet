@@ -8,7 +8,14 @@ use std::{fmt, net::Ipv4Addr};
 pub(super) struct Host {
     ip: Ipv4Addr,
     interface: String,
-    protection: &'static str,
+    protection: Protection,
+}
+
+#[derive(Debug, PartialEq)]
+enum Protection {
+    Mac,
+    DeviceRequired(&'static str),
+    VerifiedFilter,
 }
 
 #[derive(Debug, PartialEq)]
@@ -22,11 +29,24 @@ use Verdict::{Refused, Verified};
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Supported(host) => write!(
-                f,
-                "supported (bind to {}, {}, per-connection reply-path check)",
-                host.interface, host.protection
-            ),
+            Self::Supported(host) => {
+                let interface = &host.interface;
+                write!(f, "supported (")?;
+                match host.protection {
+                    Protection::Mac => write!(
+                        f,
+                        "IP_BOUND_IF for replies only via {interface}, check_interface on, IPv4 and IPv6 forwarding off"
+                    )?,
+                    Protection::DeviceRequired(reason) => {
+                        write!(f, "SO_BINDTODEVICE {interface} required, {reason}")?
+                    },
+                    Protection::VerifiedFilter => write!(
+                        f,
+                        "SO_BINDTODEVICE {interface} preferred, ts-input spoof drop verified"
+                    )?,
+                }
+                write!(f, ", per-connection reply-path check)")
+            },
             Verified(reason) => write!(f, "verified ({reason})"),
             Refused(reason) => write!(f, "refused ({reason})"),
         }
@@ -37,6 +57,10 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
     if !status.tun {
         return Refused("userspace networking");
     }
+    let prefs = transport.prefs().await.unwrap_or_default();
+    if let Err(reason) = status.check_sources(&prefs) {
+        return Refused(reason);
+    }
     if cfg!(target_os = "linux") {
         let addresses = read(
             ip_command(),
@@ -46,7 +70,6 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         if !linux_owns(addresses.as_deref(), status.ip) {
             return Refused("cannot verify this node's IPv4 on tailscale0");
         }
-        let prefs = transport.prefs().await.unwrap_or_default();
         let rules = read("/usr/sbin/iptables", &["-S"]).await;
         return linux(status.ip, &prefs, rules.as_deref());
     }
@@ -60,12 +83,18 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         let info = read("/sbin/ifconfig", &[interface])
             .await
             .unwrap_or_default();
-        let check = read("/usr/sbin/sysctl", &["-n", "net.inet.ip.check_interface"])
-            .await
-            .unwrap_or_default();
-        return mac_host(status.ip, &routes, &info, &check);
+        let check = sysctl("net.inet.ip.check_interface").await;
+        let v4 = sysctl("net.inet.ip.forwarding").await;
+        let v6 = sysctl("net.inet6.ip6.forwarding").await;
+        return mac_host(status.ip, &routes, &info, &check, &v4, &v6);
     }
     Refused("unsupported platform")
+}
+
+async fn sysctl(key: &str) -> String {
+    read("/usr/sbin/sysctl", &["-n", key])
+        .await
+        .unwrap_or_default()
 }
 
 fn prefix_interface(routes: &str) -> Option<&str> {
@@ -81,7 +110,7 @@ fn prefix_interface(routes: &str) -> Option<&str> {
         .then_some(name)
 }
 
-fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str) -> Verdict {
+fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str, v4: &str, v6: &str) -> Verdict {
     let Some(interface) = prefix_interface(routes) else {
         return Refused("missing or ambiguous 100.64/10 utun route");
     };
@@ -92,10 +121,21 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str) -> Verdict {
     // another interface (weak host), so a spoofed 100.x source could reach
     // the listener. Refuse rather than lean on the reply path alone.
     let protection = match check.trim() {
-        "1" => "check_interface on",
+        "1" => Protection::Mac,
         "0" => return Refused("net.inet.ip.check_interface is off"),
         _ => return Refused("cannot verify net.inet.ip.check_interface"),
     };
+    // XNU bypasses the IPv4 interface check when forwarding is enabled.
+    match v4.trim() {
+        "0" => {},
+        "1" => return Refused("net.inet.ip.forwarding is on"),
+        _ => return Refused("cannot verify net.inet.ip.forwarding"),
+    }
+    match v6.trim() {
+        "0" => {},
+        "1" => return Refused("net.inet6.ip6.forwarding is on"),
+        _ => return Refused("cannot verify net.inet6.ip6.forwarding"),
+    }
     Verdict::Supported(Host {
         ip,
         interface: interface.to_owned(),
@@ -140,7 +180,7 @@ fn linux(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Verdict {
     })
 }
 
-fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
+fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Protection {
     #[derive(serde::Deserialize)]
     struct Prefs {
         #[serde(rename = "NetfilterMode")]
@@ -148,15 +188,15 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
     }
     match serde_json::from_slice::<Prefs>(prefs) {
         Ok(Prefs { mode: 2 }) => {},
-        Ok(Prefs { mode: 1 }) => return "netfilter nodivert",
-        Ok(Prefs { mode: 0 }) => return "netfilter off",
-        _ => return "netfilter unverified",
+        Ok(Prefs { mode: 1 }) => return Protection::DeviceRequired("netfilter nodivert"),
+        Ok(Prefs { mode: 0 }) => return Protection::DeviceRequired("netfilter off"),
+        _ => return Protection::DeviceRequired("netfilter unverified"),
     }
     let Some(rules) = rules else {
-        return "iptables unreadable";
+        return Protection::DeviceRequired("iptables unreadable");
     };
     if rules.lines().find(|line| line.starts_with("-A INPUT ")) != Some("-A INPUT -j ts-input") {
-        return "missing first INPUT jump to ts-input";
+        return Protection::DeviceRequired("missing first INPUT jump to ts-input");
     }
     let local = format!("-s {ip}/32 -i lo -j ACCEPT");
     for rule in rules
@@ -166,7 +206,7 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
         match rule {
             "-s 100.64.0.0/10 ! -i tailscale0 -j DROP"
             | "! -i tailscale0 -s 100.64.0.0/10 -j DROP" => {
-                return "netfilter on, INPUT jumps to ts-input with IPv4 spoof protection";
+                return Protection::VerifiedFilter;
             },
             "-s 100.115.92.0/23 ! -i tailscale0 -j RETURN"
             | "! -i tailscale0 -s 100.115.92.0/23 -j RETURN"
@@ -175,7 +215,7 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
             _ => break,
         }
     }
-    "missing or bypassable ts-input IPv4 drop"
+    Protection::DeviceRequired("missing or bypassable ts-input IPv4 drop")
 }
 
 pub(super) async fn guest(status: &Status, ip: Ipv4Addr) -> Verdict {
@@ -243,19 +283,87 @@ fn owns(info: &str, ip: Ipv4Addr) -> bool {
 mod tests {
     use super::*;
 
+    const PREFS: &[u8] = include_bytes!("fixtures/prefs.json");
+
+    fn router_status(router: &str) -> anyhow::Result<Status> {
+        let status = include_str!("fixtures/status.json").replace(
+            r#""Peer": {}"#,
+            &format!(r#""Peer": {{"nodekey:test":{router}}}"#),
+        );
+        Ok(Status::parse(status.as_bytes())?)
+    }
+
+    #[test]
+    fn exit_selection_refuses_even_without_accept_routes() -> anyhow::Result<()> {
+        let status = router_status(include_str!("fixtures/router.json"))?;
+        for prefs in [
+            r#"{"RouteAll":false,"ExitNodeID":"nExit"}"#,
+            r#"{"RouteAll":false,"ExitNodeIP":"100.64.1.3"}"#,
+            r#"{"RouteAll":true,"AutoExitNode":"any"}"#,
+        ] {
+            assert!(status.check_sources(prefs.as_bytes()).is_err(), "{prefs}");
+        }
+        let status = include_str!("fixtures/status.json").replace(
+            r#""Peer": {}"#,
+            r#""Peer": {}, "ExitNodeStatus":{"ID":"nExit","Online":false}"#,
+        );
+        assert!(
+            Status::parse(status.as_bytes())?
+                .check_sources(PREFS)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_accepted_overlapping_subnets_expand_sources() -> anyhow::Result<()> {
+        let router = include_str!("fixtures/router.json");
+        let status = router_status(router)?;
+        assert!(status.check_sources(PREFS).is_ok());
+        for prefix in [
+            "100.0.0.0/8",
+            "100.64.0.0/10",
+            "100.127.255.255/32",
+            "fd7a:115c::/32",
+            "fd7a:115c:a1e0::4/128",
+            "bad",
+            "100.64.0.0/33",
+        ] {
+            for field in ["PrimaryRoutes", "AllowedIPs"] {
+                let peer = router.replace(
+                    &format!(r#""{field}": ["#),
+                    &format!(r#""{field}": ["{prefix}", "#),
+                );
+                let status = router_status(&peer)?;
+                assert!(status.check_sources(PREFS).is_err(), "{field} {prefix}");
+                assert!(status.check_sources(br#"{"RouteAll":false}"#).is_ok());
+            }
+        }
+        for prefs in ["", "{}", "null"] {
+            assert!(status.check_sources(prefs.as_bytes()).is_err());
+        }
+        Ok(())
+    }
+
     const RULES: &str = include_str!("fixtures/iptables.txt");
     const ON: &[u8] = br#"{"NetfilterMode":2}"#;
     const LOCAL: Ipv4Addr = Ipv4Addr::new(100, 64, 1, 2);
 
     #[test]
     fn requires_on_and_a_reachable_drop() {
-        assert!(filtering(LOCAL, ON, Some(RULES)).contains("spoof protection"));
+        assert_eq!(
+            filtering(LOCAL, ON, Some(RULES)),
+            Protection::VerifiedFilter
+        );
         for prefs in [
             br#"{"NetfilterMode":0}"#,
             br#"{"NetfilterMode":1}"#,
             br#"{"NetfilterMode":9}"#,
         ] {
-            assert!(!filtering(LOCAL, prefs, Some(RULES)).contains("spoof protection"));
+            assert_ne!(
+                filtering(LOCAL, prefs, Some(RULES)),
+                Protection::VerifiedFilter
+            );
             assert!(matches!(
                 linux(LOCAL, prefs, Some(RULES)),
                 Verdict::Supported(_)
@@ -271,16 +379,19 @@ mod tests {
             format!("-A INPUT -j ACCEPT\n{RULES}"),
             RULES.replace("100.115.92.0/23", "100.64.0.0/10"),
         ] {
-            assert!(!filtering(LOCAL, ON, Some(&rules)).contains("spoof protection"))
+            assert_ne!(
+                filtering(LOCAL, ON, Some(&rules)),
+                Protection::VerifiedFilter
+            )
         }
     }
 
     #[test]
-    fn unreadable_rules_still_support_reply_checks() {
+    fn unreadable_rules_require_device_binding() {
         assert!(
             linux(LOCAL, ON, None)
                 .to_string()
-                .contains("per-connection reply-path check")
+                .contains("SO_BINDTODEVICE tailscale0 required")
         )
     }
 
@@ -303,9 +414,28 @@ mod tests {
     const INFO: &str = "utun9: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1280\n inet 100.64.1.2 --> 100.64.1.2";
 
     #[test]
+    fn forwarding_must_be_verifiably_disabled() {
+        for value in ["1", "", "2", "0 1"] {
+            for (v4, v6, key) in [
+                (value, "0", "net.inet.ip.forwarding"),
+                ("0", value, "net.inet6.ip6.forwarding"),
+            ] {
+                let verdict = mac_host(LOCAL, ROUTES, INFO, "1", v4, v6);
+                assert!(
+                    matches!(verdict, Refused(reason) if reason.contains(key)),
+                    "{key}={value}: {verdict}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn mac_host_supports_owned_prefix() {
-        let report = mac_host(LOCAL, ROUTES, INFO, "1\n").to_string();
-        assert!(report.starts_with("supported (bind to utun9"), "{report}");
+        let report = mac_host(LOCAL, ROUTES, INFO, "1\n", "0", "0").to_string();
+        assert!(
+            report.contains("IP_BOUND_IF for replies only via utun9"),
+            "{report}"
+        );
         assert!(report.contains("check_interface on"), "{report}");
         assert!(
             report.contains("per-connection reply-path check"),
@@ -315,9 +445,12 @@ mod tests {
 
     #[test]
     fn mac_host_refuses_when_check_interface_is_off() {
-        let report = mac_host(LOCAL, ROUTES, INFO, "0").to_string();
+        let report = mac_host(LOCAL, ROUTES, INFO, "0", "0", "0").to_string();
         assert!(report.contains("check_interface is off"), "{report}");
-        assert!(matches!(mac_host(LOCAL, ROUTES, INFO, "0"), Refused(_)));
+        assert!(matches!(
+            mac_host(LOCAL, ROUTES, INFO, "0", "0", "0"),
+            Refused(_)
+        ));
     }
 
     #[test]
@@ -329,17 +462,26 @@ mod tests {
             "100.64/10 link#4 UBR utun9",
             &format!("{ROUTES}\n{ROUTES}"),
         ] {
-            assert!(matches!(mac_host(LOCAL, routes, INFO, "1"), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, routes, INFO, "1", "0", "0"),
+                Refused(_)
+            ));
         }
         for info in [
             "",
             &INFO.replace("utun9", "utun8"),
             &INFO.replace("1.2", "1.3"),
         ] {
-            assert!(matches!(mac_host(LOCAL, ROUTES, info, "1"), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, ROUTES, info, "1", "0", "0"),
+                Refused(_)
+            ));
         }
         for check in ["", "2", "1 0"] {
-            assert!(matches!(mac_host(LOCAL, ROUTES, INFO, check), Refused(_)));
+            assert!(matches!(
+                mac_host(LOCAL, ROUTES, INFO, check, "0", "0"),
+                Refused(_)
+            ));
         }
         let dev = r#"[{"ifname":"tailscale0","addr_info":[{"local":"100.64.1.2"}]}]"#;
         assert!(linux_owns(Some(dev), LOCAL));

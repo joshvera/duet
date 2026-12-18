@@ -15,6 +15,8 @@ pub(super) enum Invalid {
     Shared,
     #[error("ambiguous node ownership")]
     Owner,
+    #[error("node key expired")]
+    Expired,
     #[error("address does not identify this node")]
     Address,
 }
@@ -42,6 +44,9 @@ pub(super) struct Node {
 }
 
 impl Node {
+    pub(super) fn stable_id(&self) -> &StableNodeId {
+        &self.id
+    }
     pub(super) fn display(&self) -> &str {
         &self.name.0
     }
@@ -59,6 +64,8 @@ pub(super) struct Status {
     pub(super) ip: Ipv4Addr,
     pub(super) tun: bool,
     suffix: String,
+    exit: bool,
+    peers: Option<BTreeMap<String, PeerRoutes>>,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +76,10 @@ struct Backend {
 
 #[derive(Deserialize)]
 struct RawStatus {
+    #[serde(rename = "ExitNodeStatus")]
+    exit: Option<de::IgnoredAny>,
+    #[serde(rename = "Peer")]
+    peers: Option<BTreeMap<String, PeerRoutes>>,
     #[serde(rename = "MagicDNSSuffix")]
     suffix: String,
     #[serde(rename = "TUN")]
@@ -136,6 +147,10 @@ struct Profile {
 
 #[derive(Deserialize)]
 struct RawNode {
+    #[serde(rename = "Expired", default)]
+    expired: bool,
+    #[serde(rename = "KeyExpiry", default, deserialize_with = "expiry::parse")]
+    expiry: Option<std::time::SystemTime>,
     #[serde(rename = "StableID", deserialize_with = "stable_id")]
     id: StableNodeId,
     #[serde(rename = "Name")]
@@ -227,10 +242,38 @@ impl RawNode {
     }
 }
 
+// Secondary IPv6 metadata may accompany a native IPv4 identity. Exclude
+// mapped and NAT64 addresses outside the Tailscale ULA, plus the embedded
+// 4via6 and 4-to-6 ranges defined by v1.106.6 net/tsaddr/tsaddr.go.
+fn native(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => tail_ip(v4),
+        IpAddr::V6(v6) => match v6.segments() {
+            [0xfd7a, 0x115c, 0xa1e0, 0xb1a, ..] => false,
+            [
+                0xfd7a,
+                0x115c,
+                0xa1e0,
+                0xab12,
+                0x4843,
+                0xcd96,
+                0x6200..=0x62ff,
+                _,
+            ] => false,
+            [0xfd7a, 0x115c, 0xa1e0, ..] => true,
+            _ => false,
+        },
+    }
+}
+
 pub(super) fn tail_ip(ip: Ipv4Addr) -> bool {
     !matches!(ip.octets(), [100, 115, 92 | 93, _])
         && (u32::from(ip) >> 22) == (u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22)
 }
+
+mod expiry;
+mod routes;
+use routes::PeerRoutes;
 
 impl Status {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, Invalid> {
@@ -239,7 +282,7 @@ impl Status {
             return Err(Invalid::Stopped);
         }
         let raw: RawStatus = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
-        if raw.ips != raw.local.ips {
+        if raw.ips != raw.local.ips || !raw.ips.iter().copied().all(native) {
             return Err(Invalid::Address);
         }
         let mut v4 = raw.ips.into_iter().filter_map(|ip| match ip {
@@ -263,6 +306,8 @@ impl Status {
             tags,
         } = raw.local;
         let local = RawNode {
+            expired: false,
+            expiry: None,
             id,
             name,
             user,
@@ -276,16 +321,38 @@ impl Status {
             ip,
             tun: raw.tun,
             suffix: raw.suffix,
+            exit: raw.exit.is_some(),
+            peers: raw.peers,
         })
     }
 
     pub(super) fn whois(&self, addr: SocketAddr, bytes: &[u8]) -> Result<Node, Invalid> {
+        self.whois_at(addr, bytes, std::time::SystemTime::now())
+    }
+
+    fn whois_at(
+        &self,
+        addr: SocketAddr,
+        bytes: &[u8],
+        now: std::time::SystemTime,
+    ) -> Result<Node, Invalid> {
         if !matches!(addr.ip(), IpAddr::V4(ip) if tail_ip(ip)) {
             return Err(Invalid::Address);
         }
         let answer: Whois = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
+        if answer.node.expired || answer.node.expiry.is_some_and(|end| end <= now) {
+            return Err(Invalid::Expired);
+        }
         let expected = format!("{}/32", addr.ip());
-        if !answer.node.addresses.contains(&expected) {
+        if !answer.node.addresses.contains(&expected)
+            || !answer.node.addresses.iter().all(|entry| {
+                entry == &expected
+                    || entry
+                        .strip_suffix("/128")
+                        .and_then(|s| s.parse().ok())
+                        .is_some_and(|ip| native(IpAddr::V6(ip)))
+            })
+        {
             return Err(Invalid::Address);
         }
         answer.node.validate(&answer.profile, &self.suffix)
@@ -303,6 +370,63 @@ mod tests {
     fn lookup(ip: &str, json: &str) -> Result<Node, Invalid> {
         Status::parse(STATUS.as_bytes())?
             .whois(ip.parse().map_err(|_| Invalid::Address)?, json.as_bytes())
+    }
+
+    #[test]
+    fn whois_requires_an_exact_host_prefix() {
+        for prefix in [
+            "100.64.1.2/24",
+            "100.64.1.0/24",
+            "100.64.1.3/32",
+            "100.64.1.2",
+        ] {
+            assert_eq!(
+                lookup("100.64.1.2:80", &WHO.replace("100.64.1.2/32", prefix)).err(),
+                Some(Invalid::Address)
+            );
+        }
+    }
+
+    #[test]
+    fn whois_rejects_explicit_expiration() {
+        assert!(lookup("100.64.1.2:80", include_str!("fixtures/expired.json")).is_err());
+    }
+
+    #[test]
+    fn whois_rejects_elapsed_key_expiry() {
+        let who = include_str!("fixtures/expired.json")
+            .replace("true", "false")
+            .replace("2099", "2000");
+        assert!(lookup("100.64.1.2:80", &who).is_err());
+    }
+
+    #[test]
+    fn expiry_boundary_accounts_for_offsets_and_subseconds() -> anyhow::Result<()> {
+        use std::time::{Duration, UNIX_EPOCH};
+        let status = Status::parse(STATUS.as_bytes())?;
+        let now = UNIX_EPOCH + Duration::from_secs(1_709_164_800); // 2024-02-29 UTC
+        let addr = "100.64.1.2:80".parse()?;
+        let lookup_at = |expiry: &str| {
+            let who = include_str!("fixtures/expired.json")
+                .replace("true", "false")
+                .replace("2099-01-01T00:00:00Z", expiry);
+            status.whois_at(addr, who.as_bytes(), now)
+        };
+        assert_eq!(
+            lookup_at("2024-02-28T18:00:00-06:00").err(),
+            Some(Invalid::Expired)
+        );
+        lookup_at("2024-02-29T00:00:00.000000001Z")?;
+        lookup_at("0001-01-01T00:00:00Z")?;
+        for invalid in [
+            "",
+            "2024-02-30T00:00:00Z",
+            "2025-01-01T00:00:00",
+            "2026-01-01",
+        ] {
+            assert_eq!(lookup_at(invalid).err(), Some(Invalid::Response));
+        }
+        Ok(())
     }
 
     #[test]
@@ -330,6 +454,26 @@ mod tests {
             assert!(!local.same_identity(&node), "{node:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn translated_addresses_cannot_back_a_native_identity() {
+        for alias in [
+            "::ffff:100.64.1.2",
+            "64:ff9b::6440:102",
+            "64:ff9b:1::1",
+            "fd7a:115c:a1e0:b1a::6440:102",
+            "fd7a:115c:a1e0:ab12:4843:cd96:6240:102",
+        ] {
+            let status = STATUS.replace("fd7a:115c:a1e0::1", alias);
+            let who = WHO.replace("fd7a:115c:a1e0::1", alias);
+            assert!(Status::parse(status.as_bytes()).is_err(), "local {alias}");
+            assert_eq!(
+                lookup("100.64.1.2:80", &who).err(),
+                Some(Invalid::Address),
+                "peer {alias}"
+            );
+        }
     }
 
     #[test]
