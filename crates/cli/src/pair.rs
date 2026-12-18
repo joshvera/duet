@@ -8,6 +8,7 @@ use futures_util::future::BoxFuture;
 use crate::{
     Transport, guests,
     host::{Answer, Offer, Via, escaped},
+    rights::tools::ask_grant,
     share::ShareArgs,
     surface::Supervisor,
 };
@@ -44,6 +45,7 @@ impl Args {
     }
 }
 
+/// The name is escaped for display only. Never match a guest on it.
 pub(crate) struct Pair(String);
 
 impl Pair {
@@ -79,7 +81,8 @@ impl Pair {
     }
 
     pub(crate) async fn consent(&self, label: &str, supervisor: &Supervisor) -> anyhow::Result<()> {
-        let answer = local_grant(supervisor, self.warning(label)).await;
+        let question = ask_grant("duet pair", self.warning(label), false);
+        let answer = supervisor.clone().with_companion(None).ask(&question).await;
         ensure!(
             answer == Answer::Once,
             "not shared: pairing needs local approval to record"
@@ -97,13 +100,9 @@ impl Pair {
             guests::who(Some(&guest)),
             self.0
         );
-        let answer = local_grant(supervisor, change);
+        let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
         Some(Pending { guest, answer })
     }
-}
-
-fn local_grant(supervisor: &Supervisor, change: String) -> BoxFuture<'static, Answer> {
-    crate::rights::tools::ask_grant(&supervisor.clone().with_companion(None), change, false)
 }
 
 /// Owned by the link so leaving, kicking or reducing rights withdraws
@@ -127,15 +126,43 @@ mod tests {
     use crate::{host::tests::alex, surface::tests::live_channel};
 
     #[tokio::test(start_paused = true)]
-    async fn pairing_timeout_withdraws_the_question_and_refuses_a_late_yes() -> anyhow::Result<()> {
+    async fn pairing_still_accepts_a_yes_after_two_minutes() -> anyhow::Result<()> {
         let (surface, mut questions, _notes, _live) = live_channel();
         let supervisor = Supervisor::new(vec![surface]);
         let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
         let question = questions.try_recv()?;
-        let (_, answer) =
-            tokio::time::timeout(Duration::from_secs(120), answered(&mut pending)).await?;
-        assert_eq!(answer, Answer::Unavailable);
-        assert!(question.reply.send(Answer::Once).is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_secs(180), answered(&mut pending))
+                .await
+                .is_err()
+        );
+        assert!(question.reply.send(Answer::Once).is_ok());
+        assert_eq!(answered(&mut pending).await.1, Answer::Once);
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pairing_retries_unavailable_but_stops_on_deny() -> anyhow::Result<()> {
+        let (surface, mut questions, _notes, _live) = live_channel();
+        let (page, mut remote, _notes2, _open) = live_channel();
+        let supervisor = Supervisor::new(vec![surface]).with_companion(Some(page));
+        let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
+        assert!(
+            questions
+                .try_recv()?
+                .reply
+                .send(Answer::Unavailable)
+                .is_ok()
+        );
+        let answer = tokio::spawn(async move { answered(&mut pending).await.1 });
+        let retry = tokio::time::timeout(Duration::from_secs(10), questions.recv())
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("no retry"))?;
+        assert!(retry.reply.send(Answer::Deny).is_ok());
+        assert_eq!(answer.await?, Answer::Deny);
+        tokio::time::advance(Duration::from_secs(180)).await;
+        assert!(questions.try_recv().is_err());
+        assert!(remote.try_recv().is_err());
         Ok(())
     }
 }

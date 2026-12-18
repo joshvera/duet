@@ -609,3 +609,40 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pairing_late_yes_grants_auto_only_to_the_waiting_guest() -> anyhow::Result<()> {
+    let (mut link, mut sent) = fake_link(Mode::ReadOnly).await?;
+    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    link.pairing = crate::pair::Pair::new("Alice".into())?.ask(alex(), &supervisor);
+    let rights = link.rights.clone();
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        supervisor,
+        Ledger::new(Cap::default()),
+    ));
+    let question = questions.try_recv()?;
+    tokio::time::pause();
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(180)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        rights.mode_of(Some(&alex()), Instant::now()),
+        Mode::ReadOnly
+    );
+    tokio::time::resume();
+    assert!(question.reply.send(Answer::Once).is_ok());
+    let grant = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await?;
+    assert!(
+        matches!(grant, Some(HostMessage::GuestMode {guest, mode: Some(Mode::Auto)}) if guest == alex().id)
+    );
+    assert_eq!(rights.share_mode(), Mode::ReadOnly);
+    assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
+    tx.send(Event::Stop).await?;
+    task.await??;
+    Ok(())
+}

@@ -181,6 +181,7 @@ impl Link {
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
         if self.rights.expire(&guest, lease) {
+            self.pairing = None;
             self.conn
                 .send(&HostMessage::GuestMode { guest, mode: None })
                 .await?;
@@ -202,6 +203,7 @@ impl Link {
         let Some((mode, others_keep_theirs)) = self.rights.lease_end(lease) else {
             return Ok(());
         };
+        self.pairing = None;
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         let mut note = format!("bypass ended: guests are now in mode {mode}");
         if others_keep_theirs {

@@ -215,6 +215,11 @@ pub(crate) trait Surface: Send + Sync {
     }
     /// Ask the person.
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer>;
+
+    /// Harness dialogs may still impose their own deadline.
+    fn ask_standing(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        self.ask(asked)
+    }
 }
 
 /// Every surface of a share.
@@ -287,6 +292,37 @@ impl Supervisor {
     /// whole now: [`Self::ask`] asks there.
     pub(crate) fn can_ask(&self, asked: &Asked) -> bool {
         self.all().any(|surface| surface.can_ask(asked))
+    }
+
+    /// Keep the pairing grant on every local surface, never the companion.
+    /// Retry each independently so a dialog timeout cannot withdraw the bar
+    /// or prevent a newly connected pane from asking.
+    pub(crate) fn ask_standing_local(&self, asked: Asked) -> BoxFuture<'static, Answer> {
+        let mut waiting: BoxFuture<'static, Answer> = Box::pin(std::future::pending());
+        for surface in &self.surfaces {
+            let surface = surface.clone();
+            let asked = asked.clone();
+            let ask = move || {
+                surface
+                    .can_ask(&asked)
+                    .then(|| surface.ask_standing(&asked))
+            };
+            let mut question = ask();
+            let retry = async move {
+                loop {
+                    if let Some(reply) = question {
+                        let answer = reply.await;
+                        if answer != Answer::Unavailable {
+                            return answer;
+                        }
+                    }
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    question = ask();
+                }
+            };
+            waiting = Box::pin(first_answer(waiting, Box::pin(retry)));
+        }
+        waiting
     }
 
     /// Ask on the first surface that can ask this question whole, and on
@@ -397,23 +433,21 @@ impl Surface for ChannelSurface {
     }
 
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
+        let answer = self.ask_standing(asked);
+        Box::pin(async move {
+            tokio::time::timeout(queued_timeout(), answer)
+                .await
+                .unwrap_or(Answer::Unavailable)
+        })
+    }
+
+    fn ask_standing(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let Some(text) = asked.line() else {
             return Box::pin(async { Answer::Unavailable });
         };
         let (reply, answer) = oneshot::channel();
-        let sent = self.questions.try_send(Question { text, reply }).is_ok();
-        Box::pin(async move {
-            if !sent {
-                return Answer::Unavailable;
-            }
-            // Bounded like every other surface's, under the relay's two
-            // minutes: an old question is withdrawn rather than left
-            // first in line for a key meant for a newer one.
-            match tokio::time::timeout(queued_timeout(), answer).await {
-                Ok(Ok(answer)) => answer,
-                _ => Answer::Unavailable,
-            }
-        })
+        let _ = self.questions.try_send(Question { text, reply });
+        Box::pin(async move { answer.await.unwrap_or(Answer::Unavailable) })
     }
 }
 

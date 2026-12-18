@@ -65,6 +65,9 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         |name| name.to_string_lossy().into_owned(),
     );
     let interactive = std::io::stdin().is_terminal();
+    if args.pair.is_some() && !interactive {
+        bail!("duet pair needs a terminal to ask before recording");
+    }
     let size = terminal_size();
     // Only Claude Code's transcript is found exactly, by its process id:
     // anything else reports no usage, so a cap could only refuse.
@@ -82,14 +85,11 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
 
     if let Some(pair) = &args.pair {
         eprintln!("duet will {}", pair.warning(&label));
-        if interactive {
-            eprint!("Press Enter to share and record (Ctrl-C to cancel) ");
-            let read =
-                tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
-                    .await??;
-            if read == 0 {
-                bail!("pairing cancelled");
-            }
+        eprint!("Press Enter to share and record (Ctrl-C to cancel) ");
+        let read = tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+            .await??;
+        if read == 0 {
+            bail!("pairing cancelled");
         }
     }
     let mut link = host::open(

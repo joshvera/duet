@@ -317,6 +317,7 @@ impl Link {
         };
         // Requests still waiting on the person are withdrawn, and a yes
         // given since delivers nothing.
+        self.pairing = None;
         let _ = self.ended.send(true);
         if expired {
             self.note(EXPIRED, &supervisor).await;
@@ -364,7 +365,13 @@ impl Link {
                             guest.id.clone(), guests::who(Some(&guest)), Some(Mode::Auto),
                             None, events_tx, supervisor
                         ).await?,
-                        Answer::Revoke => break,
+                        Answer::Revoke => {
+                            // This loop drains the queue. Never wait for space in it.
+                            if events_tx.try_send(Event::Stop).is_err() {
+                                self.on_event(Event::Stop, events_tx, sink, supervisor).await?;
+                                break;
+                            }
+                        },
                         Answer::Deny | Answer::Unavailable => {
                             supervisor.guest_note("Pairing not approved. The guest remains read-only.");
                         },

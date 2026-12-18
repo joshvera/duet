@@ -565,3 +565,29 @@ async fn a_recorded_share_keeps_code_reads_by_path_only() -> anyhow::Result<()> 
     let _ = std::fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[tokio::test]
+async fn pairing_revoke_requests_stop_and_finishes_recording() -> anyhow::Result<()> {
+    let (mut link, path) = recording_link(Conn::Fake { fails: false }, "pair-revoke").await?;
+    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![surface]);
+    link.pairing = crate::pair::Pair::new("Alice".into())?.ask(alex(), &supervisor);
+    assert!(questions.try_recv()?.reply.send(Answer::Revoke).is_ok());
+    let (tx, events) = mpsc::channel(1);
+    let (out, mut requested) = mpsc::channel(1);
+    let run = tokio::spawn(link.run(
+        events,
+        out,
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        supervisor,
+        Ledger::new(Cap::default()),
+    ));
+    let stop = tokio::time::timeout(Duration::from_secs(2), requested.recv()).await?;
+    assert!(matches!(stop, Some(Event::Stop)), "revoke skipped Stop");
+    tx.send(stop.context("missing stop")?).await?;
+    run.await??;
+    let recorded = std::fs::read_to_string(&path)?;
+    assert!(recorded.trim_end().ends_with(r#""m","the share ended"]"#));
+    std::fs::remove_dir_all(path.parent().context("missing recording directory")?)?;
+    Ok(())
+}

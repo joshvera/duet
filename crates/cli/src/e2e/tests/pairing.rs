@@ -102,7 +102,11 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     let before = info(&mut guest).await?;
     assert_eq!(before["mode"], "read-only");
     assert_eq!(before["recorded"], true);
-    if let Some(answer) = answer {
+    if answer.is_none() {
+        assert!(questions.try_recv().is_err());
+        live.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    {
         let q = questions.recv().await.context("missing grant")?;
         assert!(
             q.text.contains("first connection, unverified")
@@ -111,9 +115,9 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
             "{}",
             q.text
         );
-        assert!(q.reply.send(answer).is_ok());
+        assert!(q.reply.send(answer.unwrap_or(Answer::Once)).is_ok());
     }
-    let accepted = answer == Some(Answer::Once);
+    let accepted = answer != Some(Answer::Deny);
     let outcome = if accepted {
         "now has mode auto"
     } else {

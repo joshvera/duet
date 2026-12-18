@@ -5,10 +5,7 @@
 //! the person through the client's own dialog (`elicit`) when the client
 //! supports MCP elicitation forms.
 
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{sync::Arc, time::Duration};
 
 use duet_protocol::{Mode, code::CodeAccess};
 use serde::Deserialize;
@@ -35,7 +32,7 @@ use crate::{
     sink::Sink,
     source::{self, Context, Kind, Source},
     specialist,
-    surface::{ChannelSurface, Supervisor, Surface},
+    surface::{Supervisor, Surface},
     usage::{self, Ledger},
 };
 
@@ -686,9 +683,12 @@ async fn create(
         false => None,
     };
     let pane = person_pane.is_some();
+    let mut starting = None;
     if let Some(pair) = &pair {
         if let Some(found) = &person_pane {
-            surfaces.push(approval_pane(found, None, &events_tx).await?);
+            let pane = approval_pane(found, None, &events_tx).await?;
+            surfaces.push(pane.surface.clone());
+            starting = Some(pane);
         }
         pair.consent(&source.label, &Supervisor::new(surfaces.clone()))
             .await?;
@@ -741,7 +741,12 @@ async fn create(
     if pair.is_none()
         && let Some(found) = &person_pane
     {
-        surfaces.push(approval_pane(found, Some(&join_link), &events_tx).await?);
+        let pane = approval_pane(found, Some(&join_link), &events_tx).await?;
+        surfaces.push(pane.surface.clone());
+        starting = Some(pane);
+    }
+    if let Some(pane) = starting {
+        pane.started(&join_link);
     }
     link.pair = pair;
     source.start_feed(events_tx.clone());
@@ -785,21 +790,9 @@ async fn approval_pane(
     found: &crate::pane::Found,
     link: Option<&str>,
     events: &mpsc::Sender<Event>,
-) -> anyhow::Result<Arc<dyn Surface>> {
-    let (questions_tx, questions_rx) = mpsc::channel(16);
-    let (notes_tx, notes_rx) = mpsc::channel(16);
-    let live = Arc::new(AtomicBool::new(false));
+) -> anyhow::Result<approve::StartingPane> {
     let socket = approve::private_socket_path()?;
-    let (ready, connected) = tokio::sync::oneshot::channel();
-    tokio::spawn(approve::serve_ready(
-        socket.clone(),
-        link.unwrap_or("awaiting pairing consent").into(),
-        questions_rx,
-        notes_rx,
-        events.clone(),
-        live.clone(),
-        link.is_none().then_some(ready),
-    ));
+    let mut pane = approve::StartingPane::bind(socket.clone(), link, events.clone())?;
     let exe = std::env::current_exe()?.to_string_lossy().into_owned();
     let approver = [
         exe,
@@ -809,9 +802,9 @@ async fn approval_pane(
     ];
     found.pane.split_below(&approver).await?;
     if link.is_none() {
-        tokio::time::timeout(Duration::from_secs(10), connected).await??;
+        tokio::time::timeout(Duration::from_secs(10), &mut pane.connected).await??;
     }
-    Ok(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)))
+    Ok(pane)
 }
 
 /// Code access a share started by the agent gets. The model asks for it,

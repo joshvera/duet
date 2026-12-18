@@ -1,13 +1,29 @@
 # Pairing and changing drivers
 
-Status: proposal for review. Date: 2026-12-18.
+Status: single admission implemented. Invite identity and swaps proposed. Updated 2026-12-18.
 
 ## Summary
 
-`duet pair alice` gives Alice's invite `auto` for two hours. Everyone
-else stays read-only. To change drivers, hand Alice the task and open
-the read-only view she offers back. She works on her machine, under her
-credentials. Either person can decline their part.
+Run `duet pair alice -- codex` from a terminal and press Enter to
+consent to recording. Without terminal stdin the command refuses before
+opening a share. In a running agent, request `share { pair: "alice" }`.
+The local recording question can time out. Declining, missing it or
+failing to start recording leaves nothing shared and closes the approval
+pane. On success the pane shows the join link, including on reconnect.
+
+The recorded Sheprd share lasts two hours. The first connection spends
+the only admission, even a viewer. The name is escaped for display and
+never matched against the guest. The guest starts read-only. Confirm
+their identity out of band before answering the separate auto question.
+
+That question stays on local surfaces without a deadline. The terminal
+bar and approval pane keep it open. A harness dialog that times out is
+asked again, and a pane that connects later can answer too. The host
+page never receives it. Yes grants auto to that guest for the rest of
+the share. Keys and critical input still ask. No leaves the guest
+read-only without asking again. Revoke ends the recorded share. A mode
+change, kick, departure or share end withdraws the question. After a
+disconnect, start a new share.
 
 ## Motivation
 
@@ -31,11 +47,9 @@ No account directory, remote tool approval, transfer of environment or
 credentials, automatic patch application, or guarantee that only one
 person edits. Agree when to stop editing.
 
-## Guide
+## Proposed guide after invite identity
 
-These are proposed commands. For a new terminal Bob runs
-`duet pair alice -- codex`. With just `duet pair alice`, duet asks which
-agent to start. For swaps, both people use running agents with `duet mcp`.
+For swaps, both people use running agents with `duet mcp`.
 Bob asks his agent for `share { pair: "alice" }`. His local pane asks
 
 ```text
@@ -78,8 +92,8 @@ in [Rollout](#rollout).
 
 ### Start and admit
 
-Add `Command::Pair` in `cli/src/main.rs` and `pair` to `CreateArgs` in
-`cli/src/mcp_server.rs`. Both build a `Pair` preset in `cli/src/pair.rs`.
+`Command::Pair` in `cli/src/main.rs` and `pair` on `CreateArgs` in
+`cli/src/mcp_server.rs` both build a `Pair` preset in `cli/src/pair.rs`.
 Reject conflicting settings. Start a fresh Sheprd share, 120 minutes,
 recording on, no input rules, ordinary code permissions unchanged.
 Show the recording warning before consent. Refuse if recording cannot
@@ -213,6 +227,12 @@ Each remaining slice maps to the identity step of the same number.
    redaction and refusal without a local surface.
 2. **Per-invite keys and ceiling.** Ship the full Sheprd preset
    independently of (1). Test revocation, reconnect and lease expiry.
+   Then move the auto question to invite time: `duet pair alice` asks
+   once, locally, before the invite exists, and the yes is bound to that
+   invite's key, so no question waits for the first join. Both sides
+   show a short verification code derived from the tunnel handshake for
+   out-of-band comparison; a mismatch is one key to revoke that invite.
+   This replaces the standing first-join question.
 3. **Bound follow (requires 1 and 2).** Ship both swap directions.
    Test lost replies,
    replay, replacement and simultaneous shutdown.

@@ -27,10 +27,22 @@ while a human supervises and approves every move.
 ## Pairing
 
 `duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
-read-only Sheprd share for two hours. The first connection spends the one
+read-only Sheprd share for two hours. The CLI needs a terminal and asks
+for Enter before recording. MCP requires local consent before opening.
+Its approval pane shows the join link once ready and closes if startup
+fails, including a decline or timeout. NAME is an escaped display label.
+
+The first connection spends the one
 admission, even a viewer. Confirm with NAME out of band before approving
 auto locally for that guest until the share ends. Keys and critical input
-still ask. A disconnect requires a fresh share. See [pairing](pairing.md).
+still ask. A disconnect requires a fresh share.
+
+Unlike recording consent, the auto question stays open without a deadline
+on the bar, approval pane and available harness dialogs. A local surface
+that becomes available or times out gets another chance. The host page
+never gets the question. A denial leaves the guest read-only, and revoke
+ends the share through the usual stop event. Leaving, kicking, changing
+mode or ending the share withdraws the question. See [pairing](pairing.md).
 
 ## Relay
 
@@ -540,9 +552,9 @@ needs about 60 columns in tmux's 8-row pane), wrapping would push its
 sender and warning off the top, so no key answers it and the pane says to
 make it larger; resizing prints it again, and keys wait 0.6 s again. A
 pane whose size cannot be read (output not a terminal) answers nothing.
-The bar and the pane, like every other surface,
-withdraw a question nobody answered within 110 s, and any question still
-open when the share ends. As they queue questions and a key answers the
+Except for the standing [pairing grant](#pairing), the bar and
+pane withdraw questions nobody answered within 110 s. All questions
+close when the share ends. As they queue questions and a key answers the
 first, theirs time out at a random moment between 100 and 110 s: a guest
 who queued a second question behind a first cannot tell when the first
 goes and the second comes first.
@@ -567,8 +579,10 @@ letting a guest through takes a tick, then Accept. Only an accept with
 the relay's two minutes) or an error means nobody was there. Notes go out as
 `notifications/message` (level `notice`, logger `duet`, following
 `logging/setLevel`); clients may only log those, so this surface never
-counts as showing and auto mode asks there. A question already open when its
-guest is kicked stays in the dialog, but a yes then delivers nothing.
+counts as showing and auto mode asks there. When a pending dialog expires or
+is withdrawn, duet discards its request and tries to send
+`notifications/cancelled`. A client may still display the old question.
+A late answer cannot grant access.
 
 An answer under 0.6 s (like keys that early in the approval bar) is not
 the person's, whatever it says: the question is asked again once, since
