@@ -37,6 +37,8 @@ impl Host {
             .as_deref()
             .and_then(|rows| index(rows, &self.interface))
             .ok_or(io::ErrorKind::AddrNotAvailable)?;
+        // IP_BOUND_IF scopes outbound replies. XNU can still deliver packets
+        // arriving on another interface, so give it no ingress credit.
         socket.bind_device_by_index_v4(Some(device))?;
         Ok(Binding::Interface)
     }

@@ -2316,7 +2316,7 @@ Local processes, including other OS users, can connect to the host's own
 tailnet address and appear to whois as the host itself.
 
 Doctor reports host prerequisites. It never binds or listens. For example,
-`tailnet route: supported (bind to utun9, check_interface on, per-connection reply-path check)`.
+`tailnet route: supported (IP_BOUND_IF for replies only via utun9, check_interface on, IPv4 and IPv6 forwarding off, per-connection reply-path check)`.
 The future listener must use the following checks in order.
 
 1. **Check the host.** Require running kernel networking. Userspace
@@ -2336,7 +2336,9 @@ The future listener must use the following checks in order.
    The TCP reply-path argument holds independently of packet filtering.
 2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
    local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
-   using the kernel link index from `netstat -in`. Linux tries
+   using the kernel link index from `netstat -in`. This scopes outbound
+   replies only. XNU can deliver mismatched arrivals to bound sockets,
+   so IP_BOUND_IF provides no ingress guarantee. Linux tries
    SO_BINDTODEVICE and records address-only binding on permission
    denial. All other binding errors fail closed.
 3. **Call `Host::admit` on every accept** with current status and

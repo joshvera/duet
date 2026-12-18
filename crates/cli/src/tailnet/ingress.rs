@@ -24,8 +24,14 @@ impl fmt::Display for Verdict {
         match self {
             Self::Supported(host) => write!(
                 f,
-                "supported (bind to {}, {}, per-connection reply-path check)",
-                host.interface, host.protection
+                "supported ({} {}, {}, per-connection reply-path check)",
+                if utun(&host.interface) {
+                    "IP_BOUND_IF for replies only via"
+                } else {
+                    "bind to"
+                },
+                host.interface,
+                host.protection
             ),
             Verified(reason) => write!(f, "verified ({reason})"),
             Refused(reason) => write!(f, "refused ({reason})"),
@@ -403,7 +409,10 @@ mod tests {
     #[test]
     fn mac_host_supports_owned_prefix() {
         let report = mac_host(LOCAL, ROUTES, INFO, "1\n", "0", "0").to_string();
-        assert!(report.starts_with("supported (bind to utun9"), "{report}");
+        assert!(
+            report.contains("IP_BOUND_IF for replies only via utun9"),
+            "{report}"
+        );
         assert!(report.contains("check_interface on"), "{report}");
         assert!(
             report.contains("per-connection reply-path check"),
