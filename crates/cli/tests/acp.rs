@@ -42,6 +42,7 @@ fn duet() -> Command {
         "TMUX_PANE",
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
+        "REX_BLOCK",
         "SHEPRD_CHAT_ENDPOINT",
         "DUET_RELAY",
         "DUET_PUBLIC_URL",

@@ -25,6 +25,7 @@ fn duet() -> Command {
         "TMUX_PANE",
         "HERDR_PANE_ID",
         "HC_TERMINAL_ID",
+        "REX_BLOCK",
         "SHEPRD_CHAT_ENDPOINT",
         "DUET_RELAY",
         // The host page stays on (#17's default): the specialist's shares

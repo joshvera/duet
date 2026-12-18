@@ -2,12 +2,15 @@
 //!
 //! `duet mcp` runs as a child of the agent, so it inherits the pane's
 //! environment and can find, read, and type into that pane through the
-//! multiplexer's own CLI.
+//! multiplexer's own CLI. [`Beside`] is where the private `duet approve`
+//! pane opens: below such a pane, or floating over a Rex window.
 
 use anyhow::{Context, bail};
 use duet_protocol::{Key, wire::TermSize};
 use serde_json::Value;
 use tokio::process::Command;
+
+use crate::rex::Rex;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Pane {
@@ -237,6 +240,33 @@ impl Pane {
     }
 }
 
+/// Where the private `duet approve` pane opens, off the shared terminal:
+/// below the person's tmux or Herdr pane, or else floating over their Rex
+/// window.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Beside {
+    Pane(Pane),
+    Rex(Rex),
+}
+
+impl Beside {
+    /// The person's pane when there is one, else the Rex block this
+    /// process runs in.
+    pub(crate) fn find(person: Option<&Found>) -> Option<Self> {
+        person
+            .map(|found| Self::Pane(found.pane.clone()))
+            .or_else(|| Rex::current().map(Self::Rex))
+    }
+
+    /// Open `command` there, without focusing it.
+    pub(crate) async fn open(&self, command: &[String]) -> anyhow::Result<()> {
+        match self {
+            Self::Pane(pane) => pane.split_below(command).await,
+            Self::Rex(rex) => rex.float(command).await,
+        }
+    }
+}
+
 /// The `tmux` commands that type `text` into pane `id` as it is. tmux takes
 /// a `;` that ends an argument for the end of its command, even with `-l`
 /// (`a;` would type `a`, `x\;` would type `x;`), so trailing semicolons go
@@ -395,7 +425,7 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
+pub(crate) async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new(program)
         .args(args)
         .kill_on_drop(true)

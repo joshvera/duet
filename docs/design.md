@@ -541,7 +541,7 @@ the first that can ask that question whole (`Surface::can_ask`, which is
 | Surface | Shows | Asks | Where |
 |---------|-------|------|-------|
 | `duet share` bar | yes | yes | interactive terminals only |
-| `duet approve` pane | while connected | while connected | `duet mcp` in tmux or Herdr |
+| `duet approve` pane | while connected | while connected | `duet mcp` in tmux or Herdr (split below), or Rex (a floating layer, `rex.rs`) |
 | opencode session form (`opencode/form.rs`) | no | if opencode's server takes forms | `duet mcp` in opencode 2 |
 | MCP elicitation (`elicit.rs`) | no | if the client declared form elicitation and does not answer by itself | `duet mcp` in any harness |
 | ACP permission dialog (`acp/ask.rs`) | no | once a session is shared, unless the client answers by itself | `duet acp` |
@@ -1973,7 +1973,7 @@ between them on stdio, newline-delimited JSON-RPC both ways:
   ACP has no way to show a note outside the conversation, so this surface
   never shows: auto mode asks for every guest prompt, and notes are kept
   (the last 8) for `/duet`. In tmux or Herdr a `duet approve` pane opens
-  below as well, asked when the dialog cannot. A late answer delivers
+  below as well (in Rex, a floating one), asked when the dialog cannot. A late answer delivers
   nothing (ACP v1 cannot withdraw a request).
 - **`/duet`** typed in the client (a `session/prompt` whose text, without
   a client's context blocks as above, starts with `/duet` as a word) is

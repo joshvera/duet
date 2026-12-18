@@ -298,7 +298,8 @@ to the session shared when the guest sent it: if you switch threads
 before it is delivered, it is refused, never sent to another thread. You are asked
 in your client's own permission dialog, the one your agent uses before a
 tool runs, with "No, refuse" first: approving takes picking "Let it
-through". In tmux or Herdr a `duet approve` pane opens below too. The
+through". In tmux or Herdr a `duet approve` pane opens below too, and in
+Rex it floats over the window. The
 dialog can only ask, so `auto` asks for every guest prompt here.
 
 ### Join from a terminal
@@ -385,7 +386,7 @@ says how guests read and write:
 | pi, any terminal (its duet extension) | its conversation, sent by the extension | queued into the session as follow-up prompts |
 | Sheprd chat | the chat's conversation | sent to the chat |
 | tmux or Herdr pane | the pane's screen | typed into the pane (approvals in a `duet approve` pane below) |
-| Claude Code, any terminal | its live transcript | its session, through duet's channel when loaded; else the inbox |
+| Claude Code, any terminal | its live transcript | its session, through duet's channel when loaded; else the inbox (in Rex, approvals in a floating `duet approve` pane) |
 | Codex, any terminal | its live transcript | the inbox |
 | opencode 2, any terminal | its session, through opencode's local server | queued into the session (asked in opencode's own dialog) |
 | opencode 1 | what the agent posts with `share_post` | none: guests can read but not send |
@@ -428,7 +429,7 @@ Codex without touching `~/.codex/config.toml`:
 
 ```bash
 codex -c 'mcp_servers.duet.command="duet"' -c 'mcp_servers.duet.args=["mcp"]' \
-  -c 'mcp_servers.duet.env_vars=["TMUX","TMUX_PANE","HERDR_PANE_ID","HERDR_SOCKET_PATH"]'
+  -c 'mcp_servers.duet.env_vars=["TMUX","TMUX_PANE","HERDR_PANE_ID","HERDR_SOCKET_PATH","REX_BLOCK","REX_SESSION","REX_BIN_DIR"]'
 ```
 
 Codex shows duet's questions in its TUI, whether it is idle or running a
