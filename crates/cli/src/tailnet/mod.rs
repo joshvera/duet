@@ -1,9 +1,10 @@
-//! Read-only diagnostics and checks for a future TCP listener.
+//! Tailscale diagnostics and checked TCP endpoints.
 mod client;
 mod identity;
 mod ingress;
 #[cfg(target_os = "macos")]
 mod mac;
+pub(crate) mod tcp;
 
 use std::net::Ipv4Addr;
 

@@ -35,15 +35,15 @@ impl Host {
         if *local.ip() != self.ip {
             return Err(Refusal::HostChanged);
         }
+        if !matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
+        {
+            return Err(Refusal::HostChanged);
+        }
         self.check(
             status,
             peer,
             expected,
-            async {
-                // Refresh source policy and any ts-input protection relied on at bind.
-                matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
-                    && self.reply_path(local, peer).await
-            },
+            self.reply_path(local, peer),
             transport.whois(status, SocketAddr::V4(peer)),
         )
         .await

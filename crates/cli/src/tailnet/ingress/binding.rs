@@ -7,7 +7,9 @@ use socket2::{Domain, Protocol, Socket, Type};
 
 #[derive(Debug, PartialEq)]
 pub(in crate::tailnet) enum Binding {
+    #[cfg(any(target_os = "macos", test))]
     ReplyScope,
+    #[cfg(any(target_os = "linux", test))]
     Device,
     #[cfg(any(target_os = "linux", test))]
     VerifiedNetfilter,
