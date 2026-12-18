@@ -233,6 +233,30 @@ impl RawNode {
     }
 }
 
+// Secondary IPv6 metadata may accompany a native IPv4 identity. Exclude
+// mapped and NAT64 addresses outside the Tailscale ULA, plus the embedded
+// 4via6 and 4-to-6 ranges defined by v1.106.6 net/tsaddr/tsaddr.go.
+fn native(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => tail_ip(v4),
+        IpAddr::V6(v6) => match v6.segments() {
+            [0xfd7a, 0x115c, 0xa1e0, 0xb1a, ..] => false,
+            [
+                0xfd7a,
+                0x115c,
+                0xa1e0,
+                0xab12,
+                0x4843,
+                0xcd96,
+                0x6200..=0x62ff,
+                _,
+            ] => false,
+            [0xfd7a, 0x115c, 0xa1e0, ..] => true,
+            _ => false,
+        },
+    }
+}
+
 pub(super) fn tail_ip(ip: Ipv4Addr) -> bool {
     !matches!(ip.octets(), [100, 115, 92 | 93, _])
         && (u32::from(ip) >> 22) == (u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22)
@@ -248,7 +272,7 @@ impl Status {
             return Err(Invalid::Stopped);
         }
         let raw: RawStatus = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
-        if raw.ips != raw.local.ips {
+        if raw.ips != raw.local.ips || !raw.ips.iter().copied().all(native) {
             return Err(Invalid::Address);
         }
         let mut v4 = raw.ips.into_iter().filter_map(|ip| match ip {
@@ -296,7 +320,15 @@ impl Status {
         }
         let answer: Whois = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
         let expected = format!("{}/32", addr.ip());
-        if !answer.node.addresses.contains(&expected) {
+        if !answer.node.addresses.contains(&expected)
+            || !answer.node.addresses.iter().all(|entry| {
+                entry == &expected
+                    || entry
+                        .strip_suffix("/128")
+                        .and_then(|s| s.parse().ok())
+                        .is_some_and(|ip| native(IpAddr::V6(ip)))
+            })
+        {
             return Err(Invalid::Address);
         }
         answer.node.validate(&answer.profile, &self.suffix)
@@ -341,6 +373,26 @@ mod tests {
             assert!(!local.same_identity(&node), "{node:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn translated_addresses_cannot_back_a_native_identity() {
+        for alias in [
+            "::ffff:100.64.1.2",
+            "64:ff9b::6440:102",
+            "64:ff9b:1::1",
+            "fd7a:115c:a1e0:b1a::6440:102",
+            "fd7a:115c:a1e0:ab12:4843:cd96:6240:102",
+        ] {
+            let status = STATUS.replace("fd7a:115c:a1e0::1", alias);
+            let who = WHO.replace("fd7a:115c:a1e0::1", alias);
+            assert!(Status::parse(status.as_bytes()).is_err(), "local {alias}");
+            assert_eq!(
+                lookup("100.64.1.2:80", &who).err(),
+                Some(Invalid::Address),
+                "peer {alias}"
+            );
+        }
     }
 
     #[test]

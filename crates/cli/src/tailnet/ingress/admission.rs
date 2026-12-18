@@ -8,6 +8,7 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 #[derive(Debug, PartialEq)]
 pub(in crate::tailnet) enum Refusal {
     HostChanged,
+    RequiresIpv4,
     Loopback,
     SelfNode,
     OutsideTailnet,
@@ -22,9 +23,13 @@ impl Host {
         &self,
         status: &Status,
         transport: &Transport,
-        local: SocketAddrV4,
-        peer: SocketAddrV4,
+        local: SocketAddr,
+        peer: SocketAddr,
     ) -> Result<Node, Refusal> {
+        // Keep the kernel address family. Never canonicalize mapped peers.
+        let (SocketAddr::V4(local), SocketAddr::V4(peer)) = (local, peer) else {
+            return Err(Refusal::RequiresIpv4);
+        };
         if *local.ip() != self.ip {
             return Err(Refusal::HostChanged);
         }
@@ -195,7 +200,9 @@ mod tests {
             assert_eq!(result.err(), Some(reason), "{ip}");
         }
         assert_eq!(
-            host.admit(&status, &Transport::Cli, PEER, PEER).await.err(),
+            host.admit(&status, &Transport::Cli, PEER.into(), PEER.into())
+                .await
+                .err(),
             Some(Refusal::HostChanged)
         );
         status.tun = false;
@@ -207,6 +214,30 @@ mod tests {
             .err(),
             Some(Refusal::HostChanged)
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn both_kernel_endpoints_must_be_af_inet() -> anyhow::Result<()> {
+        let (status, host) = fixture()?;
+        let local = SocketAddr::from((status.ip, 443));
+        for ip in [
+            "::ffff:100.64.1.2",
+            "::ffff:100.64.1.3",
+            "64:ff9b::6440:103",
+            "fd7a:115c:a1e0:b1a::6440:103",
+            "fd7a:115c:a1e0::3",
+        ] {
+            let v6 = SocketAddr::new(ip.parse()?, 1234);
+            for (listener, peer) in [(v6, PEER.into()), (local, v6)] {
+                assert_eq!(
+                    host.admit(&status, &Transport::Cli, listener, peer)
+                        .await
+                        .err(),
+                    Some(Refusal::RequiresIpv4)
+                );
+            }
+        }
         Ok(())
     }
 
