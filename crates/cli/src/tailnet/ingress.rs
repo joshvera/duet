@@ -8,14 +8,6 @@ use std::{fmt, net::Ipv4Addr};
 pub(super) struct Host {
     ip: Ipv4Addr,
     interface: String,
-    protection: Protection,
-}
-
-#[derive(Debug, PartialEq)]
-enum Protection {
-    Mac,
-    DeviceRequired(&'static str),
-    VerifiedFilter,
 }
 
 #[derive(Debug, PartialEq)]
@@ -32,18 +24,13 @@ impl fmt::Display for Verdict {
             Self::Supported(host) => {
                 let interface = &host.interface;
                 write!(f, "supported (")?;
-                match host.protection {
-                    Protection::Mac => write!(
+                if interface == "tailscale0" {
+                    write!(f, "SO_BINDTODEVICE {interface} required")?;
+                } else {
+                    write!(
                         f,
                         "IP_BOUND_IF for replies only via {interface}, check_interface on, IPv4 and IPv6 forwarding off"
-                    )?,
-                    Protection::DeviceRequired(reason) => {
-                        write!(f, "SO_BINDTODEVICE {interface} required, {reason}")?
-                    },
-                    Protection::VerifiedFilter => write!(
-                        f,
-                        "SO_BINDTODEVICE {interface} preferred, ts-input spoof drop verified"
-                    )?,
+                    )?;
                 }
                 write!(f, ", per-connection reply-path check)")
             },
@@ -70,8 +57,10 @@ pub(super) async fn host(status: &Status, transport: &Transport) -> Verdict {
         if !linux_owns(addresses.as_deref(), status.ip) {
             return Refused("cannot verify this node's IPv4 on tailscale0");
         }
-        let rules = read("/usr/sbin/iptables", &["-S"]).await;
-        return linux(status.ip, &prefs, rules.as_deref());
+        return Verdict::Supported(Host {
+            ip: status.ip,
+            interface: "tailscale0".into(),
+        });
     }
     if cfg!(target_os = "macos") {
         let routes = read("/usr/sbin/netstat", &["-rn", "-f", "inet"])
@@ -120,8 +109,8 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str, v4: &str, v6: &
     // Off, macOS accepts packets for the utun address that arrive on
     // another interface (weak host), so a spoofed 100.x source could reach
     // the listener. Refuse rather than lean on the reply path alone.
-    let protection = match check.trim() {
-        "1" => Protection::Mac,
+    match check.trim() {
+        "1" => {},
         "0" => return Refused("net.inet.ip.check_interface is off"),
         _ => return Refused("cannot verify net.inet.ip.check_interface"),
     };
@@ -139,7 +128,6 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str, v4: &str, v6: &
     Verdict::Supported(Host {
         ip,
         interface: interface.to_owned(),
-        protection,
     })
 }
 
@@ -167,55 +155,6 @@ fn linux_owns(json: Option<&str>, ip: Ipv4Addr) -> bool {
 
 async fn read(program: &str, args: &[&str]) -> Option<String> {
     String::from_utf8(output(program, args).await.ok()?).ok()
-}
-
-// preftype.NetfilterMode and util/linuxfw/iptables_runner.go (v1.106.6).
-// Require an unconditional first jump. No unrecognized rule may precede
-// the drop, even when an identical drop appears later in the chain.
-fn linux(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Verdict {
-    Verdict::Supported(Host {
-        ip,
-        interface: "tailscale0".into(),
-        protection: filtering(ip, prefs, rules),
-    })
-}
-
-fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Protection {
-    #[derive(serde::Deserialize)]
-    struct Prefs {
-        #[serde(rename = "NetfilterMode")]
-        mode: u8,
-    }
-    match serde_json::from_slice::<Prefs>(prefs) {
-        Ok(Prefs { mode: 2 }) => {},
-        Ok(Prefs { mode: 1 }) => return Protection::DeviceRequired("netfilter nodivert"),
-        Ok(Prefs { mode: 0 }) => return Protection::DeviceRequired("netfilter off"),
-        _ => return Protection::DeviceRequired("netfilter unverified"),
-    }
-    let Some(rules) = rules else {
-        return Protection::DeviceRequired("iptables unreadable");
-    };
-    if rules.lines().find(|line| line.starts_with("-A INPUT ")) != Some("-A INPUT -j ts-input") {
-        return Protection::DeviceRequired("missing first INPUT jump to ts-input");
-    }
-    let local = format!("-s {ip}/32 -i lo -j ACCEPT");
-    for rule in rules
-        .lines()
-        .filter_map(|line| line.strip_prefix("-A ts-input "))
-    {
-        match rule {
-            "-s 100.64.0.0/10 ! -i tailscale0 -j DROP"
-            | "! -i tailscale0 -s 100.64.0.0/10 -j DROP" => {
-                return Protection::VerifiedFilter;
-            },
-            "-s 100.115.92.0/23 ! -i tailscale0 -j RETURN"
-            | "! -i tailscale0 -s 100.115.92.0/23 -j RETURN"
-            | "-i tailscale0 -j ACCEPT" => continue,
-            _ if rule == local => continue,
-            _ => break,
-        }
-    }
-    Protection::DeviceRequired("missing or bypassable ts-input IPv4 drop")
 }
 
 pub(super) async fn guest(status: &Status, ip: Ipv4Addr) -> Verdict {
@@ -345,55 +284,7 @@ mod tests {
         Ok(())
     }
 
-    const RULES: &str = include_str!("fixtures/iptables.txt");
-    const ON: &[u8] = br#"{"NetfilterMode":2}"#;
     const LOCAL: Ipv4Addr = Ipv4Addr::new(100, 64, 1, 2);
-
-    #[test]
-    fn requires_on_and_a_reachable_drop() {
-        assert_eq!(
-            filtering(LOCAL, ON, Some(RULES)),
-            Protection::VerifiedFilter
-        );
-        for prefs in [
-            br#"{"NetfilterMode":0}"#,
-            br#"{"NetfilterMode":1}"#,
-            br#"{"NetfilterMode":9}"#,
-        ] {
-            assert_ne!(
-                filtering(LOCAL, prefs, Some(RULES)),
-                Protection::VerifiedFilter
-            );
-            assert!(matches!(
-                linux(LOCAL, prefs, Some(RULES)),
-                Verdict::Supported(_)
-            ))
-        }
-        for rules in [
-            RULES.replace(
-                "-A ts-input -s 100.64.0.0",
-                "-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n-A ts-input -s 100.64.0.0",
-            ),
-            RULES.replace("DROP", "RETURN"),
-            RULES.replace("INPUT", "FORWARD"),
-            format!("-A INPUT -j ACCEPT\n{RULES}"),
-            RULES.replace("100.115.92.0/23", "100.64.0.0/10"),
-        ] {
-            assert_ne!(
-                filtering(LOCAL, ON, Some(&rules)),
-                Protection::VerifiedFilter
-            )
-        }
-    }
-
-    #[test]
-    fn unreadable_rules_require_device_binding() {
-        assert!(
-            linux(LOCAL, ON, None)
-                .to_string()
-                .contains("SO_BINDTODEVICE tailscale0 required")
-        )
-    }
 
     #[tokio::test]
     async fn userspace_refuses_both_directions() -> anyhow::Result<()> {

@@ -40,7 +40,7 @@ impl Host {
             peer,
             expected,
             async {
-                // Refresh source policy and any ts-input protection relied on at bind.
+                // Refresh source policy.
                 matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
                     && self.reply_path(local, peer).await
             },
@@ -174,7 +174,6 @@ mod tests {
         let host = Host {
             ip: status.ip,
             interface: "utun9".into(),
-            protection: crate::tailnet::ingress::Protection::Mac,
         };
         Ok((status, host))
     }

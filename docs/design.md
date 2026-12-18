@@ -2282,7 +2282,7 @@ The invalid cases are synthetic.
   answer stays failed. HTTP and command output each have a 2 MiB limit
   and a three-second deadline per probe.
 - Run probes with an empty environment and fixed executable paths.
-  Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
+  Linux uses `/usr/bin/tailscale` and
   `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
   `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
   `/bin/ps`, `/usr/sbin/netstat`, `/usr/sbin/sysctl`, `/sbin/route` and
@@ -2345,17 +2345,14 @@ The future listener must use the following checks in order.
    drops packets for the utun arriving on en0 only with IPv4 forwarding
    off. Refuse unreadable or unexpected values for any of the three.
 
-   On Linux require the local IPv4 on tailscale0. To verify netfilter,
-   require mode on, a first INPUT jump to ts-input and a reachable
-   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
+   On Linux require the local IPv4 on tailscale0.
 2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
    local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
    using the kernel link index from `netstat -in`. This scopes outbound
    replies only. XNU can deliver mismatched arrivals to bound sockets,
-   so IP_BOUND_IF provides no ingress guarantee. Linux tries
-   SO_BINDTODEVICE on tailscale0 first (unprivileged initial binding
-   since Linux 5.7). Only permission denial with verified netfilter
-   may proceed. All other errors fail closed.
+   so IP_BOUND_IF provides no ingress guarantee. Linux requires
+   SO_BINDTODEVICE on tailscale0. Refuse every bind error, including
+   permission denial.
 3. **Call `Host::admit` on every accept** with current status and
    kernel endpoints. Refresh host checks. Require AF_INET at both ends.
    Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or

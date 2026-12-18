@@ -269,8 +269,8 @@ IPv4 and IPv6 forwarding off. IPv4 forwarding bypasses the check that
 drops packets for the utun arriving on en0.
 Also require the owned utun, the 100.64/10 route and IP_BOUND_IF.
 IP_BOUND_IF scopes replies only. Do not rely on it for ingress filtering.
-On Linux require SO_BINDTODEVICE on tailscale0. Only verified ts-input
-spoof protection permits continuing after permission denial.
+On Linux require SO_BINDTODEVICE on tailscale0. Refuse any bind error,
+including permission denial.
 See the [host and admission checks](design.md#tailnet-tcp-admission).
 Doctor opens no listener.
 
