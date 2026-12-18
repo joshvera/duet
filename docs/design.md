@@ -2472,10 +2472,20 @@ existing connection. Replacement invalidates the old connection under
 the local session lock, removes its guest, cancels its tunnel and reports
 replacement to the host. If the standing pairing question was still open,
 the host withdraws it and asks again when the replacement initializes.
-The invite, any existing grant and its budget survive. Private supervisor join notes
-and in-process audit entries include the invite ID, eight hex digits of the
-stable ID hash and the node display name, clipped to the guest label limit.
-This label stays separate from the claimed client and is never serialized.
+The invite, any existing grant and its budget survive.
+
+At admission the local session keeps the last 64 tailnet joins, including
+guests who have since left or been replaced. Each record pairs the guest
+ID with the invite ID, eight hex digits of the stable ID hash and the node
+display name, clipped to the guest label limit. Neither the relay queue
+nor a live display is needed to keep the record. Each local display catches
+up independently. The host retries a full overlay or disconnected approval
+pane without waiting on it. The overlay queues joins separately from
+ordinary guest traffic. Reopening the approval pane replays up to 64
+recent joins. ACP keeps the last eight node joins in
+`/duet status` separately from invite paths and ordinary notes.
+
+The label stays out of the wire audit, recordings and public notes.
 Guest lists, change notifications, room posts and Sheprd turns use the
 guest's own identity. The host agent's tool replies (including `share_guests`
 and `share_audit`) can appear on the shared screen and omit the label.

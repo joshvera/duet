@@ -21,7 +21,6 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    audit::AuditGuest,
     client::Client,
     guest::{JoinError, Joined, authenticate, summary},
     metrics::Refusal,
@@ -134,9 +133,6 @@ pub(crate) async fn answer(
     let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
     // Code reads name a path: the audit keeps it, never what was read.
     let path = audited_path(tool, &call.params["arguments"]);
-    let invite = tool_call
-        .then(|| lock(session).guests.invite(&guest.id))
-        .flatten();
     let outcome = match call.method {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::offered(session, guest.role) })),
@@ -150,14 +146,10 @@ pub(crate) async fn answer(
     };
     let reply = reply_body(call.id, outcome).to_string();
     if tool_call {
-        let audit_guest = AuditGuest {
-            guest,
-            origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
-        };
         let sizes = (call.size, reply.len());
         lock(session)
             .audit
-            .call(audit_guest, client, tool, audited, sizes, path);
+            .call(guest, client, tool, audited, sizes, path);
     }
     reply
 }
@@ -264,13 +256,7 @@ pub(crate) fn admit(
                     change: GuestChange::Left,
                 });
             }
-            session.audit.joined(
-                AuditGuest {
-                    guest,
-                    origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
-                },
-                from,
-            );
+            session.audit.joined(guest, from);
             if let Some(invite) = invite {
                 session.guests.bind(&guest.id, invite);
             }

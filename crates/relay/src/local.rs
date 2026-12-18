@@ -54,6 +54,14 @@ pub struct LocalSession {
     calls: Arc<Mutex<Bucket>>,
 }
 
+/// A host-only record of a tailnet admission. Never part of a relay message.
+#[derive(Clone)]
+pub struct NodeJoin {
+    pub sequence: u32,
+    pub guest: String,
+    pub origin: String,
+}
+
 /// A newly opened session, and the guest requests its host must answer.
 pub struct Opened {
     pub session: LocalSession,
@@ -205,6 +213,12 @@ impl LocalSession {
         invite
             .muted
             .store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Read the oldest retained join after a display's cursor (initially zero).
+    #[must_use]
+    pub fn next_node_join(&self, after: u32) -> Option<NodeJoin> {
+        lock(&self.session).guests.next_node_join(after)
     }
 
     #[must_use]
@@ -481,7 +495,6 @@ mod tests {
                 assert_eq!(guest.client, "claude-code");
                 joined = change == GuestChange::Joined;
             } else if let RelayMessage::Audit { entry } = message {
-                assert_eq!(entry.node_origin.as_deref(), Some(origin.as_str()));
                 assert!(
                     !serde_json::to_string(&entry)
                         .map_err(|_| "serialize audit")?
@@ -495,6 +508,10 @@ mod tests {
             }
         }
         assert!(joined);
+        let join = session.next_node_join(0).ok_or("missing node join")?;
+        assert_eq!(join.guest, "g1");
+        assert_eq!(join.origin, origin);
+        assert!(session.next_node_join(join.sequence).is_none());
         assert_eq!(audits, 3, "join and both tool calls");
         let reader = session.guest();
         call(&reader, INIT).await;
@@ -530,8 +547,11 @@ mod tests {
         let guest = session.invited(old.clone());
         assert!(call(&guest, INIT).await.get("result").is_some());
         assert!(
-            matches!(from_guests.recv().await, Some(RelayMessage::Audit {entry})
-            if entry.node_origin.as_deref().is_some_and(|label| label.starts_with("i1 ") && label.ends_with(" laptop")))
+            session
+                .next_node_join(0)
+                .is_some_and(|join| join.guest == "g1"
+                    && join.origin.starts_with("i1 ")
+                    && join.origin.ends_with(" laptop"))
         );
         let _ = next(&mut from_guests).await;
         session.replace_connection(&old);
