@@ -8,7 +8,14 @@ use std::{fmt, net::Ipv4Addr};
 pub(super) struct Host {
     ip: Ipv4Addr,
     interface: String,
-    protection: &'static str,
+    protection: Protection,
+}
+
+#[derive(Debug, PartialEq)]
+enum Protection {
+    Mac,
+    DeviceRequired(&'static str),
+    VerifiedFilter,
 }
 
 #[derive(Debug, PartialEq)]
@@ -22,17 +29,24 @@ use Verdict::{Refused, Verified};
 impl fmt::Display for Verdict {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Supported(host) => write!(
-                f,
-                "supported ({} {}, {}, per-connection reply-path check)",
-                if utun(&host.interface) {
-                    "IP_BOUND_IF for replies only via"
-                } else {
-                    "bind to"
-                },
-                host.interface,
-                host.protection
-            ),
+            Self::Supported(host) => {
+                let interface = &host.interface;
+                write!(f, "supported (")?;
+                match host.protection {
+                    Protection::Mac => write!(
+                        f,
+                        "IP_BOUND_IF for replies only via {interface}, check_interface on, IPv4 and IPv6 forwarding off"
+                    )?,
+                    Protection::DeviceRequired(reason) => {
+                        write!(f, "SO_BINDTODEVICE {interface} required, {reason}")?
+                    },
+                    Protection::VerifiedFilter => write!(
+                        f,
+                        "SO_BINDTODEVICE {interface} preferred, ts-input spoof drop verified"
+                    )?,
+                }
+                write!(f, ", per-connection reply-path check)")
+            },
             Verified(reason) => write!(f, "verified ({reason})"),
             Refused(reason) => write!(f, "refused ({reason})"),
         }
@@ -107,7 +121,7 @@ fn mac_host(ip: Ipv4Addr, routes: &str, info: &str, check: &str, v4: &str, v6: &
     // another interface (weak host), so a spoofed 100.x source could reach
     // the listener. Refuse rather than lean on the reply path alone.
     let protection = match check.trim() {
-        "1" => "check_interface on, IPv4 and IPv6 forwarding off",
+        "1" => Protection::Mac,
         "0" => return Refused("net.inet.ip.check_interface is off"),
         _ => return Refused("cannot verify net.inet.ip.check_interface"),
     };
@@ -166,7 +180,7 @@ fn linux(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Verdict {
     })
 }
 
-fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
+fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Protection {
     #[derive(serde::Deserialize)]
     struct Prefs {
         #[serde(rename = "NetfilterMode")]
@@ -174,15 +188,15 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
     }
     match serde_json::from_slice::<Prefs>(prefs) {
         Ok(Prefs { mode: 2 }) => {},
-        Ok(Prefs { mode: 1 }) => return "netfilter nodivert",
-        Ok(Prefs { mode: 0 }) => return "netfilter off",
-        _ => return "netfilter unverified",
+        Ok(Prefs { mode: 1 }) => return Protection::DeviceRequired("netfilter nodivert"),
+        Ok(Prefs { mode: 0 }) => return Protection::DeviceRequired("netfilter off"),
+        _ => return Protection::DeviceRequired("netfilter unverified"),
     }
     let Some(rules) = rules else {
-        return "iptables unreadable";
+        return Protection::DeviceRequired("iptables unreadable");
     };
     if rules.lines().find(|line| line.starts_with("-A INPUT ")) != Some("-A INPUT -j ts-input") {
-        return "missing first INPUT jump to ts-input";
+        return Protection::DeviceRequired("missing first INPUT jump to ts-input");
     }
     let local = format!("-s {ip}/32 -i lo -j ACCEPT");
     for rule in rules
@@ -192,7 +206,7 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
         match rule {
             "-s 100.64.0.0/10 ! -i tailscale0 -j DROP"
             | "! -i tailscale0 -s 100.64.0.0/10 -j DROP" => {
-                return "netfilter on, INPUT jumps to ts-input with IPv4 spoof protection";
+                return Protection::VerifiedFilter;
             },
             "-s 100.115.92.0/23 ! -i tailscale0 -j RETURN"
             | "! -i tailscale0 -s 100.115.92.0/23 -j RETURN"
@@ -201,7 +215,7 @@ fn filtering(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> &'static str {
             _ => break,
         }
     }
-    "missing or bypassable ts-input IPv4 drop"
+    Protection::DeviceRequired("missing or bypassable ts-input IPv4 drop")
 }
 
 pub(super) async fn guest(status: &Status, ip: Ipv4Addr) -> Verdict {
@@ -337,13 +351,19 @@ mod tests {
 
     #[test]
     fn requires_on_and_a_reachable_drop() {
-        assert!(filtering(LOCAL, ON, Some(RULES)).contains("spoof protection"));
+        assert_eq!(
+            filtering(LOCAL, ON, Some(RULES)),
+            Protection::VerifiedFilter
+        );
         for prefs in [
             br#"{"NetfilterMode":0}"#,
             br#"{"NetfilterMode":1}"#,
             br#"{"NetfilterMode":9}"#,
         ] {
-            assert!(!filtering(LOCAL, prefs, Some(RULES)).contains("spoof protection"));
+            assert_ne!(
+                filtering(LOCAL, prefs, Some(RULES)),
+                Protection::VerifiedFilter
+            );
             assert!(matches!(
                 linux(LOCAL, prefs, Some(RULES)),
                 Verdict::Supported(_)
@@ -359,16 +379,19 @@ mod tests {
             format!("-A INPUT -j ACCEPT\n{RULES}"),
             RULES.replace("100.115.92.0/23", "100.64.0.0/10"),
         ] {
-            assert!(!filtering(LOCAL, ON, Some(&rules)).contains("spoof protection"))
+            assert_ne!(
+                filtering(LOCAL, ON, Some(&rules)),
+                Protection::VerifiedFilter
+            )
         }
     }
 
     #[test]
-    fn unreadable_rules_still_support_reply_checks() {
+    fn unreadable_rules_require_device_binding() {
         assert!(
             linux(LOCAL, ON, None)
                 .to_string()
-                .contains("per-connection reply-path check")
+                .contains("SO_BINDTODEVICE tailscale0 required")
         )
     }
 

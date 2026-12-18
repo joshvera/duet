@@ -1,7 +1,7 @@
 use crate::tailnet::{
     client::{Error, Transport},
     identity::{Node, Status, tail_ip},
-    ingress::{Host, ip_command, linux_owns, owns, read, tunnel},
+    ingress::{Host, Verdict, host, ip_command, read, tunnel},
 };
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
@@ -31,7 +31,11 @@ impl Host {
         self.check(
             status,
             peer,
-            self.reply_path(local, peer),
+            async {
+                // Refresh source policy and any ts-input protection relied on at bind.
+                matches!(host(status, transport).await, Verdict::Supported(current) if current == *self)
+                    && self.reply_path(local, peer).await
+            },
             transport.whois(status, SocketAddr::V4(peer)),
         )
         .await
@@ -72,23 +76,11 @@ impl Host {
     async fn reply_path(&self, local: SocketAddrV4, peer: SocketAddrV4) -> bool {
         let ip = *peer.ip();
         if cfg!(target_os = "macos") {
-            let info = read("/sbin/ifconfig", &[&self.interface]).await;
-            if !info.is_some_and(|s| owns(&s, self.ip)) {
-                return false;
-            }
             return read("/sbin/route", &["-n", "get", &ip.to_string()])
                 .await
                 .is_some_and(|s| self.mac_reply(&s, ip));
         }
         if cfg!(target_os = "linux") {
-            let addresses = read(
-                ip_command(),
-                &["-j", "-4", "addr", "show", "dev", &self.interface],
-            )
-            .await;
-            if !linux_owns(addresses.as_deref(), self.ip) {
-                return false;
-            }
             // Include source and ports for policy routing. Don't force an oif.
             return read(
                 ip_command(),
@@ -170,7 +162,7 @@ mod tests {
         let host = Host {
             ip: status.ip,
             interface: "utun9".into(),
-            protection: "check_interface on",
+            protection: crate::tailnet::ingress::Protection::Mac,
         };
         Ok((status, host))
     }

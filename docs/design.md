@@ -2328,19 +2328,17 @@ The future listener must use the following checks in order.
    normally drops packets addressed to that utun arriving on en0.
    Forwarding can disable this protection. Value 0 explicitly reports
    reply-path-only support. Refuse unreadable or unexpected values.
-   On Linux require the local IPv4 on tailscale0. Netfilter on with
-   a first INPUT jump to ts-input and a reachable
-   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go)
-   gives extra protection. Unreadable rules (common without root),
-   unverified preferences, nodivert and off still allow the route.
-   The TCP reply-path argument holds independently of packet filtering.
+   On Linux require the local IPv4 on tailscale0. To verify netfilter,
+   require mode on, a first INPUT jump to ts-input and a reachable
+   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
 2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
    local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
    using the kernel link index from `netstat -in`. This scopes outbound
    replies only. XNU can deliver mismatched arrivals to bound sockets,
    so IP_BOUND_IF provides no ingress guarantee. Linux tries
-   SO_BINDTODEVICE and records address-only binding on permission
-   denial. All other binding errors fail closed.
+   SO_BINDTODEVICE on tailscale0 first (unprivileged initial binding
+   since Linux 5.7). Only permission denial with verified netfilter
+   may proceed. All other errors fail closed.
 3. **Call `Host::admit` on every accept** with current status and
    kernel endpoints. Reject local endpoint or tunnel changes, loopback,
    self, addresses outside 100.64.0.0/10 and the ChromeOS exception

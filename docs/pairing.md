@@ -262,10 +262,9 @@ Require a kernel tunnel. On macOS require `check_interface=1`, which
 drops packets for the utun arriving on en0, and refuse when it is off.
 Also require the owned utun, the 100.64/10 route and IP_BOUND_IF.
 IP_BOUND_IF scopes replies only. Do not rely on it for ingress filtering.
-On Linux bind to tailscale0 where permitted and record any permission
-fallback to address-only binding. Verified ts-input rules add protection.
-With filtering off or unreadable, the same reply-path and invite checks
-still apply. See the [host and admission checks](design.md#tailnet-tcp-admission).
+On Linux require SO_BINDTODEVICE on tailscale0. Only verified ts-input
+spoof protection permits continuing after permission denial.
+See the [host and admission checks](design.md#tailnet-tcp-admission).
 Doctor opens no listener.
 
 ## Open questions
