@@ -2,7 +2,7 @@
 //! agent's terminal: a local socket, and the `duet approve` pane reading it.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::{IsTerminal, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
@@ -236,6 +236,8 @@ async fn serve_ready(
     )> = None;
     // Open questions, in order, with the exact text the supervisor sees.
     let mut waiting: BTreeMap<u64, (String, oneshot::Sender<Answer>)> = BTreeMap::new();
+    // A pane can disconnect after a join was queued or during its write.
+    let mut node_joins: VecDeque<String> = VecDeque::new();
     let mut next_id = 0_u64;
     let mut prune = tokio::time::interval(PRUNE_EVERY);
     loop {
@@ -265,6 +267,9 @@ async fn serve_ready(
                 for (id, (text, _)) in &waiting {
                     let question = ToApprover::Question { id: *id, text: text.clone() };
                     send(&mut write, &question).await;
+                }
+                for text in &node_joins {
+                    send(&mut write, &ToApprover::Note { text: text.clone() }).await;
                 }
                 client = Some((BufReader::new(read).lines(), write));
                 live.store(true, Ordering::Relaxed);
@@ -298,7 +303,13 @@ async fn serve_ready(
                     let _ = reply.send(Answer::Unavailable);
                 }
             },
-            Some(Note { text, shown, .. }) = notes.recv() => {
+            Some(Note { text, shown, node_join, .. }) = notes.recv() => {
+                if node_join {
+                    if node_joins.len() == 64 {
+                        node_joins.pop_front();
+                    }
+                    node_joins.push_back(text.clone());
+                }
                 // The pane prints every note on its own line and never
                 // replaces one: written to a connected pane is shown,
                 // unless it is too long to print whole.
@@ -490,7 +501,7 @@ mod tests {
     async fn an_approver_answers_over_the_socket() -> anyhow::Result<()> {
         let path = private_socket_path()?.with_file_name("test-answer.sock");
         let (questions_tx, questions) = mpsc::channel(4);
-        let (_notes_tx, notes) = mpsc::channel(4);
+        let (notes_tx, notes) = mpsc::channel(4);
         let (events, _events_rx) = mpsc::channel(4);
         let live = Arc::new(AtomicBool::new(false));
         let socket = Socket::bind(path.clone(), live.clone())?;
@@ -523,6 +534,23 @@ mod tests {
         })? + "\n";
         write.write_all(answer_line.as_bytes()).await?;
         assert_eq!(answer.await?, Answer::Once);
+        notes_tx
+            .send(Note {
+                node_join: true,
+                ..Note::from_guest("private node".into())
+            })
+            .await?;
+        assert!(
+            lines
+                .next_line()
+                .await?
+                .is_some_and(|line| line.contains("private node"))
+        );
+        drop(stream);
+        let mut reopened = BufReader::new(UnixStream::connect(&path).await?).lines();
+        reopened.next_line().await?;
+        let replay = tokio::time::timeout(Duration::from_secs(2), reopened.next_line()).await??;
+        assert!(replay.is_some_and(|line| line.contains("private node")));
         drop(questions_tx);
         server.await??;
         Ok(())

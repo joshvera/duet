@@ -60,6 +60,7 @@ pub(crate) struct Overlay {
     own: VecDeque<String>,
     /// Notes guests or the relay caused, waiting for the bar, oldest first.
     guests: VecDeque<String>,
+    node_joins: VecDeque<String>,
     /// Guests' notes skipped because too many waited, not yet told.
     skipped: usize,
     prefix: bool,
@@ -81,6 +82,7 @@ impl Overlay {
             sticky: false,
             own: VecDeque::new(),
             guests: VecDeque::new(),
+            node_joins: VecDeque::new(),
             skipped: 0,
             prefix: false,
             input: input::Input::default(),
@@ -120,6 +122,14 @@ impl Overlay {
                 let _ = shown.send(self.show_whole(out, note.text)?);
                 Ok(())
             },
+            None if note.node_join => {
+                if self.node_joins.len() >= PENDING_NOTES {
+                    self.node_joins.pop_front();
+                    self.skipped += 1;
+                }
+                self.node_joins.push_back(note.text);
+                self.tick(out)
+            },
             None if note.from_guest => self.guest_note(out, note.text),
             None => self.note(out, note.text),
         }
@@ -149,6 +159,7 @@ impl Overlay {
             || self.delivery_note_up()
             || self.note_is_new()
             || !self.own.is_empty()
+            || !self.node_joins.is_empty()
             || !self.guests.is_empty()
         {
             self.wait(text);
@@ -173,7 +184,9 @@ impl Overlay {
         if self.note_is_new()
             && let Some(old) = self.note.take()
         {
-            if old.from_guest {
+            if old.node_join {
+                self.node_joins.push_front(old.text);
+            } else if old.from_guest {
                 self.guests.push_front(old.text);
             } else if keep_own {
                 self.own.push_front(old.text);
@@ -269,7 +282,7 @@ impl Overlay {
             return self.next(out);
         };
         let had_its_time = now >= note.shown + NOTE_AT_LEAST;
-        if expired || (had_its_time && !self.guests.is_empty()) {
+        if expired || (had_its_time && (!self.guests.is_empty() || !self.node_joins.is_empty())) {
             self.note = None;
             self.sticky = false;
             self.next(out)?;
@@ -283,6 +296,13 @@ impl Overlay {
     /// With the bar free, show the next guest's note waiting, or how many
     /// were skipped.
     fn next(&mut self, out: &mut impl Write) -> std::io::Result<()> {
+        if let Some(text) = self.node_joins.pop_front() {
+            self.note = Some(Note {
+                node_join: true,
+                ..Note::new(text, true)
+            });
+            return self.draw(out);
+        }
         let text = if self.skipped > 0 {
             let skipped = std::mem::take(&mut self.skipped);
             format!("{skipped} guest notes skipped: too many at once")
@@ -301,7 +321,8 @@ impl Overlay {
             return;
         }
         if let Some(note) = &mut self.note {
-            *note = Note::new(std::mem::take(&mut note.text), note.from_guest);
+            note.shown = Instant::now();
+            note.until = note.shown + NOTE_FOR;
         }
     }
 
@@ -466,6 +487,7 @@ struct Note {
     shown: Instant,
     until: Instant,
     from_guest: bool,
+    node_join: bool,
 }
 
 impl Note {
@@ -476,6 +498,7 @@ impl Note {
             shown,
             until: shown + NOTE_FOR,
             from_guest,
+            node_join: false,
         }
     }
 }
@@ -700,6 +723,22 @@ mod tests {
             shown_until_empty(&mut overlay, &mut out)?,
             ["duet > delivering for guest: x", "duet > room: first"]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn guest_traffic_cannot_evict_a_private_join() -> anyhow::Result<()> {
+        let mut overlay = Overlay::new(24, 80);
+        let mut out = Vec::new();
+        let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
+        assert!(local.private_guest_note("g2 joined from private-laptop"));
+        overlay.note(&mut out, "busy".into())?;
+        overlay.take(&mut out, notes.try_recv()?)?;
+        for _ in 0..=PENDING_NOTES {
+            overlay.guest_note(&mut out, "public".into())?;
+        }
+        let shown = shown_until_empty(&mut overlay, &mut out)?;
+        assert!(shown.iter().any(|line| line.contains("private-laptop")));
         Ok(())
     }
 

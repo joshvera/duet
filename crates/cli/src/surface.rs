@@ -202,6 +202,10 @@ pub(crate) trait Surface: Send + Sync {
     fn private_note(&self, _text: &str) -> bool {
         false
     }
+    /// Local displays opt in. Return false to retry when the display recovers.
+    fn private_guest_note(&self, _text: &str) -> bool {
+        true
+    }
     /// Only harness elicitation may carry an invite in a dialog. Preparing
     /// the future checks fit without sending anything until it is polled.
     fn invite_dialog(
@@ -298,13 +302,29 @@ impl Supervisor {
             .any(|surface| surface.private_note(text))
     }
 
-    /// Keep node labels off MCP logs and out of the slot ACP reserves for
-    /// private invite paths. Joins queue like other guest activity.
-    pub(crate) fn private_guest_note(&self, text: &str) {
-        for surface in &self.surfaces {
-            if surface.can_notify_privately() {
-                surface.show_from_guest(text);
+    /// Each display catches up independently. Never send these to the
+    /// companion page or hold the session lock while calling a surface.
+    pub(crate) fn private_joins(
+        &self,
+    ) -> impl FnMut(&duet_relay::local::LocalSession) -> bool + '_ {
+        let mut displays: Vec<_> = self.surfaces.iter().map(|surface| (surface, 0)).collect();
+        move |session| {
+            let mut pending = false;
+            for (surface, cursor) in &mut displays {
+                while let Some(join) = session.next_node_join(*cursor) {
+                    let note = format!(
+                        "{} joined from {}",
+                        escaped(&join.guest),
+                        escaped(&join.origin)
+                    );
+                    if !surface.private_guest_note(&note) {
+                        pending = true;
+                        break;
+                    }
+                    *cursor = join.sequence;
+                }
             }
+            pending
         }
     }
 
@@ -471,6 +491,18 @@ impl Surface for ChannelSurface {
 
     fn private_note(&self, text: &str) -> bool {
         self.reach().shows && self.notes.try_send(Note::plain(text.to_owned())).is_ok()
+    }
+
+    fn private_guest_note(&self, text: &str) -> bool {
+        self.notes.is_closed()
+            || (self.reach().shows
+                && self
+                    .notes
+                    .try_send(Note {
+                        node_join: true,
+                        ..Note::from_guest(text.to_owned())
+                    })
+                    .is_ok())
     }
 
     fn show_from_guest(&self, text: &str) {

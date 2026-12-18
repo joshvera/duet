@@ -179,12 +179,12 @@ async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Re
     Ok(())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn private_join_survives_a_full_display() -> anyhow::Result<()> {
     recover_private_join(false).await
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn private_join_survives_a_full_relay_queue_and_late_display() -> anyhow::Result<()> {
     recover_private_join(true).await
 }
@@ -243,16 +243,16 @@ async fn recover_private_join(late: bool) -> anyhow::Result<()> {
         assert!(!note.text.contains("private-laptop"));
     }
     live.store(true, std::sync::atomic::Ordering::Relaxed);
+    // An otherwise idle share must also catch up when the pane opens.
+    let shown = tokio::time::timeout(Duration::from_secs(3), notes.recv()).await;
     guests::list(&tx).await.map_err(anyhow::Error::msg)?;
     tx.send(Event::Stop).await?;
     task.await??;
-    let shown: Vec<_> = std::iter::from_fn(|| notes.try_recv().ok())
-        .filter(|note| note.from_guest)
-        .map(|note| note.text)
-        .collect();
-    assert!(
-        shown.contains(&format!("g2 joined from {origin}")),
-        "{shown:?}"
-    );
+    let note = shown
+        .context("missing private join")?
+        .context("display closed")?;
+    assert!(note.from_guest);
+    assert_eq!(note.text, format!("g2 joined from {origin}"));
+    assert!(std::iter::from_fn(|| notes.try_recv().ok()).all(|note| !note.text.contains(&origin)));
     Ok(())
 }
