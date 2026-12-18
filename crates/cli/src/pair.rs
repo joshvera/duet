@@ -14,8 +14,7 @@ use crate::{
 };
 
 const WARNING: &str = "Recording on. Saves what guests see and do, including private work.";
-const NOTICE: &str =
-    "One reusable invite. Approving auto covers every holder until reduced or revoked.";
+const NOTICE: &str = "Reusable invite: auto covers every holder.";
 
 #[derive(clap::Args)]
 pub(crate) struct Args {
@@ -94,7 +93,7 @@ impl Pair {
             return None;
         }
         let change = format!(
-            "give {} and all holders of this invite auto until share end, including reconnects. Confirm with {} out of band. Plain prompts pass. Keys and critical input still ask. Recording on.",
+            "give {} and all holders of this invite auto until share end, reconnects included. Confirm with {} out of band. Keys and critical input still ask. Recording on.",
             guests::who(Some(&guest)),
             escaped(&self.0)
         );
