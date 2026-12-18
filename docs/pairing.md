@@ -7,9 +7,19 @@ Status: Sheprd invite pairing implemented. Handoff follow remains proposed. Date
 Run `duet pair alice -- codex` from a terminal and press Enter to
 consent to recording. Without terminal stdin the command refuses before
 opening a share. In a running agent, request `share { pair: "alice" }`.
-The local recording question can time out. Declining, missing it or
-failing to start recording leaves nothing shared and closes the approval
-pane. On success the pane shows the join link, including on reconnect.
+Duet first checks that a private local display or the harness dialog
+can show the invite file path in full. If neither can, it refuses
+before asking to record. Declining the recording question, missing it
+or failing to start recording leaves nothing shared and closes the
+approval pane. On success an open pane shows the join link, including
+on reconnect.
+
+With only a harness dialog, a second question shows the private file
+path. Open the file outside the shared session and send the link to
+the intended recipient. Accepting just confirms you saw the path.
+Declining or missing this second question leaves the invite active.
+Use `share_revoke { invite: "i1" }` to withdraw it. The host page and
+agent tool replies receive neither the path nor the link.
 
 The recorded Sheprd share lasts two hours. The label is escaped
 for display and never matched against the guest. Confirm identity

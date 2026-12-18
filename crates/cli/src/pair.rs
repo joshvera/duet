@@ -69,11 +69,15 @@ impl Pair {
         }
     }
 
+    pub(crate) fn label(&self) -> String {
+        escaped(&self.0)
+    }
+
     pub(crate) fn warning(&self, label: &str) -> String {
         format!(
             "share {} read-only with {} via Sheprd for 2h. {WARNING} {NOTICE}",
             escaped(label),
-            escaped(&self.0)
+            self.label()
         )
     }
 
@@ -95,7 +99,7 @@ impl Pair {
         let change = format!(
             "give {} and all holders of this invite auto until share end, reconnects included. Confirm with {} out of band. Keys and critical input still ask. Recording on.",
             guests::who(Some(&guest)),
-            escaped(&self.0)
+            self.label()
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
         Some(Pending {

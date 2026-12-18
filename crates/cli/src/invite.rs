@@ -101,10 +101,17 @@ impl OwnerFile {
         Self::save("host-page.txt", &host_page(link))
     }
 
+    const GUEST_FILE: &str = "guest-link.txt";
+
+    /// Same width as the final path, without creating a directory before consent.
+    pub(crate) fn guest_path_preview() -> std::path::PathBuf {
+        crate::approve::private_dir_path([0; 16]).join(Self::GUEST_FILE)
+    }
+
     /// The guests' paste block, on a share with reviewers: the guest link
     /// would let a reviewer join as a guest.
     pub(crate) fn guest_block(block: &str) -> anyhow::Result<Self> {
-        Self::save("guest-link.txt", block)
+        Self::save(Self::GUEST_FILE, block)
     }
 
     fn save(name: &str, text: &str) -> anyhow::Result<Self> {

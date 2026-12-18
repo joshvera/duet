@@ -90,7 +90,7 @@ impl Elicitation {
     /// For tests: answers count however fast they come, unless
     /// `human_delay` says otherwise.
     #[cfg(test)]
-    fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
+    pub(crate) fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
         Self {
             peer,
             timeout,
@@ -130,6 +130,37 @@ impl Surface for Elicitation {
                 json!({ "level": "notice", "logger": "duet", "data": text }),
             );
         }
+    }
+
+    fn invite_dialog(
+        &self,
+        heading: &str,
+        path: &std::path::Path,
+    ) -> Option<BoxFuture<'static, ()>> {
+        let path = path.to_str()?;
+        if !self.reach().asks || !path.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            return None;
+        }
+        let width = self.width.unwrap_or_else(line_width);
+        let mut message = wrap(heading, width);
+        // Hard-wrap the path so a space in a directory name is never dropped.
+        for chunk in path.as_bytes().chunks(width) {
+            message.push('\n');
+            message.push_str(std::str::from_utf8(chunk).ok()?);
+        }
+        if message.lines().count() > MAX_LINES {
+            return None;
+        }
+        let params = form(
+            &message,
+            "I've seen the path",
+            "The invite stays active either way.",
+        );
+        let (peer, timeout) = (self.peer.clone(), self.timeout);
+        // This is a receipt, never a grant. No retry or action on the answer.
+        Some(Box::pin(async move {
+            let _ = peer.request("elicitation/create", params, timeout).await;
+        }))
     }
 
     fn can_ask(&self, asked: &Asked) -> bool {
@@ -430,6 +461,25 @@ mod tests {
         };
         let (_, request) = ask_on(surface, client, &mode, yes).await?;
         assert!(field(&request).contains("Give the guest this mode"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn invite_dialog_shows_a_mac_path_whole_at_fallback_width() -> anyhow::Result<()> {
+        let (dialog, mut client) = elicitation(true, Duration::from_secs(5));
+        let path = "/var/folders/ab/cdefghijklmnopqrstuvwx0000gn/T/duet-0123456789abcdef0123456789abcdef/guest-link.txt";
+        let heading = crate::host::invites::heading(duet_protocol::identity::InviteId(2), "Alice");
+        let delivery = dialog
+            .invite_dialog(&heading, path.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("path should fit"))?;
+        let task = tokio::spawn(delivery);
+        let request = client.next().await?;
+        let message = request["params"]["message"].as_str().unwrap_or_default();
+        assert!(message.lines().count() <= MAX_LINES);
+        assert!(message.lines().all(|line| line.len() <= FALLBACK_WIDTH));
+        assert_eq!(message.replace('\n', ""), format!("{heading}{path}"));
+        client.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"action":"accept","content":{"allow":true}}})).await?;
+        task.await?;
         Ok(())
     }
 

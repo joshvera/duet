@@ -205,7 +205,8 @@ async fn revoking_i1_removes_its_private_file_before_share_end() -> anyhow::Resu
     let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
     let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
     let path = file.path().to_owned();
-    let _active_file = link.first_file(&Supervisor::new(vec![local]), Some(file))?;
+    link.first_file(&Supervisor::new(vec![local]), &mut Some(file))?
+        .await;
     assert!(notes.try_recv()?.text.contains(&path.display().to_string()));
     assert!(path.exists());
     link.revoke_invite("i1")?;
@@ -218,7 +219,8 @@ async fn room_refuses_invite_before_queueing_a_post() -> anyhow::Result<()> {
     let (mut link, _guest) = local_pair().await?;
     let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
     let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
-    link.first_file(&Supervisor::new(vec![local]), Some(file))?;
+    link.first_file(&Supervisor::new(vec![local]), &mut Some(file))?
+        .await;
     let (tx, mut rx) = mpsc::channel(8);
     let secret = link.join_link.split_once('#').context("fragment")?.1;
     for text in [
@@ -359,5 +361,96 @@ async fn issuance_revocation_distinguishes_disconnected_relays() -> anyhow::Resu
         text.contains("locally") && text.contains("unconfirmed"),
         "{text}"
     );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn dialog_invite_survives_decline_or_timeout_and_skips_companion() -> anyhow::Result<()> {
+    use crate::{
+        elicit::Elicitation,
+        mcp_peer::{Client, tests::pair},
+    };
+    use serde_json::json;
+
+    let (mut link, _guest) = local_pair().await?;
+    let (peer, _requests, mut client) = pair();
+    peer.set_client(Client {
+        elicitation_form: true,
+        ..Client::default()
+    });
+    let (page, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![Arc::new(Elicitation::with_timeout(
+        peer,
+        Duration::from_secs(110),
+        false,
+    ))])
+    .with_companion(Some(page));
+    // The first invite survives an unanswered dialog.
+    let file = crate::invite::OwnerFile::guest_block(&link.join_link)?;
+    let path = file.path().to_owned();
+    let mut block = Some(file);
+    let delivery = link.first_file(&supervisor, &mut block)?;
+    assert!(block.is_none(), "tool reply retained the invite file");
+    let receipt = tokio::spawn(delivery);
+    let first = client.next().await?;
+    let text = first["params"]["message"]
+        .as_str()
+        .context("no first dialog")?
+        .replace('\n', "");
+    assert!(text.contains("i1") && text.contains("Alice"));
+    assert!(path.exists() && text.contains(&path.display().to_string()));
+    assert!(!receipt.is_finished());
+    let Conn::Local { hosted, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    assert!(hosted.first().context("missing first invite")?.live());
+    receipt.await?;
+    assert_eq!(client.next().await?["method"], "notifications/cancelled");
+    assert!(path.exists() && hosted.first().context("missing first invite")?.live());
+
+    for (name, end_share) in [("Bob", false), ("Carol", true)] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (reply, mut result) = oneshot::channel();
+        link.invite_control(
+            invites::Control::Issue(name.into(), Mode::ReadOnly, reply),
+            &tx,
+            &supervisor,
+        );
+        let message = loop {
+            tokio::select! {
+                answer = &mut result => panic!("replied before dialog: {answer:?}"),
+                Some(Event::Invite(command)) = rx.recv() => link.invite_control(command, &tx, &supervisor),
+                message = client.next() => break message?,
+            }
+        };
+        let text = message["params"]["message"]
+            .as_str()
+            .context("no dialog")?
+            .replace('\n', "");
+        assert!(text.contains(name));
+        if end_share {
+            drop(link);
+            assert!(result.await?.is_err(), "reported a dead invite as issued");
+            assert_eq!(client.next().await?["method"], "notifications/cancelled");
+            break;
+        }
+        assert!(text.contains("i2"));
+
+        client
+            .send(json!({"jsonrpc":"2.0","id":message["id"],"result":{"action":"decline"}}))
+            .await?;
+        let reply = result.await?.map_err(anyhow::Error::msg)?;
+        let Conn::Local { hosted, .. } = &link.conn else {
+            bail!("expected local")
+        };
+        let file = hosted
+            .files
+            .get(&duet_protocol::identity::InviteId(2))
+            .context("missing file")?;
+        assert!(file.path().exists() && text.contains(&file.path().display().to_string()));
+        assert!(hosted.by_identity("i2").context("invite")?.live());
+        assert!(!reply.contains("guest-link.txt"));
+    }
+    assert!(questions.try_recv().is_err() && notes.try_recv().is_err());
     Ok(())
 }

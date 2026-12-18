@@ -202,6 +202,15 @@ pub(crate) trait Surface: Send + Sync {
     fn private_note(&self, _text: &str) -> bool {
         false
     }
+    /// Only harness elicitation may carry an invite in a dialog. Preparing
+    /// the future checks fit without sending anything until it is polled.
+    fn invite_dialog(
+        &self,
+        _heading: &str,
+        _path: &std::path::Path,
+    ) -> Option<BoxFuture<'static, ()>> {
+        None
+    }
     /// Show a note guests or the relay caused: joins, room posts, audit
     /// lines. A surface that would replace one note with the next queues
     /// these behind the person's own.
@@ -271,6 +280,16 @@ impl Supervisor {
         self.surfaces
             .iter()
             .any(|surface| surface.can_notify_privately())
+    }
+
+    pub(crate) fn invite_dialog(
+        &self,
+        heading: &str,
+        path: &std::path::Path,
+    ) -> Option<BoxFuture<'static, ()>> {
+        self.surfaces
+            .iter()
+            .find_map(|surface| surface.invite_dialog(heading, path))
     }
 
     pub(crate) fn private_note(&self, text: &str) -> bool {

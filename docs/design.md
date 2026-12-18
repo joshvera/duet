@@ -29,9 +29,11 @@ while a human supervises and approves every move.
 `duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
 read-only Sheprd share for two hours with one reusable invite, `i1`.
 The CLI needs a terminal and asks for Enter before recording. MCP
-requires local consent before opening. Its approval pane shows the join
-link once ready and closes if startup fails, including a decline or
-timeout. NAME is an escaped display label.
+checks for local invite delivery before asking for recording consent.
+Declining consent or timing out leaves nothing shared. On success the
+approval pane shows the join link if present. A dialog-only harness
+shows the invite file path in a second question. NAME is an escaped
+display label.
 
 On the invite's first join the local person can approve auto for all
 holders of that invite, including reconnects. Confirm the recipient out
@@ -1420,12 +1422,19 @@ visibility rule still holds for everything they let through.
 
 ### Who may give more
 
-MCP checks for a private local display before opening a Sheprd share.
-Issuing another invite requires a local display and a local yes.
-Revocation needs no approval. Only a local display receives the private
-file path. MCP replies omit both the link and its path. ACP users can read
-the latest private note with `/duet status` even after guest activity
-fills the ordinary note history.
+Before opening a Sheprd share or asking for recording or invite approval,
+MCP checks that it can show the private invite file path locally. It
+prefers a private display (bar, approval pane or ACP dialog). Otherwise
+the harness must support form elicitation and the whole message must fit
+in four rows (60 columns each at fallback width). Without either route
+duet refuses. Issuing another invite still requires a local yes.
+
+Once the invite is live, the fallback dialog asks only whether the person
+saw the path. Declining or ignoring it leaves the invite active. Revoke
+explicitly to invalidate the link. Revocation needs no approval. Neither
+the link nor the path goes to the host page, MCP logs or tool replies.
+ACP users can read the latest private note with `/duet status` even after
+guest activity fills the ordinary note history.
 
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,

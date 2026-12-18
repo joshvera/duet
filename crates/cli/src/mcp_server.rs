@@ -740,7 +740,7 @@ async fn create(
     let host_name = crate::person::name().await;
     // Other invite holders can see this conversation. Never publish the
     // first credential (which may have the pairing grant) into it.
-    let guest_block_file = if review_link.is_some() || matches!(via, host::Via::Sheprd(_)) {
+    let mut guest_block_file = if review_link.is_some() || matches!(via, host::Via::Sheprd(_)) {
         Some(invite::OwnerFile::guest_block(&invite::banner(
             &source.label,
             mode,
@@ -767,16 +767,24 @@ async fn create(
     }
     link.pair = pair;
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
-    let guest_block_file = link.first_file(&supervisor, guest_block_file)?;
+    let delivery = link.first_file(&supervisor, &mut guest_block_file)?;
     source.start_feed(events_tx.clone());
     let closer = link.closer();
-    let task = tokio::spawn(link.run(
+    let mut task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
         source.sink.clone(),
         supervisor.clone(),
         ledger.clone(),
     ));
+    // A receipt can outlast a short share. Serve guests in the meantime.
+    tokio::select! {
+        biased;
+        _ = &mut task => {
+            anyhow::bail!("Share ended during invite delivery.");
+        },
+        () = delivery => {},
+    }
     Ok(Active {
         host_name,
         label: source.label.clone(),

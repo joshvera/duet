@@ -30,7 +30,10 @@ pub(super) async fn prepare(
     let supervisor = Supervisor::new(surfaces.clone());
     if matches!(via, Via::Sheprd(_)) {
         anyhow::ensure!(
-            supervisor.can_notify_privately(),
+            crate::host::invites::can_notify(
+                &supervisor,
+                &pair.map_or_else(|| "default".into(), Pair::label)
+            ),
             "{}",
             crate::host::invites::NO_DISPLAY
         );
@@ -67,7 +70,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn sheprd_preflight_requires_a_private_display_before_opening() -> anyhow::Result<()> {
+    async fn sheprd_preflight_requires_local_delivery_before_opening() -> anyhow::Result<()> {
         let (events, _rx) = mpsc::channel(1);
         let via = Via::Sheprd(Vec::new());
         let mut surfaces = Vec::new();

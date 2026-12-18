@@ -2,6 +2,7 @@
 use super::{Answer, Conn, Event, Link, Supervisor, escaped, route::Ended};
 use crate::{invite::OwnerFile, rights::tools::ask_grant};
 use duet_protocol::{guest::Guest, identity::InviteId};
+use futures_util::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{mpsc, oneshot};
 
@@ -49,18 +50,24 @@ pub(crate) async fn control(
 }
 
 impl Link {
+    /// Store the file now so the host can run while the person reads the dialog.
     pub(crate) fn first_file(
         &mut self,
         supervisor: &Supervisor,
-        file: Option<OwnerFile>,
-    ) -> anyhow::Result<Option<OwnerFile>> {
+        file: &mut Option<OwnerFile>,
+    ) -> anyhow::Result<BoxFuture<'static, ()>> {
         let Conn::Local { hosted, .. } = &mut self.conn else {
-            return Ok(file);
+            return Ok(Box::pin(std::future::ready(())));
         };
-        let file = file.ok_or_else(|| anyhow::anyhow!("Missing private invite file"))?;
-        notify(supervisor, InviteId(1), &file)?;
+        let file = file
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Missing private invite file"))?;
+        let label = hosted
+            .label(InviteId(1))
+            .ok_or_else(|| anyhow::anyhow!("Missing first invite"))?;
+        let delivery = notify(supervisor, InviteId(1), &label, &file)?;
         hosted.files.insert(InviteId(1), file);
-        Ok(None)
+        Ok(delivery)
     }
 
     pub(super) fn invite_control(
@@ -80,8 +87,8 @@ impl Link {
             return;
         };
         match command {
-            Control::Ask(_, reply) | Control::Issue(_, _, reply)
-                if !supervisor.can_notify_privately() =>
+            Control::Ask(name, reply) | Control::Issue(name, _, reply)
+                if !can_notify(supervisor, &escaped(&name)) =>
             {
                 let _ = reply.send(Err(NO_DISPLAY.into()));
             },
@@ -168,18 +175,39 @@ impl Link {
                     return;
                 };
                 let result = if ready && !reply.is_closed() {
-                    notify(supervisor, id, file).map_err(|error| error.to_string())
+                    hosted
+                        .label(id)
+                        .zip(hosted.by_identity(&id.to_string()))
+                        .ok_or_else(|| format!("Missing invite {id}."))
+                        .and_then(|(label, invite)| {
+                            notify(supervisor, id, &label, file)
+                                .map(|delivery| (delivery, invite))
+                                .map_err(|error| error.to_string())
+                        })
                 } else {
                     Err(format!("Invite {id} publication unconfirmed or cancelled."))
                 };
-                if let Err(reason) = result {
-                    let message = match self.revoke_invite(&id.to_string()) {
-                        Ok(_) => format!("{reason} Revoked locally."),
-                        Err(error) => format!("{reason} Revocation failed: {error}"),
-                    };
-                    let _ = reply.send(Err(message));
-                } else {
-                    let _ = reply.send(result);
+                match result {
+                    Ok((delivery, invite)) => {
+                        // Keep servicing the share while the person reads the dialog.
+                        let ended = Ended::of(&self.ended);
+                        tokio::spawn(async move {
+                            let result = tokio::select! {
+                                biased;
+                                () = ended.over() => Err("Share ended.".into()),
+                                () = invite.cancelled() => Err(format!("Invite {id} was revoked.")),
+                                () = delivery => Ok(format!("Invite {id} issued. The person was told locally.")),
+                            };
+                            let _ = reply.send(result);
+                        });
+                    },
+                    Err(reason) => {
+                        let message = match self.revoke_invite(&id.to_string()) {
+                            Ok(_) => format!("{reason} Revoked locally."),
+                            Err(error) => format!("{reason} Revocation failed: {error}"),
+                        };
+                        let _ = reply.send(Err(message));
+                    },
                 }
             },
             Control::Revoke(query, reply) => {
@@ -232,13 +260,34 @@ impl Link {
 pub(crate) const NO_DISPLAY: &str =
     "No local display for the invite. Open a duet approval pane and try again.";
 
-fn notify(supervisor: &Supervisor, id: InviteId, file: &OwnerFile) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        supervisor.private_note(&format!(
-            "Invite {id}: open {} privately and send the link.",
-            file.path().display()
-        )),
-        "{NO_DISPLAY}"
-    );
-    Ok(format!("Invite {id} issued. The person was told locally."))
+pub(crate) fn heading(id: InviteId, label: &str) -> String {
+    format!("Invite {id} for {label}. Open privately and send the link:")
+}
+
+pub(crate) fn can_notify(supervisor: &Supervisor, label: &str) -> bool {
+    // Reserve two digits for any of the share's 16 invite ids.
+    supervisor.can_notify_privately()
+        || supervisor
+            .invite_dialog(
+                &heading(InviteId(16), label),
+                &OwnerFile::guest_path_preview(),
+            )
+            .is_some()
+}
+
+fn notify(
+    supervisor: &Supervisor,
+    id: InviteId,
+    label: &str,
+    file: &OwnerFile,
+) -> anyhow::Result<BoxFuture<'static, ()>> {
+    if supervisor.private_note(&format!(
+        "Invite {id}: open {} privately and send the link.",
+        file.path().display()
+    )) {
+        return Ok(Box::pin(std::future::ready(())));
+    }
+    supervisor
+        .invite_dialog(&heading(id, label), file.path())
+        .ok_or_else(|| anyhow::anyhow!(NO_DISPLAY))
 }
