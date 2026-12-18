@@ -1293,7 +1293,7 @@ and say "not allowed".
 
 ### Modes per guest
 
-On Sheprd, each connection still has its own guest id. The local session
+On Sheprd and tailnet, each connection still has its own guest id. The local session
 binds that id to an authenticated invite during initialization. A guest
 mode applies to every holder of that invite, including later connections.
 `Rights` clamps the current lease or share mode to the invite ceiling before
@@ -1340,7 +1340,7 @@ still holds.
 
 ### Budgets
 
-Sheprd counts host request and prompt budgets by invite. Siblings and
+Sheprd and tailnet count host request and prompt budgets by invite. Siblings and
 reconnects share those counters and the separate transport rate limit.
 The host retains them for the share lifetime, including after a leave.
 Model usage and caps also follow the authenticated invite. A named
@@ -2302,8 +2302,9 @@ line-level proxying rather than use the SDK's connection).
 `duet doctor` reports the Tailscale transport, this node, a self-whois
 check and the host ingress verdict. `duet doctor --tailnet-host 100.64.1.2`
 also checks the guest route to a remote IPv4 address. These probes open
-no share and grant no access. The parsed types live in `crates/cli/src/tailnet`
-until the invite identity work lands.
+no share and grant no access. The CLI parses LocalAPI data in
+`crates/cli/src/tailnet`. The stable node ID and admission policy live
+in `duet_protocol::identity`.
 
 The JSON fixtures use anonymized, reduced examples based on published
 [status output](https://github.com/tailscale/tailscale/issues/18640),
@@ -2359,12 +2360,30 @@ The invalid cases are synthetic.
 
 #### Tailnet TCP admission
 
-The future listener PR must run Sheprd's per-invite Noise handshake
-over the tailnet TCP connection with a fresh challenge on every connection.
-Whois maps an address to a node at lookup time. It cannot prove which
-peer opened this TCP connection. Use it as a second factor bound to the
-invite's expected `StableNodeId`. On reconnect repeat both checks.
-Identity changes invalidate sessions and pending approvals.
+Run `duet share --via tailnet -- codex` or call `share { via: "tailnet" }`.
+The private link is
+`duet+tailnet://join/<route>/<fingerprint>?tcp=<IPv4>:<port>#<secret>`.
+Use `duet join` or the MCP `join` tool. The guest checks the route to the
+parsed IPv4, then opens TCP to that same literal without DNS, HTTP, proxies
+or fallback. The port is kernel-assigned. No public relay, host page or
+reviewer link is involved.
+
+Pin the first invite with `--tailnet-node nExample` or
+`tailnet_node: "nExample"`. Each later `share_invite` can specify its
+own `tailnet_node`. The host keeps the pin locally. Whois maps an address
+to a node at lookup time. It cannot prove which peer opened the connection.
+An unpinned invite gives continuity only. Anyone holding the secret on an
+eligible node can win the first connection, including an unintended holder.
+Share the secret privately and verify the recipient out of band.
+
+The listener allows four parallel admissions and drops excess sockets.
+A 15-second deadline covers peer checks, handshake and key confirmation.
+It checks host prerequisites on open, for every accepted candidate and
+again before binding. A separate monitor checks after each five-second
+interval even while idle. Losing the verified address, host identity,
+tunnel or required protection ends the listener and its tunnels. A failed
+peer check refuses that connection. Whois runs once on each connection,
+including reconnects. Existing requests do not trigger identity probes.
 
 A LAN attacker spoofing a peer's IPv4 address cannot see
 the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
@@ -2380,7 +2399,7 @@ tailnet address and appear to whois as the host itself.
 
 Doctor reports host prerequisites. It never binds or listens. For example,
 `tailnet route: supported (IP_BOUND_IF for replies only via utun9, check_interface on, IPv4 and IPv6 forwarding off, per-connection reply-path check)`.
-The future listener must use the following checks in order.
+The listener applies these checks in order.
 
 1. **Check the host.** Require running kernel networking. Userspace
    networking proxies peer addresses and has no suitable tunnel device.
@@ -2426,13 +2445,35 @@ The future listener must use the following checks in order.
    Then require an exact peer /32 in `Node.Addresses`, valid ownership
    and tailnet, and an unexpired key (`Node.Expired` false and any
    nonzero `KeyExpiry` strictly in the future). Refuse self even if
-   ownership differs. Supply the invite's expected `StableNodeId`.
-4. **Authenticate before granting access.** Complete the Noise exchange
-   on that same stream. Never resume a session from a whois result alone.
+   ownership differs. Keep the validated stable ID for the final decision.
+4. **Authenticate on that stream.** The guest sends the public dial key
+   as a lookup hint. Both sides reuse the Sheprd Noise stream handshake,
+   including the route prologue, host fingerprint check and matching
+   per-invite static key. The responder can answer a replay of IK message
+   one. Before binding or replacing, require byte 1 inside the fresh
+   encrypted transport. Only a peer that derived keys from this response
+   can send it. The host acknowledges with encrypted byte 1 after admission,
+   then serves the same local MCP. There is no separate challenge or bearer
+   token on the network.
+5. **Commit under the invite registry lock.** After confirmation,
+   `admit_tailnet` checks the current invite, prerequisites and stable ID.
+   The first successful contender to acquire the lock stores the pin.
+   A different node loses even if it started earlier. An existing pin
+   must match exactly. Replaying a captured handshake and first encrypted
+   record cannot claim the pin or replace a guest.
+
+Ordinary invites keep four concurrent tunnels and share limits across
+reconnects. Only the pairing preset's first tailnet invite replaces an
+existing connection. Replacement invalidates the old connection under
+the local session lock, removes its guest, cancels its tunnel and reports
+replacement to the host. The invite and its budget survive. Guest labels
+and audit entries include the invite ID, eight hex digits of the stable
+ID hash and the node display name, clipped to the guest label limit.
+Only the full stable ID controls admission. There are no node-wide
+budgets, bans or owner/tag allow lists.
 
 Route lookups are snapshots. They cannot reconstruct the SYN-ACK path
-if routes changed during the handshake. Bound simultaneous probes when
-adding the listener. No listener or invite exchange ships in this step.
+if routes changed during the handshake.
 
 ## Decisions
 
