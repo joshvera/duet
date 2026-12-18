@@ -33,6 +33,7 @@ sheprd-chat-protocol = { workspace = true }
 sheprd-relay       = { workspace = true }
 sheprd-tunnel      = { workspace = true }
 sha2               = { workspace = true }
+socket2            = { workspace = true }
 thiserror          = { workspace = true }
 duet-protocol       = { workspace = true }
 duet-relay          = { workspace = true }

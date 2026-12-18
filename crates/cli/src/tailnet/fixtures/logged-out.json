@@ -1,0 +1,9 @@
+{
+  "BackendState": "NeedsLogin",
+  "TUN": true,
+  "TailscaleIPs": null,
+  "Self": {"ID": "", "TailscaleIPs": null, "UserID": 0},
+  "User": null,
+  "Peer": null,
+  "Health": ["You are logged out."]
+}

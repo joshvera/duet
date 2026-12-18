@@ -18,9 +18,14 @@ use crate::{
 
 /// `owned`: `relay` is the default one, which a share uses only once it
 /// proves it is the user's own.
-pub(crate) async fn run(relay: &str, owned: bool) -> anyhow::Result<()> {
+pub(crate) async fn run(
+    relay: &str,
+    owned: bool,
+    tailnet_host: Option<std::net::Ipv4Addr>,
+) -> anyhow::Result<()> {
     println!("duet {VERSION}\n");
     println!("relay  {relay}: {}", relay_status(relay, owned).await);
+    crate::tailnet::report(tailnet_host).await;
     println!("\nharnesses (`duet install` registers duet in them)");
     for harness in install::ALL {
         println!("  {:<9} {}", harness.program(), harness_status(harness));

@@ -1,0 +1,10 @@
+{
+  "Node": {
+    "ID": 1234,
+    "StableID": "bad id",
+    "Name": "renamed.example.ts.net.",
+    "User": 42,
+    "Addresses": ["100.64.1.2/32", "fd7a:115c:a1e0::1/128"]
+  },
+  "UserProfile": {"ID": 42, "LoginName": "Alice+dev@Example.org"}
+}

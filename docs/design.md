@@ -2297,6 +2297,121 @@ line-level proxying rather than use the SDK's connection).
   `duet` server and `/duet` command, and reports the source `duet mcp` would
   pick (`source::find`, the same order `duet mcp` uses).
 
+### Tailnet diagnostics
+
+`duet doctor` reports the Tailscale transport, this node, a self-whois
+check and the host ingress verdict. `duet doctor --tailnet-host 100.64.1.2`
+also checks the guest route to a remote IPv4 address. These probes open
+no share and grant no access. The parsed types live in `crates/cli/src/tailnet`
+until the invite identity work lands.
+
+The JSON fixtures use anonymized, reduced examples based on published
+[status output](https://github.com/tailscale/tailscale/issues/18640),
+[a tagged profile](https://github.com/tailscale/tailscale/issues/4605)
+and the [whois response schema](https://github.com/tailscale/tailscale/blob/v1.106.6/tailcfg/tailcfg.go).
+The invalid cases are synthetic.
+
+- `DUET_TAILSCALE_SOCKET` pins a Unix socket and appears in doctor output.
+  Before each request, reject symlinks, non-sockets and owners other
+  than root or the current user. A same-user process can still supply
+  its own socket. This check alone cannot authenticate the daemon.
+  Without an override try the
+  [daemon socket](https://github.com/tailscale/tailscale/blob/v1.106.6/paths/paths.go)
+  and on macOS the GUI's
+  [sameuserproof publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go).
+  Require root ownership and mode 0755 on both `/Library/Tailscale`
+  and its `ipnport` symlink. Unlike upstream, prefer the root-owned
+  0644 `sameuserproof-ro-<port>`. Use the root:admin 0640 read-write
+  proof only if the read-only file is absent. Invalid or unreadable
+  proofs fail closed. Refuse App Store IPNExtension installations because
+  their proof layout is unsupported. Unprivileged macOS socket listings
+  can omit root listeners. At discovery and before each authenticated
+  request, reopen the publication and use bounded `/bin/ps` output
+  (numeric UID, state, elapsed time and executable path) to require one
+  live root daemon. Accept `tailscaled` or the macsys network extension
+  under `/Library/SystemExtensions/<UUID>/`. Require the link and every
+  present proof for its port to be at least as recent as the daemon's
+  start, allowing five seconds of skew. Refuse port changes. This assumes
+  the publishing daemon holds the port. Process names cannot prove code
+  identity, a fast restart can fall within the skew, and the listener can
+  change between inspection and connection. Follow the
+  [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
+  for loopback, Host and Basic auth. Disable proxies and redirects.
+  Only missing discovery selects the CLI. A failed request or invalid
+  answer stays failed. HTTP and command output each have a 2 MiB limit
+  and a three-second deadline per probe.
+- Run probes with an empty environment and fixed executable paths.
+  Linux uses `/usr/bin/tailscale`, `/usr/sbin/iptables` and
+  `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
+  `/bin/ps`, `/usr/sbin/netstat`, `/usr/sbin/sysctl`, `/sbin/route` and
+  `/sbin/ifconfig`.
+- Match stable node ID and ownership across status and whois. For users,
+  require both the numeric user ID and the raw, case-sensitive login
+  to match. Reusing a login for a new account fails closed.
+  Require the tagged-devices profile for tagged nodes. Reject shared
+  nodes by sharer or foreign DNS suffix.
+  Names are for display only. These conservative checks can refuse
+  other control servers' ID and login formats. Dual-stack status is
+  supported. Refuse IPv6 peer identities until ingress checks cover IPv6.
+- The guest route probe checks the utun's local address on macOS, or
+  the device and preferred source from `ip -j -4 route get` on Linux.
+
+#### Tailnet TCP admission
+
+The future listener will trust `whois(source IP)` as a second factor.
+The guest must still prove possession of the invite secret. The threat
+is a connection with a tailnet source address that arrived outside
+Tailscale. A LAN attacker spoofing a peer's IPv4 address cannot see
+the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
+the handshake would require infeasible blind prediction of the server's
+initial sequence number. This argument applies only to TCP.
+
+If tailscaled stops, a route disappears, or an exit node or subnet
+router changes the reply path, an on-path LAN attacker (including one
+using ARP spoofing) could see the SYN-ACK and complete the handshake.
+A wildcard listener would also accept packets addressed to the LAN IP.
+Local processes, including other OS users, can connect to the host's own
+tailnet address and appear to whois as the host itself.
+
+Doctor reports host prerequisites. It never binds or listens. For example,
+`tailnet route: supported (bind to utun9, check_interface on, per-connection reply-path check)`.
+The future listener must use the following checks in order.
+
+1. **Check the host.** Require running kernel networking. Userspace
+   networking proxies peer addresses and has no suitable tunnel device.
+   On macOS require a unique up route for 100.64.0.0/10 via the utun
+   holding this node's IPv4. On the tested Mac, `netstat -rn -f inet`
+   showed utun9 and `net.inet.ip.check_interface` was 1.
+   [XNU's hybrid mode](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c)
+   normally drops packets addressed to that utun arriving on en0.
+   Forwarding can disable this protection. Value 0 explicitly reports
+   reply-path-only support. Refuse unreadable or unexpected values.
+   On Linux require the local IPv4 on tailscale0. Netfilter on with
+   a first INPUT jump to ts-input and a reachable
+   [spoof drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go)
+   gives extra protection. Unreadable rules (common without root),
+   unverified preferences, nodivert and off still allow the route.
+   The TCP reply-path argument holds independently of packet filtering.
+2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
+   local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
+   using the kernel link index from `netstat -in`. Linux tries
+   SO_BINDTODEVICE and records address-only binding on permission
+   denial. All other binding errors fail closed.
+3. **Call `Host::admit` on every accept** with current status and
+   kernel endpoints. Reject local endpoint or tunnel changes, loopback,
+   self, addresses outside 100.64.0.0/10 and the ChromeOS exception
+   100.115.92.0/23. Recheck local address ownership and require the
+   exact peer route via the same device. macOS uses `route -n get`,
+   Linux uses `ip -j -4 route get` with the local source and TCP ports.
+   Only then validate whois for that peer, including its /32, ownership
+   and tailnet. Reject this host's stable node ID even if ownership
+   differs. A successful result supplies a node for invite verification.
+
+Route lookups are snapshots. They cannot reconstruct the SYN-ACK path
+if routes changed during the handshake. Bound simultaneous probes when
+adding the listener. No listener or invite exchange ships in this step.
+
 ## Decisions
 
 - Approvals show in the host terminal.
