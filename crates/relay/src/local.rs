@@ -95,6 +95,7 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
 pub struct LocalInvite {
     pub id: InviteId,
     calls: Arc<Mutex<Bucket>>,
+    muted: Arc<std::sync::atomic::AtomicBool>,
     usage: Arc<watch::Sender<Option<GuestUsage>>>,
     revoked: Arc<watch::Sender<bool>>,
     mode: Arc<dyn Fn() -> Mode + Send + Sync>,
@@ -105,6 +106,7 @@ impl LocalInvite {
         Self {
             id,
             calls: Arc::new(Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now()))),
+            muted: Arc::default(),
             usage: Arc::new(watch::Sender::new(None)),
             revoked: Arc::new(watch::Sender::new(false)),
             mode: Arc::new(mode),
@@ -114,6 +116,10 @@ impl LocalInvite {
     #[must_use]
     pub fn usage(&self) -> Option<GuestUsage> {
         *self.usage.borrow()
+    }
+
+    pub(crate) fn muted(&self) -> bool {
+        self.muted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn set_usage(&self, usage: GuestUsage) {
@@ -136,6 +142,14 @@ impl LocalInvite {
 }
 
 impl LocalSession {
+    /// Serialize with room posts so a list barrier drains pre-mute posts.
+    pub fn mute(&self, invite: &LocalInvite, muted: bool) {
+        let _session = lock(&self.session);
+        invite
+            .muted
+            .store(muted, std::sync::atomic::Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn invite_of(&self, guest: &str) -> Option<LocalInvite> {
         lock(&self.session)

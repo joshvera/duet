@@ -44,6 +44,12 @@ impl Conn {
                     invite.set_usage(*usage);
                     return Ok(());
                 }
+                if let HostMessage::RoomMute { guest, muted } = message
+                    && let Some(invite) = hosted.by_identity(guest)
+                {
+                    session.mute(&invite, *muted);
+                    return Ok(());
+                }
                 if !session.apply(message.clone()) {
                     anyhow::bail!("the session refused the message");
                 }

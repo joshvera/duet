@@ -29,7 +29,10 @@ use crate::{
 const MAX_PENDING: usize = 8;
 
 #[derive(Clone, Default)]
-pub(crate) struct Room(Arc<Mutex<Inner>>);
+pub(crate) struct Room {
+    state: Arc<Mutex<Inner>>,
+    rights: crate::rights::Rights,
+}
 
 #[derive(Default)]
 struct Inner {
@@ -45,8 +48,15 @@ struct Inner {
 }
 
 impl Room {
+    pub(crate) fn new(rights: crate::rights::Rights) -> Self {
+        Self {
+            rights,
+            state: Arc::default(),
+        }
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -59,6 +69,11 @@ impl Room {
     pub(crate) fn receive(&self, message: RoomMessage) -> Option<String> {
         let text = check_text(&message.text).ok()?;
         let author = message.author.cleaned();
+        // A local post accepted before disconnect is still visible to
+        // guests. The local session checked the mute before queuing it.
+        let identity = author
+            .guest_id()
+            .map(|id| self.rights.identity(id).unwrap_or_else(|| id.to_owned()));
         let mut inner = self.inner();
         if inner
             .messages
@@ -74,7 +89,7 @@ impl Room {
         {
             return None;
         }
-        match author.guest_id() {
+        match identity.as_deref() {
             Some(id) if inner.closed || inner.muted.contains(id) => return None,
             Some(_) => {},
             None => {
@@ -311,7 +326,10 @@ async fn mute(
 ) -> Result<String, String> {
     let list = guests::list(events).await?;
     let guest = guests::find(&list, query)?;
-    let id = guest.id.clone();
+    let id = room
+        .rights
+        .identity(&guest.id)
+        .ok_or("Guest disconnected.")?;
     // Unmuting here first only lets more through. Muting waits until the
     // relay has muted: it sends every post it took before, in order, and
     // the person must see each post guests can read. Past that, only a
@@ -319,12 +337,18 @@ async fn mute(
     if !muted {
         room.set_muted(&id, false);
     }
-    let applied = match events.send(Event::RoomMute { guest: id, muted }).await {
+    let applied = match events
+        .send(Event::RoomMute {
+            guest: id.clone(),
+            muted,
+        })
+        .await
+    {
         Ok(()) => guests::applied(events).await,
         Err(_) => Err(ended(())),
     };
     if muted {
-        room.set_muted(&guest.id, true);
+        room.set_muted(&id, true);
     }
     applied?;
     Ok(if muted {

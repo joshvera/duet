@@ -1343,7 +1343,8 @@ reconnects share those counters and the separate transport rate limit.
 The host retains them for the share lifetime, including after a leave.
 Model usage and caps also follow the authenticated invite. A named
 Sheprd turn still identifies its connection, which the pending delivery
-maps to the invite account. Room limits still use connection ids.
+maps to the invite account. Room mutes follow the same invite across
+connections. Room posting rates still use connection ids.
 The following connection-based budget behavior applies to the HTTP relay.
 
 `share_limits { max_prompts?, max_prompt_chars?, requests_per_minute? }`

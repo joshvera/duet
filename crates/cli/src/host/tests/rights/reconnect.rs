@@ -74,3 +74,48 @@ async fn cost_cap_survives_redial() -> anyhow::Result<()> {
     task.await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn room_mute_survives_redial_and_can_be_lifted() -> anyhow::Result<()> {
+    let (mut link, first) = local_pair().await?;
+    link.pair = None;
+    let invite = link.rights.invite("g1").context("invite")?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    let next = session.invited(invite);
+    let room = link.room.clone();
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::default(),
+        Ledger::new(Cap::default()),
+    ));
+    crate::room::tool(
+        "share_room_mute",
+        &tx,
+        &room,
+        &serde_json::json!({"guest":"g1"}),
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    drop(first);
+    next.mcp(INIT).await;
+    let blocked = call(&next, "room_post").await?;
+    assert_eq!(blocked["isError"], true, "{blocked}");
+    assert!(blocked.to_string().contains("muted"));
+    crate::room::tool(
+        "share_room_mute",
+        &tx,
+        &room,
+        &serde_json::json!({"guest":"g2","muted":false}),
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    assert_eq!(call(&next, "room_post").await?["isError"], false);
+    tx.send(Event::Stop).await?;
+    task.await??;
+    Ok(())
+}
