@@ -11,7 +11,6 @@ use std::{
 use anyhow::{Context, bail};
 use duet_protocol::{
     Mode,
-    code::CodeAccess,
     usage::Cap,
     wire::{TermSize, View},
 };
@@ -34,12 +33,11 @@ pub(crate) struct ShareArgs {
     pub(crate) via: host::Via,
     pub(crate) mode: Mode,
     pub(crate) ttl: Duration,
-    pub(crate) code: CodeAccess,
+    pub(crate) offer: host::Offer,
+    pub(crate) pair: Option<crate::pair::Pair>,
     /// Each guest's cap on what its prompts may spend.
     pub(crate) cap: Cap,
     pub(crate) record: bool,
-    /// Also print a reviewer link.
-    pub(crate) reviewer: bool,
     pub(crate) agent: Vec<OsString>,
 }
 
@@ -82,11 +80,18 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         ledger.expect(Measures::TOKENS);
     }
 
-    let offer = host::Offer {
-        reviewers: args.reviewer,
-        code: args.code,
-        ..host::Offer::default()
-    };
+    if let Some(pair) = &args.pair {
+        eprintln!("duet will {}", pair.warning(&label));
+        if interactive {
+            eprint!("Press Enter to share and record (Ctrl-C to cancel) ");
+            let read =
+                tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new()))
+                    .await??;
+            if read == 0 {
+                bail!("pairing cancelled");
+            }
+        }
+    }
     let mut link = host::open(
         &args.via,
         args.mode,
@@ -94,10 +99,11 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         size,
         &label,
         View::Screen,
-        offer,
+        args.offer,
         args.record.then(Store::open).transpose()?,
     )
     .await?;
+    link.pair = args.pair;
     let join_link = link.join_link.clone();
     eprint!(
         "{}",
@@ -118,7 +124,7 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     if let Some(path) = &link.recording {
         eprint!("Recording to {} (guests are told).\r\n", path.display());
     }
-    if interactive {
+    if interactive && link.pair.is_none() {
         eprint!(
             "Ctrl-] m changes the guests' mode while sharing.\r\nPress Enter to start {label} (Ctrl-C to cancel) "
         );

@@ -122,6 +122,10 @@ fn share_tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "pair": {
+                        "type": "string",
+                        "description": "Name to confirm out of band. Ask locally before recording. Sheprd, 120 minutes, one unverified connection, read-only until local approval for auto. Keys still ask.",
+                    },
                     "mode": {
                         "type": "string",
                         "enum": ["read-only", "ask", "auto", "bypass"],

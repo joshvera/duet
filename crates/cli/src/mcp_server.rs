@@ -28,6 +28,7 @@ use crate::{
     invite,
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
+    pair::Pair,
     reviews::{self, ReviewLog},
     rights::{self, Rights},
     room::{self, Room},
@@ -123,6 +124,7 @@ struct Request {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct CreateArgs {
+    pair: Option<String>,
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
@@ -133,6 +135,28 @@ struct CreateArgs {
     /// Also a reviewer link.
     #[serde(default)]
     reviewer: bool,
+}
+
+impl CreateArgs {
+    fn preset(&mut self) -> anyhow::Result<Option<Pair>> {
+        let Some(name) = self.pair.take() else {
+            return Ok(None);
+        };
+        let pair = Pair::new(name)?;
+        anyhow::ensure!(
+            self.mode.is_none_or(|mode| mode == Pair::MODE)
+                && self.via.is_none_or(|via| via == Pair::VIA)
+                && self.ttl_minutes.is_none_or(|ttl| ttl == Pair::MINUTES)
+                && self.record.is_none_or(|record| record == Pair::RECORD)
+                && !self.reviewer,
+            "pair requires mode read-only, via sheprd, ttl_minutes 120, record true and no reviewer"
+        );
+        self.mode = Some(Pair::MODE);
+        self.ttl_minutes = Some(Pair::MINUTES);
+        self.via = Some(Pair::VIA);
+        self.record = Some(Pair::RECORD);
+        Ok(Some(pair))
+    }
 }
 
 pub(crate) async fn run(relay: Route) -> anyhow::Result<()> {
@@ -328,6 +352,11 @@ async fn call(
                 Err(error) => return error_result(format!("bad arguments: {error}")),
             };
             if let Some(share) = active.as_ref() {
+                if args.pair.is_some() {
+                    return error_result(
+                        "Pairing requires a fresh share. Call share_stop first.".into(),
+                    );
+                }
                 return already_shared(share, args.reviewer);
             }
             match create(relay, peer, feed, args).await {
@@ -616,8 +645,9 @@ async fn create(
     relay: &Route,
     peer: &Peer,
     feed: &Feed,
-    args: CreateArgs,
+    mut args: CreateArgs,
 ) -> anyhow::Result<Active> {
+    let pair = args.preset()?;
     let mode = args.mode.unwrap_or(Mode::ReadOnly);
     let code = agent_code_access(args.code);
     let cap = usage::tool::cap_of(args.max_guest_tokens, args.max_guest_cost_usd)
@@ -630,10 +660,46 @@ async fn create(
         .measurable(&cap)
         .map_err(|message| anyhow::anyhow!("not shared: {message}"))?;
     let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
-    let offer = host::Offer {
-        reviewers: args.reviewer,
-        code,
-        ..host::Offer::default()
+    let (events_tx, events_rx) = mpsc::channel(256);
+    // The person is asked in the harness's own dialog when it has one
+    // (opencode's session forms, else MCP elicitation), then in a
+    // `duet approve` pane beside the agent when it runs in a pane (a Sheprd
+    // chat does too). With none, or a source that cannot show input at
+    // all, guest input is refused.
+    let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
+    if source.takes_input {
+        if let Sink::Opencode(session) = &source.sink {
+            surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
+        }
+        // A harness that answers its questions itself (Codex with
+        // approvals off) never shows them: it is no surface.
+        if client.elicitation_form
+            && !harness::detect().is_some_and(|found| found.answers_questions_itself())
+        {
+            let inbox = source.inbox().is_some();
+            surfaces.push(Arc::new(Elicitation::new(peer.clone(), inbox)));
+        }
+    }
+    let elicits = surfaces.iter().any(|surface| surface.reach().asks);
+    let person_pane = match source.takes_input {
+        true => source::person_pane(harness::detect().as_ref()).await,
+        false => None,
+    };
+    let pane = person_pane.is_some();
+    if let Some(pair) = &pair {
+        if let Some(found) = &person_pane {
+            surfaces.push(approval_pane(found, None, &events_tx).await?);
+        }
+        pair.consent(&source.label, &Supervisor::new(surfaces.clone()))
+            .await?;
+    }
+    let offer = match &pair {
+        Some(pair) => pair.offer(code),
+        None => host::Offer {
+            reviewers: args.reviewer,
+            code,
+            ..Default::default()
+        },
     };
     let mut link = host::open(
         &via,
@@ -672,58 +738,12 @@ async fn create(
     let rights = link.rights.clone();
     let room = link.room.clone();
 
-    let (events_tx, events_rx) = mpsc::channel(256);
-    // The person is asked in the harness's own dialog when it has one
-    // (opencode's session forms, else MCP elicitation), then in a
-    // `duet approve` pane beside the agent when it runs in a pane (a Sheprd
-    // chat does too). With none, or a source that cannot show input at
-    // all, guest input is refused.
-    let mut surfaces: Vec<Arc<dyn Surface>> = Vec::new();
-    if source.takes_input {
-        if let Sink::Opencode(session) = &source.sink {
-            surfaces.push(Arc::new(FormSurface::new(session.clone()).await));
-        }
-        // A harness that answers its questions itself (Codex with
-        // approvals off) never shows them: it is no surface.
-        if client.elicitation_form
-            && !harness::detect().is_some_and(|found| found.answers_questions_itself())
-        {
-            let inbox = source.inbox().is_some();
-            surfaces.push(Arc::new(Elicitation::new(peer.clone(), inbox)));
-        }
+    if pair.is_none()
+        && let Some(found) = &person_pane
+    {
+        surfaces.push(approval_pane(found, Some(&join_link), &events_tx).await?);
     }
-    let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane = match source.takes_input {
-        true => source::person_pane(harness::detect().as_ref()).await,
-        false => None,
-    };
-    let pane = match person_pane {
-        Some(found) => {
-            let (questions_tx, questions_rx) = mpsc::channel(16);
-            let (notes_tx, notes_rx) = mpsc::channel(16);
-            let live = Arc::new(AtomicBool::new(false));
-            let socket = approve::private_socket_path()?;
-            tokio::spawn(approve::serve(
-                socket.clone(),
-                join_link.clone(),
-                questions_rx,
-                notes_rx,
-                events_tx.clone(),
-                live.clone(),
-            ));
-            let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-            let approver = [
-                exe,
-                "approve".into(),
-                "--socket".into(),
-                socket.to_string_lossy().into_owned(),
-            ];
-            found.pane.split_below(&approver).await?;
-            surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
-            true
-        },
-        None => false,
-    };
+    link.pair = pair;
     source.start_feed(events_tx.clone());
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
     let closer = link.closer();
@@ -759,6 +779,39 @@ async fn create(
         closer,
         task,
     })
+}
+
+async fn approval_pane(
+    found: &crate::pane::Found,
+    link: Option<&str>,
+    events: &mpsc::Sender<Event>,
+) -> anyhow::Result<Arc<dyn Surface>> {
+    let (questions_tx, questions_rx) = mpsc::channel(16);
+    let (notes_tx, notes_rx) = mpsc::channel(16);
+    let live = Arc::new(AtomicBool::new(false));
+    let socket = approve::private_socket_path()?;
+    let (ready, connected) = tokio::sync::oneshot::channel();
+    tokio::spawn(approve::serve_ready(
+        socket.clone(),
+        link.unwrap_or("awaiting pairing consent").into(),
+        questions_rx,
+        notes_rx,
+        events.clone(),
+        live.clone(),
+        link.is_none().then_some(ready),
+    ));
+    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
+    let approver = [
+        exe,
+        "approve".into(),
+        "--socket".into(),
+        socket.to_string_lossy().into_owned(),
+    ];
+    found.pane.split_below(&approver).await?;
+    if link.is_none() {
+        tokio::time::timeout(Duration::from_secs(10), connected).await??;
+    }
+    Ok(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)))
 }
 
 /// Code access a share started by the agent gets. The model asks for it,

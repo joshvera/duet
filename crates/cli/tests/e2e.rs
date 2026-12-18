@@ -1,12 +1,12 @@
-//! End to end: the real `duet` binary as relay, host (`duet share` and
-//! `duet mcp`), with this test acting as the guest agent over HTTP MCP.
-//!
+//! The real `duet` relay and hosts, with this test as the HTTP MCP guest.
 //! Everything stays on localhost, with no terminal attached: so nobody can
 //! see guest input on `duet share`, and it must be refused. `duet mcp` is
 //! driven by a scripted client that may answer MCP elicitation forms, the
 //! way a harness asks its person.
 
 mod common;
+#[path = "e2e/pairing.rs"]
+mod pairing;
 
 use std::{collections::VecDeque, process::Stdio, time::Duration};
 

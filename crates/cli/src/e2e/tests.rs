@@ -202,3 +202,5 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
     assert!(failed && escape.contains("relative"), "{escape}");
     Ok(())
 }
+
+mod pairing;

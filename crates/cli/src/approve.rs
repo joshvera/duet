@@ -120,10 +120,23 @@ fn owner_of_private_dir(dir: &Path) -> anyhow::Result<u32> {
 pub(crate) async fn serve(
     path: PathBuf,
     link: String,
+    questions: mpsc::Receiver<Question>,
+    notes: mpsc::Receiver<Note>,
+    events: mpsc::Sender<Event>,
+    live: Arc<AtomicBool>,
+) -> anyhow::Result<()> {
+    serve_ready(path, link, questions, notes, events, live, None).await
+}
+
+/// A pairing share needs the local pane before it may start recording.
+pub(crate) async fn serve_ready(
+    path: PathBuf,
+    link: String,
     mut questions: mpsc::Receiver<Question>,
     mut notes: mpsc::Receiver<Note>,
     events: mpsc::Sender<Event>,
     live: Arc<AtomicBool>,
+    mut ready: Option<oneshot::Sender<()>>,
 ) -> anyhow::Result<()> {
     let dir = path.parent().context("socket path has no directory")?;
     let our_uid = owner_of_private_dir(dir)?;
@@ -161,6 +174,9 @@ pub(crate) async fn serve(
                 }
                 client = Some((BufReader::new(read).lines(), write));
                 live.store(true, Ordering::Relaxed);
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
             },
             _ = prune.tick() => {
                 let withdrawn: Vec<u64> = waiting

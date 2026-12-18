@@ -327,14 +327,22 @@ pub(crate) async fn room_change(
     confirm(share, change, false).await
 }
 
+/// The same grant question for agent changes and a local pairing decision.
+pub(crate) fn ask_grant(
+    supervisor: &Supervisor,
+    change: String,
+    bypass: bool,
+) -> futures_util::future::BoxFuture<'static, Answer> {
+    supervisor.ask(&Asked {
+        who: "your agent".into(),
+        request: Request::Grant { change, bypass },
+    })
+}
+
 /// Ask the person to allow a change that gives guests more; `bypass`
 /// when it gives a guest bypass, which the host page never may.
 pub(crate) async fn confirm(share: &Share<'_>, change: String, bypass: bool) -> Result<(), String> {
-    let asked = Asked {
-        who: "your agent".into(),
-        request: Request::Grant { change, bypass },
-    };
-    match share.supervisor.ask(&asked).await {
+    match ask_grant(share.supervisor, change, bypass).await {
         Answer::Once => Ok(()),
         Answer::Deny => Err("The user said no; nothing changed.".into()),
         Answer::Revoke => {

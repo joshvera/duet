@@ -24,6 +24,14 @@ while a human supervises and approves every move.
 | Guest      | Human in a terminal, or an agent      |
 | Reviewer   | A guest that reads and posts review notes, never types |
 
+## Pairing
+
+`duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
+read-only Sheprd share for two hours. The first connection spends the one
+admission, even a viewer. Confirm with NAME out of band before approving
+auto locally for that guest until the share ends. Keys and critical input
+still ask. A disconnect requires a fresh share. See [pairing](pairing.md).
+
 ## Relay
 
 Both public and self-hosted, like tmate. A host picks its relay with

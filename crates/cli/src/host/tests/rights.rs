@@ -41,6 +41,8 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         audit: AuditLog::default(),
         rights: Rights::new(mode),
         room: Room::default(),
+        pair: None,
+        pairing: None,
         watch: None,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
@@ -557,5 +559,53 @@ async fn code_reads_count_against_the_requests_a_minute() -> anyhow::Result<()> 
         .filter(|text| text.contains("code reads for now: over"))
         .count();
     assert_eq!(warnings, 1, "told once: {shown:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Result<()> {
+    for event in [
+        None,
+        Some(Event::Kick("g1".into())),
+        Some(Event::SetMode(Mode::ReadOnly)),
+    ] {
+        let (mut link, _sent) = fake_link(Mode::ReadOnly).await?;
+        link.pair = Some(crate::pair::Pair::new("Alice".into())?);
+        let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]);
+        let (tx, _rx) = mpsc::channel(8);
+        let sink = Sink::Inbox(crate::inbox::Inbox::default());
+        let ledger = Ledger::new(Cap::default());
+        let changed = |change| RelayMessage::GuestChanged {
+            guest: alex(),
+            change,
+        };
+        link.on_relay(
+            changed(GuestChange::Joined),
+            &tx,
+            &sink,
+            &supervisor,
+            &ledger,
+        )
+        .await?;
+        let question = questions.try_recv()?;
+        match event {
+            Some(event) => {
+                link.on_event(event, &tx, &sink, &supervisor).await?;
+            },
+            None => {
+                link.on_relay(changed(GuestChange::Left), &tx, &sink, &supervisor, &ledger)
+                    .await?
+            },
+        }
+        assert!(
+            question.reply.send(Answer::Once).is_err(),
+            "stale grant still open"
+        );
+        assert_eq!(
+            link.rights.mode_of(Some(&alex()), Instant::now()),
+            Mode::ReadOnly
+        );
+    }
     Ok(())
 }

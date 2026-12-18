@@ -207,6 +207,8 @@ pub(crate) enum Via {
 }
 
 pub(crate) struct Link {
+    pub(crate) pair: Option<crate::pair::Pair>,
+    pairing: Option<crate::pair::Pending>,
     conn: Conn,
     pub(crate) join_link: String,
     /// The reviewer link, when asked for: reviewers read and post reviews,
@@ -355,6 +357,19 @@ impl Link {
                         break;
                     }
                 },
+                (guest, answer) = crate::pair::answered(&mut self.pairing) => {
+                    self.pairing = None;
+                    match answer {
+                        Answer::Once => self.guest_mode(
+                            guest.id.clone(), guests::who(Some(&guest)), Some(Mode::Auto),
+                            None, events_tx, supervisor
+                        ).await?,
+                        Answer::Revoke => break,
+                        Answer::Deny | Answer::Unavailable => {
+                            supervisor.guest_note("Pairing not approved. The guest remains read-only.");
+                        },
+                    }
+                },
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
                     Some(message) => {
@@ -381,6 +396,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        self.pairing = None;
         let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         for guest in change.taken_back {
@@ -470,6 +486,7 @@ impl Link {
                 mode,
                 lasting,
             } => {
+                self.pairing = None;
                 self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
                     .await?
             },
@@ -501,6 +518,7 @@ impl Link {
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
             Event::Kick(guest) => {
+                self.pairing = None;
                 self.rights.forget(&guest);
                 let text = format!("the host removed guest {}", printable(&guest, 40));
                 self.record(Entry::Event(&text), supervisor).await;
@@ -697,6 +715,12 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
+                    if let Some(pair) = self.pair.take()
+                        && self.rights.share_mode() == Mode::ReadOnly
+                        && !self.kicked.contains(Some(&guest))
+                    {
+                        self.pairing = pair.ask(guest.clone(), supervisor);
+                    }
                 }
                 let who = guests::who(Some(&guest));
                 let what = match change {
@@ -705,6 +729,7 @@ impl Link {
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {
+                    self.pairing = None;
                     self.rights.forget(&guest.id);
                 }
                 let code = match change {
