@@ -40,3 +40,82 @@ async fn guests_missing_from_a_list_are_forgotten() -> anyhow::Result<()> {
     assert_eq!(link.rights.counted(), ["g2", "g3"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Result<()> {
+    let (mut link, _first) = local_pair().await?;
+    link.pair = None;
+    let Conn::Local {
+        session, hosted, ..
+    } = &link.conn
+    else {
+        bail!("expected local session")
+    };
+    let invite = hosted
+        .first()
+        .context("missing invite")?
+        .on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "private-laptop");
+    let origin = invite.origin().context("missing node label")?.to_owned();
+    let guest = session.invited(invite);
+    guest.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{"clientInfo":{"name":"codex"}}}"#).await;
+    guest
+        .mcp(br#"{"jsonrpc":"2.0","method":"tools/call","id":2,"params":{"name":"session_info"}}"#)
+        .await;
+
+    let rights = link.rights.clone();
+    let audit = link.audit.clone();
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(crate::usage::Measures::TOKENS_AND_COST);
+    let (tx, rx) = mpsc::channel(8);
+    let (local, _questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        supervisor.clone(),
+        ledger.clone(),
+    ));
+    let list = guests::list(&tx).await.map_err(anyhow::Error::msg)?;
+    let guests = crate::rights::tools::describe_list(&list, &rights, Some(&ledger));
+    let share = crate::rights::tools::Share {
+        events: &tx,
+        rights: &rights,
+        supervisor: &supervisor,
+    };
+    let mode = crate::rights::tools::guest_mode(
+        &share,
+        serde_json::from_value(serde_json::json!({"guest": "g2", "mode": "read-only"}))?,
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let cap = crate::usage::tool::set_cap(
+        &share,
+        &ledger,
+        &serde_json::json!({"guest": "g2", "max_tokens": 1000}),
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let kicked = guests::kick(&tx, &rights, "g2")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    tx.send(Event::Stop).await?;
+    task.await??;
+    let notes: Vec<_> = std::iter::from_fn(|| notes.try_recv().ok()).collect();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.from_guest && note.text.contains(&origin))
+    );
+    let report = audit.report();
+    for text in [&guests, &report, &mode, &cap, &kicked] {
+        assert!(
+            !text.contains("private-laptop") && !text.contains(&origin),
+            "{text}"
+        );
+        assert!(text.contains("codex"), "{text}");
+    }
+    assert!(guests.contains("codex (codex, id g2)"), "{guests}");
+    assert!(report.contains("session_info"), "{report}");
+    Ok(())
+}

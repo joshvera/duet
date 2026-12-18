@@ -17,7 +17,7 @@ pub(super) async fn prepare(
     surfaces: &mut Vec<Arc<dyn Surface>>,
     events: &mpsc::Sender<Event>,
 ) -> anyhow::Result<Option<approve::StartingPane>> {
-    if !matches!(via, Via::Sheprd(_)) && pair.is_none() {
+    if !matches!(via, Via::Sheprd(_) | Via::Tailnet(_)) && pair.is_none() {
         return Ok(None);
     }
     let starting = if let Some(found) = person_pane {
@@ -28,7 +28,7 @@ pub(super) async fn prepare(
         None
     };
     let supervisor = Supervisor::new(surfaces.clone());
-    if matches!(via, Via::Sheprd(_)) {
+    if matches!(via, Via::Sheprd(_) | Via::Tailnet(_)) {
         anyhow::ensure!(
             crate::host::invites::can_notify(
                 &supervisor,

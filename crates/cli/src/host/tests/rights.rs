@@ -621,6 +621,10 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
 }
 
 async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
+    local_pair_via(false).await
+}
+
+async fn local_pair_via(tailnet: bool) -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
     let opened = duet_relay::local::open(
         Mode::ReadOnly,
         Duration::from_secs(60),
@@ -628,12 +632,16 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
         "test",
         View::Screen,
     );
-    let (hosted, first_link) = crate::e2e::prepare(
-        opened.session.clone(),
-        &[],
-        Mode::ReadOnly,
-        Some("Alice".into()),
-    )?;
+    let (hosted, first_link) = if tailnet {
+        crate::e2e::Hosted::tailnet_pair(opened.session.clone())?
+    } else {
+        crate::e2e::prepare(
+            opened.session.clone(),
+            &[],
+            Mode::ReadOnly,
+            Some("Alice".into()),
+        )?
+    };
     let connection = opened
         .session
         .invited(hosted.first().context("missing pair invite")?);
@@ -682,7 +690,8 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
                 assert!(q.reply.send(decision).is_ok());
                 anyhow::Ok(())
             };
-            let (result, approved) = tokio::join!(invites::control(&tx, true, "Bob"), approve);
+            let (result, approved) =
+                tokio::join!(invites::control(&tx, true, "Bob", None), approve);
             approved?;
             if decision == Answer::Deny {
                 assert!(result.is_err());
@@ -705,14 +714,14 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
                     .and_then(|s| s.split(" privately").next())
                     .context("no private file")?;
                 assert!(std::fs::read_to_string(path)?.starts_with("duet+sheprd://"));
-                invites::control(&tx, false, "Bob")
+                invites::control(&tx, false, "Bob", None)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 assert!(!std::path::Path::new(path).exists());
             }
         }
         assert!(!pairing.reply.is_closed());
-        invites::control(&tx, false, "Alice")
+        invites::control(&tx, false, "Alice", None)
             .await
             .map_err(anyhow::Error::msg)?;
         pairing.reply.closed().await;
@@ -909,5 +918,52 @@ async fn an_unapplied_grant_reports_failure_and_keeps_serving() -> anyhow::Resul
             Mode::ReadOnly
         );
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn pairing_replacement_before_approval_grants_the_live_connection() -> anyhow::Result<()> {
+    let (link, _first) = local_pair().await?;
+    let rights = link.rights.clone();
+    let old = rights.invite("g1").context("unbound guest")?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local session")
+    };
+    let session = session.clone();
+    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::new(vec![local]),
+        Ledger::new(Cap::default()),
+    ));
+    let mut original = questions.recv().await.context("missing initial question")?;
+    session.replace_connection(&old);
+    let next = session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
+    next.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    original.reply.closed().await;
+    let approval = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+        .await
+        .context("replacement lost the pairing question")?
+        .context("share ended")?;
+    assert_eq!(
+        rights.mode_of(Some(&bo()), crate::clock::now()),
+        Mode::ReadOnly
+    );
+    assert!(approval.reply.send(Answer::Once).is_ok());
+    while !notes
+        .recv()
+        .await
+        .context("no grant")?
+        .text
+        .contains("now has mode auto")
+    {}
+    assert_eq!(rights.mode_of(Some(&bo()), crate::clock::now()), Mode::Auto);
+    assert!(!old.live());
+    tx.send(Event::Stop).await?;
+    task.await??;
     Ok(())
 }

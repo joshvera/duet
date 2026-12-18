@@ -6,7 +6,7 @@
 //!   `claude mcp add duet -- duet join --mcp <link>`.
 //! - `duet join <link>` shows the session live in this terminal, read-only.
 //!
-//! Links are either `duet+sheprd://…` (end to end, through Sheprd's relays)
+//! Links can be `duet+tailnet://…` (direct TCP), `duet+sheprd://…` (end to end, through Sheprd's relays)
 //! or a duet relay's `http(s)://…/j/<session>/<token>`.
 
 pub(crate) mod channel;
@@ -36,7 +36,9 @@ impl Target {
             return Ok(Self::Sheprd(invite));
         }
         let Ok(mut url) = Url::parse(link) else {
-            bail!("not a duet join link: expected duet+sheprd://… or http(s)://…/j/…");
+            bail!(
+                "not a duet join link: expected duet+tailnet://…, duet+sheprd://… or http(s)://…/j/…"
+            );
         };
         if !matches!(url.scheme(), "http" | "https") {
             bail!("not a duet join link: unknown scheme `{}`", url.scheme());

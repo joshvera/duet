@@ -12,7 +12,7 @@ use sheprd_relay::{
 };
 use sheprd_tunnel::{Identity, Initiator, frame::Decoder, stream};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, DuplexStream},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream},
     time::timeout,
 };
 
@@ -31,14 +31,24 @@ pub(crate) struct Dialed {
 /// The relay connection and the tunnel's pump: the tunnel ends when this
 /// is dropped.
 pub(crate) struct Keep {
-    _connection: quinn::Connection,
+    _connection: Option<quinn::Connection>,
     _pump: AbortOnDrop,
 }
 
 /// Reach the share through the first of its relays that answers.
 pub(crate) async fn dial(invite: &Invite) -> anyhow::Result<Dialed> {
+    let relays = match &invite.destination {
+        super::link::Destination::Tailnet(address) => {
+            return timeout(ATTEMPT, async {
+                let stream = crate::tailnet::tcp::connect(*address).await?;
+                direct(stream, invite).await
+            })
+            .await?;
+        },
+        super::link::Destination::Relays(relays) => relays,
+    };
     let mut errors = Vec::new();
-    for endpoint in &invite.relays {
+    for endpoint in relays {
         match timeout(ATTEMPT, attempt(endpoint, invite)).await {
             Ok(Ok(dialed)) => return Ok(dialed),
             Ok(Err(error)) => errors.push(format!("{endpoint}: {error:#}")),
@@ -58,7 +68,34 @@ async fn attempt(endpoint: &Endpoint, invite: &Invite) -> anyhow::Result<Dialed>
         },
         Err(error) => return Err(error.into()),
     };
-    let mut io = tokio::io::join(recv, send);
+    handshake(tokio::io::join(recv, send), invite, Some(connection)).await
+}
+
+pub(super) async fn direct<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut io: S,
+    invite: &Invite,
+) -> anyhow::Result<Dialed> {
+    let dial = client::public(&keys::dial_key(&invite.secret.bytes()?));
+    io.write_all(&dial).await?;
+    let mut dialed = handshake(io, invite, None).await?;
+    dialed.io.write_u8(1).await?;
+    anyhow::ensure!(
+        dialed
+            .io
+            .read_u8()
+            .await
+            .context("tailnet admission refused")?
+            == 1,
+        "invalid admission response"
+    );
+    Ok(dialed)
+}
+
+async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut io: S,
+    invite: &Invite,
+    connection: Option<quinn::Connection>,
+) -> anyhow::Result<Dialed> {
     let hello = read_frame(&mut io).await.context("the host sent nothing")?;
     let identity = Identity::from_bytes(&hello)?;
     if identity.fingerprint() != invite.fingerprint {

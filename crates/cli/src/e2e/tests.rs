@@ -87,7 +87,10 @@ async fn a_wrong_fingerprint_is_refused_before_the_handshake() -> anyhow::Result
 #[tokio::test]
 async fn the_dial_key_alone_is_not_enough() -> anyhow::Result<()> {
     let (_hosted, invite) = shared(b"x").await?;
-    let endpoint = invite.relays.first().context("no relay")?;
+    let super::link::Destination::Relays(relays) = &invite.destination else {
+        anyhow::bail!("missing relay")
+    };
+    let endpoint = relays.first().context("no relay")?;
     let connection = client::reach(endpoint).await?;
     let (send, recv) = client::dial(
         &connection,

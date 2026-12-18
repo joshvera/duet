@@ -1,7 +1,10 @@
 //! Host-only invite controls. Keep credentials out of shared tool replies.
 use super::{Answer, Conn, Event, Link, Supervisor, escaped, route::Ended};
 use crate::{invite::OwnerFile, rights::tools::ask_grant};
-use duet_protocol::{guest::Guest, identity::InviteId};
+use duet_protocol::{
+    guest::Guest,
+    identity::{InviteId, StableNodeId},
+};
 use futures_util::future::BoxFuture;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::{mpsc, oneshot};
@@ -9,8 +12,8 @@ use tokio::sync::{mpsc, oneshot};
 type Reply = oneshot::Sender<Result<String, String>>;
 
 pub(crate) enum Control {
-    Ask(String, Reply),
-    Issue(String, duet_protocol::Mode, Reply),
+    Ask(String, Option<StableNodeId>, Reply),
+    Issue(String, Option<StableNodeId>, duet_protocol::Mode, Reply),
     Published(InviteId, bool, Reply),
     Revoke(String, Reply),
 }
@@ -35,10 +38,11 @@ pub(crate) async fn control(
     events: &mpsc::Sender<Event>,
     issue: bool,
     name: &str,
+    pin: Option<StableNodeId>,
 ) -> Result<String, String> {
     let (reply, rx) = oneshot::channel();
     let command = if issue {
-        Control::Ask(handle(name)?, reply)
+        Control::Ask(handle(name)?, pin, reply)
     } else {
         Control::Revoke(name.trim().into(), reply)
     };
@@ -78,28 +82,40 @@ impl Link {
     ) {
         let Conn::Local { hosted, .. } = &mut self.conn else {
             let reply = match command {
-                Control::Ask(_, r)
-                | Control::Issue(_, _, r)
+                Control::Ask(_, _, r)
+                | Control::Issue(_, _, _, r)
                 | Control::Published(_, _, r)
                 | Control::Revoke(_, r) => r,
             };
-            let _ = reply.send(Err("Invites require a Sheprd share.".into()));
+            let _ = reply.send(Err("Invites require a Sheprd or tailnet share.".into()));
             return;
         };
         match command {
-            Control::Ask(name, reply) | Control::Issue(name, _, reply)
+            Control::Ask(name, _, reply) | Control::Issue(name, _, _, reply)
                 if !can_notify(supervisor, &escaped(&name)) =>
             {
                 let _ = reply.send(Err(NO_DISPLAY.into()));
             },
-            Control::Ask(name, mut reply) => {
+            Control::Ask(name, pin, mut reply) => {
+                if pin.is_some() && !hosted.tailnet() {
+                    let _ = reply.send(Err("Node pins require tailnet.".into()));
+                    return;
+                }
+                let holders = if hosted.tailnet() {
+                    pin.as_ref().map_or_else(
+                        || "First authenticated node binds this invite".into(),
+                        |id| format!("Restricted to {id}"),
+                    )
+                } else {
+                    "Anyone holding it can join".to_owned()
+                };
                 let Ok(permit) = hosted.approval.clone().try_acquire_owned() else {
                     let _ = reply.send(Err("Another invite is awaiting approval.".into()));
                     return;
                 };
                 let mode = self.rights.share_mode();
                 let question = format!(
-                    "issue reusable invite {} to this share (mode {}). Anyone holding it can join",
+                    "issue reusable invite {} to this share (mode {}). {holders}",
                     escaped(&name),
                     mode
                 );
@@ -116,7 +132,7 @@ impl Link {
                     match decision {
                         Some(Answer::Once) => {
                             let _ = events
-                                .send(Event::Invite(Control::Issue(name, mode, reply)))
+                                .send(Event::Invite(Control::Issue(name, pin, mode, reply)))
                                 .await;
                         },
                         Some(Answer::Revoke) => {
@@ -129,7 +145,7 @@ impl Link {
                     }
                 });
             },
-            Control::Issue(name, mode, reply) => {
+            Control::Issue(name, pin, mode, reply) => {
                 if reply.is_closed() {
                     return;
                 }
@@ -138,7 +154,7 @@ impl Link {
                         reply.send(Err("Share mode changed. Ask again for the new mode.".into()));
                     return;
                 }
-                let issued = hosted.issue(name).and_then(|(id, invite)| {
+                let issued = hosted.issue_pinned(name, pin).and_then(|(id, invite)| {
                     let secret = SecretString::from(invite.to_string());
                     let file = match OwnerFile::guest_block(secret.expose_secret()) {
                         Ok(file) => file,
@@ -219,6 +235,11 @@ impl Link {
                     },
                 };
                 if let Conn::Local { hosted, .. } = &self.conn {
+                    if hosted.tailnet() {
+                        let _ =
+                            reply.send(Ok(format!("Revoked invite {id}. Tunnels closed locally.")));
+                        return;
+                    }
                     let published = hosted.publication(id);
                     tokio::spawn(async move {
                         let status = if published.await {

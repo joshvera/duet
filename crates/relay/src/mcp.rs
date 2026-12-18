@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
+    audit::AuditGuest,
     client::Client,
     guest::{JoinError, Joined, authenticate, summary},
     metrics::Refusal,
@@ -133,6 +134,9 @@ pub(crate) async fn answer(
     let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
     // Code reads name a path: the audit keeps it, never what was read.
     let path = audited_path(tool, &call.params["arguments"]);
+    let invite = tool_call
+        .then(|| lock(session).guests.invite(&guest.id))
+        .flatten();
     let outcome = match call.method {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::offered(session, guest.role) })),
@@ -146,10 +150,14 @@ pub(crate) async fn answer(
     };
     let reply = reply_body(call.id, outcome).to_string();
     if tool_call {
+        let audit_guest = AuditGuest {
+            guest,
+            origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
+        };
         let sizes = (call.size, reply.len());
         lock(session)
             .audit
-            .call(guest, client, tool, audited, sizes, path);
+            .call(audit_guest, client, tool, audited, sizes, path);
     }
     reply
 }
@@ -244,6 +252,7 @@ pub(crate) fn admit(
     client: &str,
     role: Role,
     from: Client,
+    invite: Option<crate::local::LocalInvite>,
 ) -> Result<Joined, JoinError> {
     let joined = session.guests.join(client, role);
     match &joined {
@@ -255,7 +264,16 @@ pub(crate) fn admit(
                     change: GuestChange::Left,
                 });
             }
-            session.audit.joined(guest, from);
+            session.audit.joined(
+                AuditGuest {
+                    guest,
+                    origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
+                },
+                from,
+            );
+            if let Some(invite) = invite {
+                session.guests.bind(&guest.id, invite);
+            }
             let _ = session.notify(RelayMessage::GuestChanged {
                 guest: guest.clone(),
                 change: GuestChange::Joined,
@@ -283,11 +301,7 @@ pub(crate) fn join_guest(
         if invite.as_ref().is_some_and(|i| !i.live()) {
             Err(JoinError::Locked)
         } else {
-            let result = admit(&mut guard, client, role, from);
-            if let (Ok((guest, _, _)), Some(invite)) = (&result, invite) {
-                guard.guests.bind(&guest.id, invite);
-            }
-            result
+            admit(&mut guard, client, role, from, invite)
         }
     };
     match joined {

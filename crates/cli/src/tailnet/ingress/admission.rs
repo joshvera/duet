@@ -204,7 +204,17 @@ mod tests {
                     async { panic!("whois before route verification") },
                 )
                 .await;
-            assert_eq!(result.err(), Some(reason), "{ip}");
+            assert_eq!(result.as_ref().err(), Some(&reason), "{ip}");
+            let refused = host
+                .admit(
+                    &status,
+                    &Transport::Unix("/dev/null/missing".into()),
+                    (status.ip, 443).into(),
+                    (ip, 1).into(),
+                    None,
+                )
+                .await;
+            assert_eq!(refused.err(), Some(reason), "{ip}");
         }
         assert_eq!(
             host.admit(

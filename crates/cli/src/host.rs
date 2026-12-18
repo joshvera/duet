@@ -201,6 +201,7 @@ pub(crate) enum Via {
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
+    Tailnet(Option<duet_protocol::identity::StableNodeId>),
 }
 
 pub(crate) struct Link {
@@ -374,8 +375,7 @@ impl Link {
                         Answer::Once => {
                             let invite = self.pair_invite(&guest);
                             let grant = Grant::requested(guest, invite, Mode::Auto);
-                            self.apply_grant(grant, None, events_tx, supervisor).await?;
-                            if self.pair.is_some() {
+                            if !self.apply_grant(grant, None, events_tx, supervisor).await? {
                                 supervisor.guest_note(
                                     "Auto was not granted. Duet will ask again if this invite reconnects.",
                                 );
@@ -754,6 +754,16 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
+                    // Agent output and recorded guest notes may be shared.
+                    if let Some(invite) = self.rights.invite(&guest.id)
+                        && let Some(origin) = invite.origin()
+                    {
+                        supervisor.private_guest_note(&format!(
+                            "{} joined from {}",
+                            escaped(&guest.id),
+                            escaped(origin)
+                        ));
+                    }
                     if let Some(pair) = &self.pair
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))
@@ -772,11 +782,12 @@ impl Link {
                 }
                 let what = match change {
                     GuestChange::Joined => "joined".to_owned(),
+                    GuestChange::Replaced => "replaced by a new pairing connection".into(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
                     GuestChange::Left if matches!(self.conn, Conn::Local { .. }) => "left".into(),
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
-                if change == GuestChange::Left {
+                if matches!(change, GuestChange::Left | GuestChange::Replaced) {
                     if self
                         .pairing
                         .as_ref()

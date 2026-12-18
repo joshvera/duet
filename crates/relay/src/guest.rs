@@ -467,9 +467,9 @@ mod tests {
             }
             changes
         };
-        admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None)?;
         assert_eq!(told(), [("g1".into(), GuestChange::Joined)]);
-        let busy = admit(&mut session, "codex", Role::Guest, Client::TUNNEL);
+        let busy = admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None);
         assert_eq!(busy.err(), Some(JoinError::Full), "g1 is not idle");
         assert_eq!(told(), []);
         let Some(entry) = session.guests.entries.first_mut() else {
@@ -479,7 +479,7 @@ mod tests {
             panic!("the clock started less than five minutes ago");
         };
         entry.seen = earlier;
-        let (g2, _, evicted) = admit(&mut session, "codex", Role::Guest, Client::TUNNEL)?;
+        let (g2, _, evicted) = admit(&mut session, "codex", Role::Guest, Client::TUNNEL, None)?;
         assert_eq!(
             (g2.id.as_str(), evicted.map(|g| g.id)),
             ("g2", Some("g1".into()))

@@ -201,10 +201,10 @@ pub(crate) async fn kick(
         .map_err(|_| "The share ended.".to_owned())?;
     applied(events).await?;
     let detail = match invite {
-        Some(invite) if invite.live() => {
+        Some(invite) if !invite.revoked() => {
             return Err("The invite is still live. Use share_revoke.".into());
         },
-        Some(_) => "Revoked the Sheprd invite for all holders.",
+        Some(_) => "Revoked the invite for all holders.",
         None => "The link still lets new guests in until share_lock.",
     };
     Ok(format!("Removed {} ({}). {detail}", guest.name, guest.id))

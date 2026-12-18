@@ -223,7 +223,7 @@ impl Link {
         reply: Option<oneshot::Sender<Result<(), String>>>,
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let initial = grant
             .invite
             .as_ref()
@@ -234,10 +234,11 @@ impl Link {
         } else if initial {
             self.finish_pairing();
         }
+        let applied = result.is_ok();
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
-        Ok(())
+        Ok(applied)
     }
 
     async fn guest_mode(

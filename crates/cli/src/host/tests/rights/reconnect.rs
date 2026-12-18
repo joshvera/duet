@@ -184,3 +184,110 @@ async fn sheprd_kick_reports_invite_revocation_only() -> anyhow::Result<()> {
     task.await??;
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn pairing_recovers_when_replacement_notice_is_missing() -> anyhow::Result<()> {
+    for stale_yes in [true, false] {
+        let (mut link, _first) = local_pair().await?;
+        let old = link.rights.invite("g1").context("missing invite")?;
+        let Conn::Local { session, .. } = &link.conn else {
+            bail!("expected local session")
+        };
+        let session = session.clone();
+        let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]);
+        let (tx, rx) = mpsc::channel(8);
+        let sink = Sink::Inbox(crate::inbox::Inbox::default());
+        let ledger = Ledger::new(Cap::default());
+        while link.pairing.is_none() {
+            let message = link.conn.recv().await.context("missing join")?;
+            link.on_relay(message, &tx, &sink, &supervisor, &ledger)
+                .await?;
+        }
+        let original = questions.try_recv()?;
+        session.replace_connection(&old);
+        // A full relay queue can drop this notice. A yes may also arrive first.
+        while !matches!(
+            link.conn.recv().await.context("missing replacement")?,
+            RelayMessage::GuestChanged {
+                change: GuestChange::Replaced,
+                ..
+            }
+        ) {}
+        let task = tokio::spawn(link.run(rx, tx.clone(), sink, supervisor, ledger));
+        if stale_yes {
+            assert!(original.reply.send(Answer::Once).is_ok());
+            while !notes
+                .recv()
+                .await
+                .context("missing refusal")?
+                .text
+                .contains("invite unavailable")
+            {}
+        }
+        let next =
+            session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
+        next.mcp(INIT).await;
+        let approval = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+            .await
+            .with_context(|| {
+                format!("no new question after missed replacement, stale yes = {stale_yes}")
+            })?
+            .context("share ended")?;
+        assert!(approval.reply.send(Answer::Deny).is_ok());
+        tx.send(Event::Stop).await?;
+        task.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn applied_mode_before_replacement_join_supersedes_the_question() -> anyhow::Result<()> {
+    let (mut link, _first) = local_pair().await?;
+    let old = link.rights.invite("g1").context("missing invite")?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local session")
+    };
+    let session = session.clone();
+    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, _rx) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let ledger = Ledger::new(Cap::default());
+    let change = async |link: &mut Link, guest, change| {
+        link.on_relay(
+            RelayMessage::GuestChanged { guest, change },
+            &tx,
+            &sink,
+            &supervisor,
+            &ledger,
+        )
+        .await
+    };
+    change(&mut link, alex(), GuestChange::Joined).await?;
+    let original = questions.try_recv()?;
+    session.replace_connection(&old);
+    change(&mut link, alex(), GuestChange::Replaced).await?;
+    assert!(original.reply.is_closed());
+    let invite = old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop");
+    let next = session.invited(invite.clone());
+    next.mcp(INIT).await;
+    // The host can apply an explicit grant before processing the queued join.
+    for mode in [Mode::Bypass, Mode::Ask] {
+        let grant = Grant::requested(bo(), Some(invite.clone()), mode);
+        assert_eq!(
+            link.apply_grant(grant, None, &tx, &supervisor).await?,
+            mode == Mode::Ask
+        );
+    }
+    change(&mut link, bo(), GuestChange::Joined).await?;
+    assert_eq!(
+        link.rights.mode_of(Some(&bo()), crate::clock::now()),
+        Mode::Ask
+    );
+    assert!(
+        questions.try_recv().is_err(),
+        "asked again after an explicit mode change"
+    );
+    Ok(())
+}

@@ -130,6 +130,7 @@ mod tests {
         AuditEntry {
             seq,
             secs: 75,
+            node_origin: None,
             guest: Some(Guest {
                 id: "g1".into(),
                 name: "Alex\u{1b}[2J".into(),

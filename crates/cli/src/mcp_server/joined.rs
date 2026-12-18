@@ -60,7 +60,7 @@ pub(crate) fn tools() -> Vec<Value> {
             "name": JOIN,
             "description": "Join someone else's live session that they shared with duet, from \
                 the invite they sent: use it whenever the user pastes a duet invite or a duet \
-                link (duet+sheprd://… or a duet relay's http(s)://…/j/…), or asks to join, \
+                link (duet+tailnet://…, duet+sheprd://… or a duet relay's http(s)://…/j/…), or asks to join, \
                 watch, review, or help someone's shared session. Pass the link, or the whole \
                 invite. Once joined, that session's guest tools appear in this server \
                 (session_info, read_conversation, read_screen, wait_for_change, send_prompt, \
@@ -237,7 +237,7 @@ pub(super) async fn call(
 async fn join(peer: &Peer, joined: &mut Option<Joined>, arguments: &Value) -> Value {
     let Some(target) = arguments["link"].as_str().and_then(link_in) else {
         return error_result(
-            "No duet join link there: expected duet+sheprd://… or http(s)://…/j/<session>/<token>."
+            "No duet join link there: expected duet+tailnet://…, duet+sheprd://… or http(s)://…/j/<session>/<token>."
                 .into(),
         );
     };

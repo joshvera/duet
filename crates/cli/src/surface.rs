@@ -298,6 +298,16 @@ impl Supervisor {
             .any(|surface| surface.private_note(text))
     }
 
+    /// Keep node labels off MCP logs and out of the slot ACP reserves for
+    /// private invite paths. Joins queue like other guest activity.
+    pub(crate) fn private_guest_note(&self, text: &str) {
+        for surface in &self.surfaces {
+            if surface.can_notify_privately() {
+                surface.show_from_guest(text);
+            }
+        }
+    }
+
     /// A note for every surface from the person's side or duet: mode
     /// changes, the share ending.
     pub(crate) fn note(&self, text: impl Into<String>) {

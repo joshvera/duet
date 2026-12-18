@@ -85,7 +85,7 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             // renders Markdown shows them as written, never as links.
             .map(|list| fence(&rights::tools::describe_list(&list, &rights, Some(&ledger)))),
         ("invite" | "revoke", [_, ..]) => {
-            host::invites::control(&events, verb == "invite", &rest.join(" "))
+            host::invites::control(&events, verb == "invite", &rest.join(" "), None)
                 .await
                 .map(|mut reply| {
                     if verb == "invite" {

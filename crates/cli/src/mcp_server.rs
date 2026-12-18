@@ -126,6 +126,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    tailnet_node: Option<duet_protocol::identity::StableNodeId>,
     code: Option<CodeAccess>,
     max_guest_tokens: Option<u64>,
     max_guest_cost_usd: Option<f64>,
@@ -140,18 +141,17 @@ impl CreateArgs {
         let Some(name) = self.pair.take() else {
             return Ok(None);
         };
-        let pair = Pair::new(name)?;
+        let pair = Pair::new(name)?.via(self.via.unwrap_or(Pair::VIA))?;
         anyhow::ensure!(
             self.mode.is_none_or(|mode| mode == Pair::MODE)
-                && self.via.is_none_or(|via| via == Pair::VIA)
                 && self.ttl_minutes.is_none_or(|ttl| ttl == Pair::MINUTES)
                 && self.record.is_none_or(|record| record == Pair::RECORD)
                 && !self.reviewer,
-            "pair requires mode read-only, via sheprd, ttl_minutes 120, record true and no reviewer"
+            "pair requires mode read-only, via sheprd or tailnet, ttl_minutes 120, record true and no reviewer"
         );
         self.mode = Some(Pair::MODE);
         self.ttl_minutes = Some(Pair::MINUTES);
-        self.via = Some(Pair::VIA);
+        self.via.get_or_insert(Pair::VIA);
         self.record = Some(Pair::RECORD);
         Ok(Some(pair))
     }
@@ -504,7 +504,14 @@ async fn call(
             let Some(query) = params["arguments"][field].as_str() else {
                 return error_result(format!("Missing {field}."));
             };
-            match host::invites::control(&share.events, issue, query).await {
+            let pin = match params["arguments"].get("tailnet_node") {
+                Some(value) if issue => match serde_json::from_value(value.clone()) {
+                    Ok(pin) => Some(pin),
+                    Err(_) => return error_result("Invalid tailnet_node.".into()),
+                },
+                _ => None,
+            };
+            match host::invites::control(&share.events, issue, query, pin).await {
                 Ok(text) => ok(text),
                 Err(message) => error_result(message),
             }
@@ -671,7 +678,17 @@ async fn create(
     ledger
         .measurable(&cap)
         .map_err(|message| anyhow::anyhow!("not shared: {message}"))?;
-    let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
+    let mut via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
+    if let Some(pin) = args.tailnet_node {
+        let host::Via::Tailnet(expected) = &mut via else {
+            anyhow::bail!("tailnet_node requires tailnet")
+        };
+        anyhow::ensure!(
+            expected.as_ref().is_none_or(|id| id == &pin),
+            "conflicting tailnet node pins"
+        );
+        *expected = Some(pin);
+    }
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
     // (opencode's session forms, else MCP elicitation), then in a
@@ -693,10 +710,11 @@ async fn create(
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane = match source.takes_input || matches!(via, host::Via::Sheprd(_)) {
-        true => source::person_pane(harness::detect().as_ref()).await,
-        false => None,
-    };
+    let person_pane =
+        match source.takes_input || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
+            true => source::person_pane(harness::detect().as_ref()).await,
+            false => None,
+        };
     let pane = person_pane.is_some();
     let mut starting = display::prepare(
         &via,
@@ -740,17 +758,18 @@ async fn create(
     let host_name = crate::person::name().await;
     // Other invite holders can see this conversation. Never publish the
     // first credential (which may have the pairing grant) into it.
-    let mut guest_block_file = if review_link.is_some() || matches!(via, host::Via::Sheprd(_)) {
-        Some(invite::OwnerFile::guest_block(&invite::banner(
-            &source.label,
-            mode,
-            ttl,
-            &join_link,
-            host_name.as_deref(),
-        ))?)
-    } else {
-        None
-    };
+    let mut guest_block_file =
+        if review_link.is_some() || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
+            Some(invite::OwnerFile::guest_block(&invite::banner(
+                &source.label,
+                mode,
+                ttl,
+                &join_link,
+                host_name.as_deref(),
+            ))?)
+        } else {
+            None
+        };
     let audit = link.audit.clone();
     let rights = link.rights.clone();
     let room = link.room.clone();
@@ -795,7 +814,7 @@ async fn create(
         posts: String::new(),
         code,
         ttl,
-        link: (!matches!(via, host::Via::Sheprd(_))).then_some(join_link),
+        link: (!matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_))).then_some(join_link),
         recording,
         review_link,
         reviews,
@@ -892,6 +911,18 @@ mod tests {
     fn share_takes_a_transport() -> anyhow::Result<()> {
         let args: CreateArgs = serde_json::from_value(json!({ "via": "sheprd" }))?;
         assert_eq!(args.via, Some(Transport::Sheprd));
+        let mut args: CreateArgs =
+            serde_json::from_value(json!({"via":"tailnet","pair":"Alice","tailnet_node":"nPeer"}))?;
+        assert!(args.preset()?.is_some());
+        assert_eq!(args.via, Some(Transport::Tailnet));
+        assert_eq!(
+            args.tailnet_node,
+            Some("nPeer".parse().map_err(anyhow::Error::msg)?)
+        );
+        assert!(
+            serde_json::from_value::<CreateArgs>(json!({"via":"tailnet","tailnet_node":"alice"}))
+                .is_err()
+        );
         let args: CreateArgs = serde_json::from_value(json!({}))?;
         assert_eq!(args.via, None);
         assert!(!args.reviewer);

@@ -1,6 +1,6 @@
 # Pairing and changing drivers
 
-Status: Sheprd invite pairing implemented. Handoff follow remains proposed. Date: 2026-12-18.
+Status: Sheprd and tailnet invite pairing implemented. Handoff follow remains proposed. Date: 2026-12-18.
 
 ## Summary
 
@@ -21,7 +21,7 @@ Declining or missing this second question leaves the invite active.
 Use `share_revoke { invite: "i1" }` to withdraw it. The host page and
 agent tool replies receive neither the path nor the link.
 
-The recorded Sheprd share lasts two hours. The label is escaped
+The recorded share lasts two hours. The label is escaped
 for display and never matched against the guest. Confirm identity
 out of band before answering the separate auto question.
 
@@ -121,7 +121,7 @@ in [Rollout](#rollout).
 
 `Command::Pair` in `cli/src/main.rs` and the `pair` option in
 `cli/src/mcp_server.rs` both build a `Pair` preset in `cli/src/pair.rs`.
-Reject conflicting settings. Start a fresh Sheprd share, 120 minutes,
+Reject conflicting settings. Start a fresh share (Sheprd by default), 120 minutes,
 recording on, no input rules, ordinary code permissions unchanged.
 Show the recording warning before consent. Refuse if recording cannot
 start. Report a later recording failure to both sides.
@@ -250,13 +250,25 @@ Each remaining slice maps to the identity step of the same number.
 3. **Bound follow (requires 1 and 2).** Ship both swap directions.
    Test lost replies,
    replay, replacement and simultaneous shutdown.
-4. **Tailnet.** The future listener PR must run Sheprd's per-invite
-   Noise handshake over the tailnet TCP connection with a fresh challenge.
-   Bind whois to the invite's expected `StableNodeId` as a second factor.
-   On reconnect revalidate both. Identity changes invalidate sessions.
-   No Sheprd pairing step depends on this optional transport.
+4. **Tailnet.** Available for pairing with the same recording and
+   local approval requirements. See below.
 
 ## Tailnet admission and spoofing
+
+Run `duet pair alice --via tailnet --tailnet-node nExample -- codex` or
+call `share { pair: "alice", via: "tailnet", tailnet_node: "nExample" }`.
+Use the recipient's stable node ID. Omit the pin only if willing to let
+the first holder to confirm the encrypted session and acquire the registry
+lock bind the invite. This gives continuity. It cannot authenticate Alice.
+A leaked invite could bind to the wrong node first. Revoke it if that happens.
+
+Every connection repeats the peer checks and Noise handshake. Only one
+connection serves the pairing invite. A confirmed reconnect from the same
+node replaces the previous connection, withdraws its pending duet approvals
+and tells the host. A different node cannot evict it. Auto already granted
+to the invite survives a reconnect. Other invites keep their own limits.
+`share_invite { name: "carol", tailnet_node: "nOther" }` pins a separate
+invite. The pending Sheprd chat prompt limitation still applies.
 
 Whois identifies the current owner of an IP address. It cannot authenticate
 the TCP connection itself. A LAN packet could claim a tailnet source

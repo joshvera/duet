@@ -55,3 +55,108 @@ mod tests {
         assert_eq!(limit.clamp(Mode::Bypass), Mode::Auto);
     }
 }
+
+/// Opaque, case-sensitive Tailscale identity. Display names are never pins.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct StableNodeId(String);
+
+impl TryFrom<String> for StableNodeId {
+    type Error = &'static str;
+
+    fn try_from(id: String) -> Result<Self, Self::Error> {
+        if (2..=64).contains(&id.len())
+            && id.starts_with('n')
+            && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            Ok(Self(id))
+        } else {
+            Err("invalid stable ID")
+        }
+    }
+}
+
+impl std::str::FromStr for StableNodeId {
+    type Err = &'static str;
+    fn from_str(id: &str) -> Result<Self, Self::Err> {
+        id.to_owned().try_into()
+    }
+}
+
+impl std::fmt::Display for StableNodeId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Prerequisites {
+    Lost,
+    Verified,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TailnetDecision {
+    Stop,
+    RejectPeer,
+    Revoked,
+    WrongNode,
+    Bind,
+    Admit,
+    Replace,
+}
+
+/// Evaluate under the invite lock after proof of the fresh Noise session.
+/// A missing identity means the connection checks failed.
+#[must_use]
+pub fn admit_tailnet(
+    invite: Admission,
+    pin: Option<&StableNodeId>,
+    paired_connection: bool,
+    peer: Option<&StableNodeId>,
+    host: Prerequisites,
+) -> TailnetDecision {
+    use TailnetDecision::*;
+    match (host, invite, peer, pin) {
+        (Prerequisites::Lost, ..) => Stop,
+        (_, Admission::Revoked, ..) => Revoked,
+        (_, _, None, _) => RejectPeer,
+        (_, _, Some(_), None) => Bind,
+        (_, _, Some(node), Some(expected)) if node != expected => WrongNode,
+        _ if paired_connection => Replace,
+        _ => Admit,
+    }
+}
+
+#[cfg(test)]
+mod tailnet_tests {
+    use super::*;
+    use Prerequisites::*;
+    use TailnetDecision::*;
+
+    #[test]
+    fn admission_requires_live_invite_verified_host_and_matching_node() -> Result<(), &'static str>
+    {
+        let a = "nA".parse()?;
+        let b = "nB".parse()?;
+        let live = Admission::Live(Ceiling(Mode::Auto));
+        assert_eq!(admit_tailnet(live, None, false, None, Lost), Stop);
+        assert_eq!(admit_tailnet(live, None, false, None, Verified), RejectPeer);
+        assert_eq!(
+            admit_tailnet(Admission::Revoked, None, false, Some(&a), Verified),
+            Revoked
+        );
+        assert_eq!(admit_tailnet(live, None, false, Some(&a), Verified), Bind);
+        for paired in [false, true] {
+            assert_eq!(
+                admit_tailnet(live, Some(&a), paired, Some(&b), Verified),
+                WrongNode
+            );
+            assert_eq!(
+                admit_tailnet(live, Some(&a), paired, Some(&a), Verified),
+                if paired { Replace } else { Admit }
+            );
+        }
+        Ok(())
+    }
+}
