@@ -284,6 +284,7 @@ async fn silent_handshake_expires_and_releases_admission() -> anyhow::Result<()>
 #[derive(Clone, Copy)]
 enum Probe {
     Error,
+    Panic,
     Timeout,
     Changed,
     HostLost,
@@ -321,6 +322,7 @@ impl Listener {
                             &share,
                             permit,
                             async move |_, _| match probe {
+                                Probe::Panic => panic!("guest task panicked"),
                                 Probe::Error => bail!("status unavailable"),
                                 Probe::Timeout => std::future::pending().await,
                                 _ => Ok(Peer {
@@ -480,5 +482,20 @@ async fn a_closed_transport_releases_an_ordinary_invite_slot() -> anyhow::Result
     for guest in &mut live {
         initialize(guest).await?;
     }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn panicking_guest_does_not_stop_the_listener() -> anyhow::Result<()> {
+    let (host, invite) = fixture(false, None)?;
+    let listener = Listener::start(&host);
+    let mut client = listener.open(1, Probe::Panic).await?;
+    client
+        .write_all(&client::public(&keys::dial_key(&invite.secret.bytes()?)))
+        .await?;
+    assert!(client.read_u8().await.is_err());
+    let mut guest = dial::direct(listener.open(2, Probe::Healthy).await?, &invite).await?;
+    initialize(&mut guest).await?;
+    listener.task.abort();
     Ok(())
 }

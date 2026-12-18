@@ -89,11 +89,11 @@ async fn run_listener<
             () = &mut monitor => bail!("host prerequisites lost"),
             () = tokio::time::sleep_until(expiry) => return Ok(()),
             Some(result) = guests.join_next() => {
-                if let Err(error) = result? {
-                    if error.is::<HostLost>() {
-                        return Err(error);
-                    }
-                    debug!("tailnet guest refused: {error}");
+                match result {
+                    Ok(Ok(())) => {},
+                    Ok(Err(error)) if error.is::<HostLost>() => return Err(error),
+                    Ok(Err(error)) => debug!("tailnet guest refused: {error}"),
+                    Err(error) => tracing::warn!(task = %error.id(), "tailnet guest task failed"),
                 }
             },
             accepted = accept() => {
