@@ -353,7 +353,16 @@ async fn replacing_a_pairing_connection_cannot_restore_a_pre_offer_grant() -> an
 }
 
 #[tokio::test]
-async fn pairing_yes_during_an_offer_leaves_the_invite_read_only() -> anyhow::Result<()> {
+async fn pairing_yes_during_an_offer_reasks_on_withdrawal() -> anyhow::Result<()> {
+    answer_during_offer(Answer::Once).await
+}
+
+#[tokio::test]
+async fn pairing_deny_during_an_offer_is_final_after_withdrawal() -> anyhow::Result<()> {
+    answer_during_offer(Answer::Deny).await
+}
+
+async fn answer_during_offer(answer: Answer) -> anyhow::Result<()> {
     let (mut link, _first) = local_pair().await?;
     let rights = link.rights.clone();
     let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
@@ -382,18 +391,37 @@ async fn pairing_yes_during_an_offer_leaves_the_invite_read_only() -> anyhow::Re
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(reply.await?);
         let question = questions.recv().await.context("no pairing question")?;
-        assert!(question.reply.send(Answer::Once).is_ok());
-        while !notes
-            .recv()
-            .await
-            .context("missing refusal")?
-            .text
-            .contains(crate::handoff::RAISE_REFUSED)
-        {}
+        assert!(question.reply.send(answer).is_ok());
+        let mut refused = false;
+        let note = loop {
+            let text = notes.recv().await.context("missing pairing decision")?.text;
+            refused |= text.contains(crate::handoff::RAISE_REFUSED);
+            if text.contains("Auto was not granted") || text.contains("Pairing not approved") {
+                break text;
+            }
+        };
+        assert_eq!(refused, answer == Answer::Once);
         assert_eq!(
             rights.mode_of(Some(&alex()), Instant::now()),
             Mode::ReadOnly
         );
+        crate::handoff::withdraw(&tx)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(
+            rights.mode_of(Some(&alex()), Instant::now()),
+            Mode::ReadOnly
+        );
+        if answer == Answer::Once {
+            let fresh = questions.try_recv().context("missing fresh approval")?;
+            assert!(fresh.reply.send(Answer::Deny).is_ok());
+            assert!(
+                note.contains("withdraw") && note.contains("reconnect"),
+                "{note}"
+            );
+        } else {
+            assert!(questions.try_recv().is_err(), "denial should be final");
+        }
         tx.send(Event::Stop).await?;
         task.await?
     })

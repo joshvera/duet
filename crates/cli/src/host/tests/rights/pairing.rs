@@ -245,3 +245,71 @@ async fn resume_pairing(withdraw: bool) -> anyhow::Result<()> {
     tx.send(Event::Stop).await?;
     task.await?
 }
+
+#[tokio::test]
+async fn withdrawal_after_stop_on_take_does_not_reask_pairing() -> anyhow::Result<()> {
+    paused_question(Paused::Taken).await
+}
+
+#[tokio::test]
+async fn withdrawal_after_guest_leaves_does_not_reask_pairing() -> anyhow::Result<()> {
+    paused_question(Paused::Left).await
+}
+
+#[tokio::test]
+async fn refusing_a_replacement_does_not_reask_while_the_first_offer_is_kept() -> anyhow::Result<()>
+{
+    paused_question(Paused::Kept).await
+}
+
+enum Paused {
+    Taken,
+    Left,
+    Kept,
+}
+
+async fn paused_question(case: Paused) -> anyhow::Result<()> {
+    let (mut link, connection) = local_pair().await?;
+    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, _rx) = mpsc::channel(8);
+    link.ask_pairing(&alex(), &supervisor);
+    let original = questions.try_recv()?;
+    let offer = |package, kept| handoff::Ask::Offer {
+        guest: None,
+        package,
+        then: crate::handoff::Then::Stop,
+        kept,
+    };
+    let (kept, result) = oneshot::channel();
+    link.on_handoff(offer(Box::default(), kept), &tx, &supervisor)
+        .await?;
+    link.handoff_offered(true, &supervisor).await;
+    assert!(result.await?);
+    assert!(original.reply.is_closed());
+    match case {
+        Paused::Taken => link.took(alex(), &tx, &supervisor).await?,
+        Paused::Left => drop(connection),
+        Paused::Kept => {
+            // A local refusal never reaches the relay, so the first offer stands.
+            let mut package = Box::<duet_protocol::handoff::Package>::default();
+            package.note.clone_from(&link.join_link);
+            let (kept, result) = oneshot::channel();
+            link.on_handoff(offer(package, kept), &tx, &supervisor)
+                .await?;
+            assert!(!result.await?);
+            assert!(questions.try_recv().is_err(), "earlier offer still active");
+        },
+    }
+    let (reply, withdrawn) = oneshot::channel();
+    link.on_handoff(handoff::Ask::Withdraw(reply), &tx, &supervisor)
+        .await?;
+    link.withdrawn(1, &supervisor).await;
+    withdrawn.await?;
+    assert_eq!(
+        questions.try_recv().is_ok(),
+        matches!(case, Paused::Kept),
+        "unexpected pairing question state after withdrawal"
+    );
+    Ok(())
+}

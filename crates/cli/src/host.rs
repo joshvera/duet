@@ -300,6 +300,7 @@ impl Link {
     }
 
     fn finish_pairing(&mut self) {
+        self.handoff.paused_pair = None;
         self.pairing = None;
         self.pair = None;
     }
@@ -401,7 +402,7 @@ impl Link {
                             let grant = Grant::requested(guest, invite, Mode::Auto);
                             if !self.apply_grant(grant, None, events_tx, supervisor).await? {
                                 supervisor.guest_note(
-                                    "Auto was not granted. Duet will ask again if this invite reconnects.",
+                                    "Auto was not granted. Duet can ask again if this invite reconnects or a pending handoff is withdrawn or refused.",
                                 );
                             }
                         },

@@ -192,6 +192,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        self.handoff.paused_pair = None;
         let took = format!("{} took the handoff", guests::who(Some(&guest)));
         self.note(took, supervisor).await;
         let after = if self.handoff.offered.is_some() {
