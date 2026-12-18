@@ -1,4 +1,6 @@
-use std::{net::SocketAddr, path::PathBuf, process::Stdio, time::Duration};
+#[cfg(any(target_os = "linux", test))]
+use std::path::PathBuf;
+use std::{net::SocketAddr, process::Stdio, time::Duration};
 
 use reqwest::{Client, StatusCode, redirect};
 use secrecy::{ExposeSecret, SecretString};
@@ -18,9 +20,20 @@ pub(super) enum Error {
     Timeout,
     #[error("response too large")]
     Size,
+    #[cfg(not(target_os = "linux"))]
+    #[error("DUET_TAILSCALE_SOCKET is supported only on Linux")]
+    UnsupportedSocket,
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[error("unsupported platform")]
+    Platform,
+    #[cfg(any(target_os = "linux", test))]
+    #[error("missing or inaccessible tailscaled socket")]
+    Missing,
+    #[cfg(any(target_os = "linux", test))]
     #[error("not a socket")]
     Socket,
-    #[error("socket owner must be root or the current user")]
+    #[cfg(any(target_os = "linux", test))]
+    #[error("socket owner must be root")]
     SocketOwner,
     #[cfg(target_os = "macos")]
     #[error(transparent)]
@@ -75,18 +88,18 @@ enum Query {
 }
 
 pub(super) enum Transport {
+    #[cfg(any(target_os = "linux", test))]
     Unix(PathBuf),
-    Override(PathBuf),
     #[cfg(any(target_os = "macos", test))]
     Gui(u16, SecretString),
-    Cli,
 }
 
+#[cfg(any(target_os = "linux", test))]
 fn trusted_socket(is_socket: bool, owner: u32) -> Result<(), Error> {
     if !is_socket {
         return Err(Error::Socket);
     }
-    if owner != 0 && owner != rustix::process::getuid().as_raw() {
+    if owner != 0 {
         return Err(Error::SocketOwner);
     }
     Ok(())
@@ -94,38 +107,32 @@ fn trusted_socket(is_socket: bool, owner: u32) -> Result<(), Error> {
 
 impl Transport {
     pub(super) async fn discover() -> Result<Self, Error> {
-        use std::os::unix::fs::FileTypeExt;
-        if let Some(path) = std::env::var_os("DUET_TAILSCALE_SOCKET") {
-            return Ok(Self::Override(path.into()));
-        }
-        const SOCKETS: &[&str] = &[
-            #[cfg(target_os = "macos")]
-            "/var/run/tailscaled.socket",
-            "/var/run/tailscale/tailscaled.sock",
-        ];
-        for socket in SOCKETS {
-            let path = PathBuf::from(socket);
-            if tokio::fs::metadata(&path)
-                .await
-                .is_ok_and(|m| m.file_type().is_socket())
-            {
-                return Ok(Self::Unix(path));
-            }
+        let path = std::env::var_os("DUET_TAILSCALE_SOCKET");
+        #[cfg(target_os = "linux")]
+        return Ok(Self::Unix(
+            path.map(PathBuf::from)
+                .unwrap_or_else(|| "/var/run/tailscale/tailscaled.sock".into()),
+        ));
+        #[cfg(not(target_os = "linux"))]
+        if path.is_some() {
+            return Err(Error::UnsupportedSocket);
         }
         #[cfg(target_os = "macos")]
-        if let Some(gui) = crate::tailnet::mac::discover().await? {
-            return Ok(gui);
-        }
-        Ok(Self::Cli)
+        return crate::tailnet::mac::discover().await;
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        Err(Error::Platform)
     }
 
     pub(super) fn label(&self) -> &'static str {
         match self {
-            Self::Override(_) => "DUET_TAILSCALE_SOCKET override",
-            Self::Unix(_) => "Unix socket",
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(_) if std::env::var_os("DUET_TAILSCALE_SOCKET").is_some() => {
+                "DUET_TAILSCALE_SOCKET override"
+            },
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(_) => "Linux Unix socket",
             #[cfg(any(target_os = "macos", test))]
-            Self::Gui(..) => "macOS loopback",
-            Self::Cli => "tailscale CLI fallback",
+            Self::Gui(..) => "macOS macsys loopback",
         }
     }
 
@@ -153,16 +160,10 @@ impl Transport {
             .redirect(redirect::Policy::none())
             .timeout(DEADLINE);
         let (builder, host, token): (_, _, Option<&SecretString>) = match self {
-            Self::Override(path) => {
-                use std::os::unix::fs::{FileTypeExt, MetadataExt};
-                let meta = path.symlink_metadata().map_err(|_| Error::Socket)?;
-                trusted_socket(meta.file_type().is_socket(), meta.uid())?;
-                (builder.unix_socket(path.clone()), HOST.to_owned(), None)
-            },
+            #[cfg(any(target_os = "linux", test))]
             Self::Unix(path) => (builder.unix_socket(path.clone()), HOST.to_owned(), None),
             #[cfg(any(target_os = "macos", test))]
             Self::Gui(port, secret) => (builder, format!("127.0.0.1:{port}"), Some(secret)),
-            Self::Cli => return Err(Error::Request),
         };
         let client = builder.build().map_err(|_| Error::Request)?;
         let mut request = client
@@ -178,28 +179,23 @@ impl Transport {
     }
 
     async fn get(&self, query: Query) -> Result<Vec<u8>, Error> {
-        if matches!(self, Self::Cli) {
-            let program = if cfg!(target_os = "macos") {
-                "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-            } else {
-                "/usr/bin/tailscale"
-            };
-            return match query {
-                Query::Status => output(program, &["status", "--json"]).await,
-                Query::Whois(addr) => {
-                    output(program, &["whois", "--json", &addr.to_string()]).await
-                },
-                Query::Prefs => output(program, &["debug", "prefs"]).await,
-            };
-        }
         let request = match self {
-            // Reopen the publication so the checked proof is the one we send.
+            #[cfg(any(target_os = "linux", test))]
+            Self::Unix(path) => {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                let meta = tokio::fs::symlink_metadata(path)
+                    .await
+                    .map_err(|_| Error::Missing)?;
+                trusted_socket(meta.file_type().is_socket(), meta.uid())?;
+                self.request(query)?
+            },
             #[cfg(target_os = "macos")]
             Self::Gui(port, _) => match crate::tailnet::mac::discover().await? {
-                Some(ref gui @ Self::Gui(now, _)) if now == *port => gui.request(query)?,
+                ref gui @ Self::Gui(now, _) if now == *port => gui.request(query)?,
                 _ => return Err(crate::tailnet::mac::Refusal::Changed.into()),
             },
-            _ => self.request(query)?,
+            #[cfg(all(test, not(target_os = "macos")))]
+            Self::Gui(..) => return Err(Error::Request),
         };
         let mut response = request.send().await.map_err(|_| Error::Request)?;
         if response.status() != StatusCode::OK {
@@ -238,28 +234,20 @@ mod tests {
             request.url().as_str(),
             "http://local-tailscaled.sock/localapi/v0/status"
         );
+        assert_eq!(request.headers()["host"], HOST);
         assert!(!request.headers().contains_key("authorization"));
         Ok(())
     }
 
-    #[test]
-    fn socket_owner_must_be_root_or_current_user() {
-        let uid = rustix::process::getuid().as_raw();
-        assert!(trusted_socket(true, 0).is_ok());
-        assert!(trusted_socket(true, uid).is_ok());
-        assert!(matches!(
-            trusted_socket(true, if uid == 1 { 2 } else { 1 }),
-            Err(Error::SocketOwner)
-        ));
+    #[tokio::test]
+    async fn only_root_owned_sockets_are_eligible() -> anyhow::Result<()> {
+        trusted_socket(true, 0)?;
+        assert!(matches!(trusted_socket(true, 501), Err(Error::SocketOwner)));
         assert!(matches!(trusted_socket(false, 0), Err(Error::Socket)));
-    }
-
-    #[test]
-    fn override_reports_its_source_and_refuses_regular_files() -> anyhow::Result<()> {
-        let path = std::env::current_exe()?;
-        let transport = Transport::Override(path);
-        assert!(transport.request(Query::Status).is_err());
-        assert!(transport.label().contains("DUET_TAILSCALE_SOCKET"));
+        let file = Transport::Unix(std::env::current_exe()?);
+        assert!(matches!(file.status().await, Err(Error::Socket)));
+        let missing = Transport::Unix("/dev/null/missing".into());
+        assert!(matches!(missing.status().await, Err(Error::Missing)));
         Ok(())
     }
 

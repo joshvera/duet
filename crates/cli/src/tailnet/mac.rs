@@ -13,7 +13,7 @@ use crate::tailnet::client::{Error, Transport, output};
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Refusal {
-    #[error("root Tailscale daemon not running")]
+    #[error("root macsys daemon not running")]
     Absent,
     #[error("multiple root Tailscale daemons")]
     Ambiguous,
@@ -25,7 +25,7 @@ pub(super) enum Refusal {
     Stale,
     #[error("wrong ownership, type or mode on macOS Tailscale directory, link or proof")]
     Permissions,
-    #[error("cannot read macOS Tailscale publication")]
+    #[error("cannot read macsys ipnport or read-only proof")]
     Read,
     #[error("invalid macOS ipnport or proof contents")]
     Invalid,
@@ -86,7 +86,7 @@ fn daemon_start(rows: &str, now: SystemTime) -> Result<Option<SystemTime>, Refus
         }
         let name = command.rsplit('/').next();
         app_store |= name == Some("IPNExtension");
-        if uid != "0" || !(macsys(command) || name == Some("tailscaled")) {
+        if uid != "0" || !macsys(command) {
             continue;
         }
         if start.is_some() {
@@ -103,34 +103,15 @@ fn daemon_start(rows: &str, now: SystemTime) -> Result<Option<SystemTime>, Refus
     Ok(start)
 }
 
-async fn running() -> Result<Option<SystemTime>, Error> {
+pub(super) async fn discover() -> Result<Transport, Error> {
+    // A local impostor could bind the stale loopback port after macsys exits or restarts.
     let bytes = output("/bin/ps", &["-axww", "-o", "uid=,state=,etime=,comm="]).await?;
-    // Sampling after ps conservatively rounds the start time later.
-    Ok(daemon_start(
-        &String::from_utf8_lossy(&bytes),
-        SystemTime::now(),
-    )?)
+    let start = daemon_start(&String::from_utf8_lossy(&bytes), SystemTime::now())?
+        .ok_or(Refusal::Absent)?;
+    discover_at(Path::new("/Library/Tailscale"), 0, start).await
 }
 
-pub(super) async fn discover() -> Result<Option<Transport>, Error> {
-    let root = Path::new("/Library/Tailscale");
-    if let Err(e) = fs::symlink_metadata(root.join("ipnport")).await
-        && e.kind() == std::io::ErrorKind::NotFound
-    {
-        // Identify unsupported App Store installs before considering CLI fallback.
-        running().await?;
-        return Ok(None);
-    }
-    // macOS admin group is gid 80.
-    discover_at(root, 0, 80, running).await.map(Some)
-}
-
-async fn discover_at(
-    root: &Path,
-    owner: u32,
-    admin: u32,
-    running: impl AsyncFn() -> Result<Option<SystemTime>, Error>,
-) -> Result<Transport, Error> {
+async fn discover_at(root: &Path, owner: u32, start: SystemTime) -> Result<Transport, Error> {
     let directory =
         checked_open(root, owner, 0o40755, OFlags::DIRECTORY | OFlags::NOFOLLOW).await?;
     let link = root.join("ipnport");
@@ -143,33 +124,8 @@ async fn discover_at(
     }
 
     let ro = root.join(format!("sameuserproof-ro-{port}"));
-    let rw = root.join(format!("sameuserproof-{port}"));
-    let mut oldest = modified(&ipnport).await?;
-    let (path, mut file) = match fs::symlink_metadata(&ro).await {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let file = checked_open(&rw, owner, 0o100640, OFlags::NOFOLLOW).await?;
-            if file.metadata().await.map_err(|_| Refusal::Read)?.gid() != admin {
-                return Err(Refusal::Permissions.into());
-            }
-            (rw, file)
-        },
-        _ => {
-            let file = checked_open(&ro, owner, 0o100644, OFlags::NOFOLLOW).await?;
-            // Non-admin users can stat the companion proof but cannot read it.
-            match fs::symlink_metadata(&rw).await {
-                Ok(meta) => {
-                    if meta.uid() != owner || meta.gid() != admin || meta.mode() != 0o100640 {
-                        return Err(Refusal::Permissions.into());
-                    }
-                    oldest = oldest.min(meta.modified().map_err(|_| Refusal::Read)?);
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-                Err(_) => return Err(Refusal::Read.into()),
-            }
-            (ro, file)
-        },
-    };
-    oldest = oldest.min(modified(&file).await?);
+    let mut file = checked_open(&ro, owner, 0o100644, OFlags::NOFOLLOW).await?;
+    let oldest = modified(&ipnport).await?.min(modified(&file).await?);
     let mut token = String::new();
     (&mut file)
         .take(22)
@@ -180,7 +136,6 @@ async fn discover_at(
     if token.len() != 20 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Refusal::Invalid.into());
     }
-    let start = running().await?.ok_or(Refusal::Absent)?;
     if start
         .duration_since(oldest)
         .is_ok_and(|age| age > Duration::from_secs(5))
@@ -189,7 +144,7 @@ async fn discover_at(
     }
     if !still_published(root, &directory).await
         || !still_published(&link, &ipnport).await
-        || !still_published(&path, &file).await
+        || !still_published(&ro, &file).await
     {
         return Err(Refusal::Changed.into());
     }
@@ -272,7 +227,7 @@ mod tests {
             format!("0 S 00:01 {}", MACSYS.replace("01234567", "bad")),
             format!("0 S 00:01 /tmp{MACSYS}"),
             "0 S 00:01 /tmp/faketailscaled".into(),
-            "501 S 00:01 tailscaled".into(),
+            "0 S 00:01 /usr/local/bin/tailscaled".into(),
         ] {
             assert!(
                 daemon_start(&format!("{gui}\n{row}"), now)?.is_none(),
@@ -281,8 +236,8 @@ mod tests {
         }
         for (row, seconds) in [
             (format!("0 Ss 01-01:02:03 {MACSYS}"), 90123),
-            ("0 S 02:03:04 /usr/local/bin/tailscaled".into(), 7384),
-            ("0 R 01:01 tailscaled".into(), 61),
+            (format!("0 S 02:03:04 {MACSYS}"), 7384),
+            (format!("0 R 01:01 {MACSYS}"), 61),
         ] {
             assert_eq!(
                 daemon_start(&format!("{gui}\n{row}"), now)?,
@@ -294,20 +249,19 @@ mod tests {
             Err(Refusal::AppStore)
         ));
         assert!(matches!(
-            daemon_start("0 S invalid tailscaled", now),
+            daemon_start(&format!("0 S invalid {MACSYS}"), now),
             Err(Refusal::Start)
         ));
         assert!(matches!(
-            daemon_start("0 S 00:01 tailscaled\n0 R 00:02 tailscaled", now),
+            daemon_start(&format!("0 S 00:01 {MACSYS}\n0 R 00:02 {MACSYS}"), now),
             Err(Refusal::Ambiguous)
         ));
         Ok(())
     }
 
     #[tokio::test]
-    async fn discovery_requires_a_root_daemon_and_secure_publication() -> anyhow::Result<()> {
+    async fn requires_fresh_secure_read_only_publication() -> anyhow::Result<()> {
         let uid = rustix::process::getuid().as_raw();
-        let gid = rustix::process::getgid().as_raw();
         let path = std::env::temp_dir().join(format!(
             "duet-proof-{}",
             hex::encode(getrandom::u64()?.to_le_bytes())
@@ -324,83 +278,65 @@ mod tests {
         fs::set_permissions(&rw, fs::Permissions::from_mode(0o640))?;
         fs::write(&ro, "bbbbbbbbbbbbbbbbbbbb\n")?;
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o644))?;
-        let processes = format!("    0 Ss 01-00:00:00 {MACSYS}\n");
         let now = fs::symlink_metadata(&link)?.modified()?;
-        let running = async || Ok(daemon_start(&processes, now)?);
         let token = |gui| match gui {
             Ok(Transport::Gui(4321, token)) => Some(token.expose_secret().to_owned()),
             _ => None,
         };
         assert_eq!(
-            token(discover_at(root, uid, gid, running).await).as_deref(),
+            token(discover_at(root, uid, now).await).as_deref(),
             Some("bbbbbbbbbbbbbbbbbbbb")
         );
         assert!(matches!(
-            discover_at(root, uid, gid, async || Ok(None)).await,
-            Err(Error::Gui(Refusal::Absent))
-        ));
-        assert!(matches!(
-            discover_at(root, uid ^ 1, gid, running).await,
+            discover_at(root, uid ^ 1, now).await,
             Err(Error::Gui(Refusal::Permissions))
         ));
 
-        // Hold both proofs newer than the link to isolate the skew boundary.
-        let fresh = now + Duration::from_secs(10);
-        let stale = now - Duration::from_secs(6);
-        for proof in [&ro, &rw] {
-            fs::File::open(proof)?.set_modified(fresh)?;
-        }
+        let proof = fs::File::open(&ro)?;
+        proof.set_modified(now + Duration::from_secs(10))?;
         assert!(
-            discover_at(root, uid, gid, async || Ok(Some(
-                now + Duration::from_secs(5)
-            )))
-            .await
-            .is_ok()
+            discover_at(root, uid, now + Duration::from_secs(5))
+                .await
+                .is_ok()
         );
         assert!(matches!(
-            discover_at(root, uid, gid, async || Ok(Some(
-                now + Duration::from_secs(6)
-            )))
-            .await,
+            discover_at(root, uid, now + Duration::from_secs(6)).await,
             Err(Error::Gui(Refusal::Stale))
         ));
-        for proof in [&ro, &rw] {
-            let file = fs::File::open(proof)?;
-            file.set_modified(stale)?;
-            assert!(
-                matches!(
-                    discover_at(root, uid, gid, async || Ok(Some(now))).await,
-                    Err(Error::Gui(Refusal::Stale))
-                ),
-                "stale {proof:?}"
-            );
-            file.set_modified(fresh)?;
-        }
+        proof.set_modified(now - Duration::from_secs(6))?;
+        assert!(matches!(
+            discover_at(root, uid, now).await,
+            Err(Error::Gui(Refusal::Stale))
+        ));
+        proof.set_modified(now)?;
         fs::set_permissions(root, fs::Permissions::from_mode(0o777))?;
-        assert!(discover_at(root, uid, gid, running).await.is_err());
+        assert!(discover_at(root, uid, now).await.is_err());
         fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o666))?;
-        assert!(discover_at(root, uid, gid, running).await.is_err());
+        assert!(discover_at(root, uid, now).await.is_err());
         fs::set_permissions(&ro, fs::Permissions::from_mode(0o644))?;
         for bad in ["bad", "bbbbbbbbbbbbbbbbbbbb\n\n", "zzzzzzzzzzzzzzzzzzzz"] {
             fs::write(&ro, bad)?;
             assert!(matches!(
-                discover_at(root, uid, gid, running).await,
+                discover_at(root, uid, now).await,
                 Err(Error::Gui(Refusal::Invalid))
             ));
         }
         fs::remove_file(&ro)?;
         symlink(&rw, &ro)?;
-        assert!(discover_at(root, uid, gid, running).await.is_err());
+        assert!(discover_at(root, uid, now).await.is_err());
         fs::remove_file(&ro)?;
-        assert_eq!(
-            token(discover_at(root, uid, gid, running).await).as_deref(),
-            Some("aaaaaaaaaaaaaaaaaaaa")
+        assert!(
+            discover_at(root, uid, now).await.is_err(),
+            "missing read-only proof"
         );
-        assert!(discover_at(root, uid, gid ^ 1, running).await.is_err());
+        fs::write(&ro, "bbbbbbbbbbbbbbbbbbbb")?;
         fs::remove_file(&link)?;
         symlink("04321", &link)?;
-        assert!(discover_at(root, uid, gid, running).await.is_err());
+        assert!(matches!(
+            discover_at(root, uid, now).await,
+            Err(Error::Gui(Refusal::Invalid))
+        ));
         Ok(())
     }
 }

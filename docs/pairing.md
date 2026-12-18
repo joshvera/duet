@@ -264,6 +264,11 @@ Refuse selected exit nodes and accepted subnets overlapping
 source prefixes to include other tailnet addresses. Require AF_INET at
 both ends and reject mapped or translated identities.
 
+Admission requires LocalAPI through a root-owned Linux Unix socket or
+macOS macsys loopback with the read-only proof. Only Linux supports
+`DUET_TAILSCALE_SOCKET`. Doctor can display CLI status after refusal,
+but it cannot use that status to qualify a host.
+
 Require a kernel tunnel. On macOS require `check_interface=1` and both
 IPv4 and IPv6 forwarding off. IPv4 forwarding bypasses the check that
 drops packets for the utun arriving on en0.

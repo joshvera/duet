@@ -207,9 +207,15 @@ mod tests {
             assert_eq!(result.err(), Some(reason), "{ip}");
         }
         assert_eq!(
-            host.admit(&status, &Transport::Cli, PEER.into(), PEER.into(), None)
-                .await
-                .err(),
+            host.admit(
+                &status,
+                &Transport::Unix("/dev/null/missing".into()),
+                PEER.into(),
+                PEER.into(),
+                None
+            )
+            .await
+            .err(),
             Some(Refusal::HostChanged)
         );
         status.tun = false;
@@ -238,9 +244,15 @@ mod tests {
             let v6 = SocketAddr::new(ip.parse()?, 1234);
             for (listener, peer) in [(v6, PEER.into()), (local, v6)] {
                 assert_eq!(
-                    host.admit(&status, &Transport::Cli, listener, peer, None)
-                        .await
-                        .err(),
+                    host.admit(
+                        &status,
+                        &Transport::Unix("/dev/null/missing".into()),
+                        listener,
+                        peer,
+                        None
+                    )
+                    .await
+                    .err(),
                     Some(Refusal::RequiresIpv4)
                 );
             }

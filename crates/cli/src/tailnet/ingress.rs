@@ -291,7 +291,7 @@ mod tests {
         let mut status = Status::parse(include_bytes!("fixtures/status.json"))?;
         status.tun = false;
         assert_eq!(
-            host(&status, &Transport::Cli).await,
+            host(&status, &Transport::Unix("/dev/null/missing".into())).await,
             Refused("userspace networking")
         );
         assert_eq!(
