@@ -196,8 +196,14 @@ impl Route {
 
     /// A successful show alone cannot satisfy a newly required approval.
     /// Sheprd supplies its own approval gate before delivery.
-    fn still_allowed(&self, guest: Option<&Guest>, input: &Input, has_approval_gate: bool) -> bool {
-        let mode = self.rights.mode_of(guest, crate::clock::now());
+    fn still_allowed(
+        &self,
+        account: Option<&Guest>,
+        guest: Option<&Guest>,
+        input: &Input,
+        has_approval_gate: bool,
+    ) -> bool {
+        let mode = self.rights.account_mode(account, crate::clock::now());
         match Self::input_decision(mode, guest, input) {
             Decision::Allow => true,
             Decision::AskSupervisor if has_approval_gate => true,
@@ -252,7 +258,9 @@ impl Route {
             // 6) has no way to withdraw a guest prompt: a share already
             // over sends nothing.
             let revoked = self.rights.input_revoked(account.as_ref(), &input);
-            if self.ended.is_over() || !self.still_allowed(guest.as_ref(), &input, true) {
+            if self.ended.is_over()
+                || !self.still_allowed(account.as_ref(), guest.as_ref(), &input, true)
+            {
                 return self.done(request_id, Outcome::Denied).await;
             }
             // Sheprd's dialog is its own, so a flagged prompt is marked in
@@ -387,7 +395,7 @@ impl Route {
         // question waited: a yes then delivers nothing.
         if self.ended.is_over()
             || self.kicked.contains(guest.as_ref())
-            || !self.still_allowed(guest.as_ref(), &input, ask)
+            || !self.still_allowed(account.as_ref(), guest.as_ref(), &input, ask)
         {
             return self.done(request_id, Outcome::Denied).await;
         }

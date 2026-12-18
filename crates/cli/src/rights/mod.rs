@@ -257,7 +257,7 @@ impl Rights {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// A pending Sheprd prompt belongs to the resolved account (invite
+    /// Pending input belongs to the resolved account (invite
     /// or relay guest), even after its original connection leaves.
     pub(crate) fn account_mode(&self, account: Option<&Guest>, now: Instant) -> Mode {
         let state = self.lock();

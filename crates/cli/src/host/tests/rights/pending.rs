@@ -159,3 +159,47 @@ async fn approval_uses_the_live_invite_grant_on_both_transports() -> anyhow::Res
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn approval_survives_disconnect_only_while_the_invite_allows_it() -> anyhow::Result<()> {
+    for clear in [false, true] {
+        let (mut link, connection) = local_pair().await?;
+        let id = link.rights.identity(&alex().id).context("missing invite")?;
+        link.rights
+            .grant(&alex().id, Mode::Ask, None, crate::clock::now())
+            .context("grant")?;
+        let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]);
+        let (tx, mut rx) = mpsc::channel(8);
+        let inbox = crate::inbox::Inbox::default();
+        link.on_relay(
+            RelayMessage::Input {
+                request_id: 1,
+                input: prompt("continue"),
+                guest: Some(alex()),
+            },
+            &tx,
+            &Sink::Inbox(inbox.clone()),
+            &supervisor,
+            &Ledger::new(Cap::default()),
+        )
+        .await?;
+        let question = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+            .await?
+            .context("missing input question")?;
+        drop(connection);
+        assert!(link.rights.invite(&alex().id).is_none());
+        if clear {
+            assert!(link.rights.clear(&id));
+        }
+        assert!(question.reply.send(Answer::Once).is_ok());
+        let expected = if clear {
+            Outcome::Denied
+        } else {
+            Outcome::Done
+        };
+        assert_eq!(outcome(&mut rx).await, Some(expected));
+        assert_eq!(inbox.len(), usize::from(!clear));
+    }
+    Ok(())
+}
