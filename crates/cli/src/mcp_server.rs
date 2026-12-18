@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
-    Route, Transport, approve,
+    Route, Transport,
     audit::AuditLog,
     catalog::{self, DuetCommand, MAX_TTL_MINUTES},
     channel,
@@ -36,6 +36,7 @@ use crate::{
     usage::{self, Ledger},
 };
 
+mod display;
 mod joined;
 mod reply;
 
@@ -697,16 +698,15 @@ async fn create(
         false => None,
     };
     let pane = person_pane.is_some();
-    let mut starting = None;
-    if let Some(pair) = &pair {
-        if let Some(found) = &person_pane {
-            let pane = approval_pane(found, None, &events_tx).await?;
-            surfaces.push(pane.surface.clone());
-            starting = Some(pane);
-        }
-        pair.consent(&source.label, &Supervisor::new(surfaces.clone()))
-            .await?;
-    }
+    let mut starting = display::prepare(
+        &via,
+        pair.as_ref(),
+        &source.label,
+        person_pane.as_ref(),
+        &mut surfaces,
+        &events_tx,
+    )
+    .await?;
     let offer = match &pair {
         Some(pair) => pair.offer(code),
         None => host::Offer {
@@ -755,11 +755,10 @@ async fn create(
     let rights = link.rights.clone();
     let room = link.room.clone();
 
-    if pair.is_none()
+    if starting.is_none()
         && let Some(found) = &person_pane
     {
-        let initial = (!matches!(via, host::Via::Sheprd(_))).then_some(join_link.as_str());
-        let pane = approval_pane(found, initial, &events_tx).await?;
+        let pane = display::approval_pane(found, Some(&join_link), &events_tx).await?;
         surfaces.push(pane.surface.clone());
         starting = Some(pane);
     }
@@ -803,27 +802,6 @@ async fn create(
         closer,
         task,
     })
-}
-
-async fn approval_pane(
-    found: &crate::pane::Found,
-    link: Option<&str>,
-    events: &mpsc::Sender<Event>,
-) -> anyhow::Result<approve::StartingPane> {
-    let socket = approve::private_socket_path()?;
-    let mut pane = approve::StartingPane::bind(socket.clone(), link, events.clone())?;
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let approver = [
-        exe,
-        "approve".into(),
-        "--socket".into(),
-        socket.to_string_lossy().into_owned(),
-    ];
-    found.pane.split_below(&approver).await?;
-    if link.is_none() {
-        tokio::time::timeout(Duration::from_secs(10), &mut pane.connected).await??;
-    }
-    Ok(pane)
 }
 
 /// Code access a share started by the agent gets. The model asks for it,
