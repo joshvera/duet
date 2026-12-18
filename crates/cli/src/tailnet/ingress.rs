@@ -352,3 +352,7 @@ mod tests {
         assert!(!owns(" inet 100.64.1.3 --> 100.64.1.2", LOCAL));
     }
 }
+
+// Entry points for the future listener.
+#[allow(dead_code)]
+pub(super) mod binding;
