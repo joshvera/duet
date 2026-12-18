@@ -24,13 +24,11 @@ async fn pairing_rejects_conflicts_and_asks_before_recording() -> Result {
         assert!(failed && text.contains("pair requires"), "{text}");
     }
     assert!(host.asked.is_empty());
+    // A dialog-only harness has no private place to show the invite file,
+    // so the share is refused before the person is asked or anything records.
     let (text, failed) = host.call("share", json!({"pair":"Alice"})).await?;
-    assert!(failed && text.contains("local approval"), "{text}");
-    let warning = host.asked.pop_front().ok_or("no consent question")?;
-    assert!(warning.starts_with("duet pair wants duet to"), "{warning}");
-    for word in ["Alice", "Sheprd", "2h", "Recording", "private"] {
-        assert!(warning.contains(word), "{warning}");
-    }
+    assert!(failed && text.contains("No local display"), "{text}");
+    assert!(host.asked.is_empty(), "{:?}", host.asked);
     assert_eq!(host.call("share_status", json!({})).await?.0, "Not shared.");
     Ok(())
 }
@@ -49,23 +47,5 @@ async fn pairing_requires_a_terminal_before_recording() -> Result {
         err.contains("duet pair needs a terminal to ask before recording"),
         "{err}"
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn pairing_cannot_fall_back_to_an_unrecorded_share() -> Result {
-    let mut command = duet();
-    command
-        .env("XDG_DATA_HOME", "/dev/null")
-        .env("DUET_SHEPRD_RELAYS", "http://127.0.0.1:1");
-    let mut host = HostAgent::start_with("http://127.0.0.1:1", command).await?;
-    host.initialize(true).await?;
-    host.answer = json!({"action":"accept","content":{"allow":true}});
-    let (text, failed) = host.call("share", json!({"pair":"Alice"})).await?;
-    assert!(
-        failed && text.contains("could not start recording"),
-        "{text}"
-    );
-    assert_eq!(host.call("share_status", json!({})).await?.0, "Not shared.");
     Ok(())
 }

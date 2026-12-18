@@ -136,7 +136,8 @@ pub(crate) async fn offer(
     match offered.try_recv() {
         Ok(true) => Ok(report(&package, &who, then, &summary)),
         Ok(false) => Err(
-            "Not handed off: check for invite credentials or a package over the relay limits."
+            "Not handed off: the relay or duet refused the package, as over \
+             the relay's limits or because it appears to contain an invite."
                 .into(),
         ),
         Err(_) => Err(
