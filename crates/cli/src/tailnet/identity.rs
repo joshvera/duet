@@ -21,8 +21,7 @@ pub(super) enum Invalid {
     Address,
 }
 
-#[derive(Debug, PartialEq)]
-pub(super) struct StableNodeId(String);
+pub(super) use duet_protocol::identity::StableNodeId;
 #[derive(Debug, PartialEq)]
 pub(super) struct LoginName(String);
 #[derive(Debug, PartialEq)]
@@ -117,7 +116,7 @@ fn profiles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeMap<u64, Prof
 struct Peer {
     #[serde(rename = "TailscaleIPs")]
     ips: Vec<IpAddr>,
-    #[serde(rename = "ID", deserialize_with = "stable_id")]
+    #[serde(rename = "ID")]
     id: StableNodeId,
     #[serde(rename = "DNSName")]
     name: String,
@@ -151,7 +150,7 @@ struct RawNode {
     expired: bool,
     #[serde(rename = "KeyExpiry", default, deserialize_with = "expiry::parse")]
     expiry: Option<std::time::SystemTime>,
-    #[serde(rename = "StableID", deserialize_with = "stable_id")]
+    #[serde(rename = "StableID")]
     id: StableNodeId,
     #[serde(rename = "Name")]
     name: String,
@@ -163,17 +162,6 @@ struct RawNode {
     tags: Vec<String>,
     #[serde(rename = "Addresses", default)]
     addresses: Vec<String>,
-}
-
-fn stable_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<StableNodeId, D::Error> {
-    let id = String::deserialize(d)?;
-    if !(2..=64).contains(&id.len())
-        || !id.starts_with('n')
-        || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
-        return Err(de::Error::custom("invalid stable ID"));
-    }
-    Ok(StableNodeId(id))
 }
 
 fn label(s: &str) -> bool {
@@ -435,7 +423,7 @@ mod tests {
         let node = lookup("100.64.1.2:1234", WHO)?;
         assert!(status.local.same_identity(&node));
         assert_ne!(status.local.display(), node.display());
-        assert_eq!(node.id, StableNodeId("nTestLaptopCNTRL".into()));
+        assert_eq!(node.id, "nTestLaptopCNTRL".parse().unwrap());
         assert_eq!(
             node.owner,
             Owner::User {

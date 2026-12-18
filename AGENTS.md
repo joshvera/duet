@@ -23,8 +23,8 @@ design changes.
 
 - Keep dependency direction from CLI to relay to protocol. `duet-protocol` holds
   wire types and access policy only: no I/O, no async runtime.
-- Access decisions live in one place (`duet_protocol::Mode::decide`). Never
-  re-implement the permission policy in the relay or CLI.
+- Keep action policy in `duet_protocol::Mode::decide` / `decide_as` and tailnet
+  admission in `duet_protocol::identity::admit_tailnet`. Gather facts in the CLI.
 - **File size limit: 1,000 lines**, tests included. Split by responsibility.
 - Keep `lib.rs` and `main.rs` for wiring; put logic in sibling modules.
 - Keep APIs narrow: private by default, `pub(crate)` where needed.
