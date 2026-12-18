@@ -18,6 +18,8 @@ pub(super) enum Error {
     Timeout,
     #[error("response too large")]
     Size,
+    #[error("expected a Unix socket owned by root or the current user")]
+    Socket,
     #[error("LocalAPI request failed")]
     Request,
     #[error("LocalAPI returned {0}")]
@@ -69,16 +71,21 @@ enum Query {
 
 pub(super) enum Transport {
     Unix(PathBuf),
+    Override(PathBuf),
     #[cfg(any(target_os = "macos", test))]
     Gui(u16, SecretString),
     Cli,
+}
+
+fn trusted_socket(is_socket: bool, owner: u32) -> bool {
+    is_socket && (owner == 0 || owner == rustix::process::getuid().as_raw())
 }
 
 impl Transport {
     pub(super) async fn discover() -> Self {
         use std::os::unix::fs::FileTypeExt;
         if let Some(path) = std::env::var_os("DUET_TAILSCALE_SOCKET") {
-            return Self::Unix(path.into());
+            return Self::Override(path.into());
         }
         const SOCKETS: &[&str] = &[
             #[cfg(target_os = "macos")]
@@ -103,6 +110,7 @@ impl Transport {
 
     pub(super) fn label(&self) -> &'static str {
         match self {
+            Self::Override(_) => "Unix socket via DUET_TAILSCALE_SOCKET",
             Self::Unix(_) => "Unix socket",
             #[cfg(any(target_os = "macos", test))]
             Self::Gui(..) => "macOS loopback",
@@ -134,6 +142,14 @@ impl Transport {
             .redirect(redirect::Policy::none())
             .timeout(DEADLINE);
         let (builder, host, token): (_, _, Option<&SecretString>) = match self {
+            Self::Override(path) => {
+                use std::os::unix::fs::{FileTypeExt, MetadataExt};
+                let meta = path.symlink_metadata().map_err(|_| Error::Socket)?;
+                if !trusted_socket(meta.file_type().is_socket(), meta.uid()) {
+                    return Err(Error::Socket);
+                }
+                (builder.unix_socket(path.clone()), HOST.to_owned(), None)
+            },
             Self::Unix(path) => (builder.unix_socket(path.clone()), HOST.to_owned(), None),
             #[cfg(any(target_os = "macos", test))]
             Self::Gui(port, secret) => (builder, format!("127.0.0.1:{port}"), Some(secret)),
@@ -206,6 +222,24 @@ mod tests {
             "http://local-tailscaled.sock/localapi/v0/status"
         );
         assert!(!request.headers().contains_key("authorization"));
+        Ok(())
+    }
+
+    #[test]
+    fn socket_owner_must_be_root_or_current_user() {
+        let uid = rustix::process::getuid().as_raw();
+        assert!(trusted_socket(true, 0));
+        assert!(trusted_socket(true, uid));
+        assert!(!trusted_socket(true, if uid == 1 { 2 } else { 1 }));
+        assert!(!trusted_socket(false, 0));
+    }
+
+    #[test]
+    fn override_reports_its_source_and_refuses_regular_files() -> anyhow::Result<()> {
+        let path = std::env::current_exe()?;
+        let transport = Transport::Override(path);
+        assert!(transport.request(Query::Status).is_err());
+        assert!(transport.label().contains("DUET_TAILSCALE_SOCKET"));
         Ok(())
     }
 

@@ -2252,7 +2252,11 @@ The JSON fixtures use anonymized, reduced examples based on published
 and the [whois response schema](https://github.com/tailscale/tailscale/blob/v1.106.6/tailcfg/tailcfg.go).
 The invalid cases are synthetic.
 
-- `DUET_TAILSCALE_SOCKET` pins a Unix socket. Otherwise try the
+- `DUET_TAILSCALE_SOCKET` pins a Unix socket and appears in doctor output.
+  Before each request, reject symlinks, non-sockets and owners other
+  than root or the current user. A same-user process can still supply
+  its own socket. This check alone cannot authenticate the daemon.
+  Without an override try the
   [daemon socket](https://github.com/tailscale/tailscale/blob/v1.106.6/paths/paths.go)
   and on macOS the GUI's
   [sameuserproof publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go).
