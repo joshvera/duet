@@ -557,12 +557,12 @@ async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyho
     Ok(())
 }
 
-async fn local_share() -> (Link, duet_relay::local::LocalGuest) {
+async fn local_share(mode: Mode) -> (Link, duet_relay::local::LocalGuest) {
     let duet_relay::local::Opened {
         session,
         from_guests,
     } = duet_relay::local::open(
-        Mode::Auto,
+        mode,
         Duration::from_secs(60),
         TermSize { cols: 80, rows: 24 },
         "claude",
@@ -570,7 +570,7 @@ async fn local_share() -> (Link, duet_relay::local::LocalGuest) {
     );
     let guest = session.guest();
     let link = test_link(
-        Mode::Auto,
+        mode,
         Conn::Local {
             session,
             from_guests,
@@ -583,7 +583,7 @@ async fn local_share() -> (Link, duet_relay::local::LocalGuest) {
 
 #[tokio::test]
 async fn handoff_refuses_a_mode_request_approved_after_the_offer() -> anyhow::Result<()> {
-    let (mut link, guest) = local_share().await;
+    let (mut link, guest) = local_share(Mode::Auto).await;
     let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![surface]);
     let sink = Sink::Inbox(Default::default());
@@ -627,7 +627,7 @@ async fn handoff_refuses_a_mode_request_approved_after_the_offer() -> anyhow::Re
 #[tokio::test]
 async fn handoff_take_queued_before_replacement_does_not_unlock_it() -> anyhow::Result<()> {
     use crate::handoff::Then;
-    let (mut link, _guest) = local_share().await;
+    let (mut link, _guest) = local_share(Mode::Auto).await;
     let (tx, mut rx) = mpsc::channel(8);
     let sink = Sink::Inbox(Default::default());
     let supervisor = Supervisor::default();
@@ -650,9 +650,11 @@ async fn handoff_take_queued_before_replacement_does_not_unlock_it() -> anyhow::
         link.on_relay(ack, &tx, &sink, &supervisor, &ledger).await?;
         assert!(reply.await?);
     }
-    assert!(rx.try_recv().is_err(), "previous take stopped the share");
-    link.on_event(Event::CycleMode, &tx, &sink, &supervisor)
+    tx.try_send(Event::CycleMode)?;
+    tx.try_send(Event::Stop)?;
+    link.serve(&mut rx, &tx, &sink, &supervisor, &ledger)
         .await?;
+    assert!(rx.is_empty(), "previous take stopped the share early");
     assert_eq!(link.rights.share_mode(), Mode::ReadOnly);
     assert_eq!(link.handoff.after, Some(Then::Stop));
     Ok(())
@@ -660,7 +662,7 @@ async fn handoff_take_queued_before_replacement_does_not_unlock_it() -> anyhow::
 
 #[tokio::test]
 async fn handoff_blocks_raises_until_withdrawn() -> anyhow::Result<()> {
-    let (mut link, guest) = local_share().await;
+    let (mut link, guest) = local_share(Mode::Auto).await;
     let (events, _rx) = mpsc::channel(8);
     let sink = Sink::Inbox(Default::default());
     let supervisor = Supervisor::default();
