@@ -34,7 +34,7 @@ pub(crate) async fn report(host: Option<Ipv4Addr>) {
         Ok(_) => println!("  whois failed (self identity mismatch)"),
         Err(err) => println!("  whois failed ({err})"),
     }
-    println!("  ingress {}", ingress::host(&status, &transport).await);
+    println!("  tailnet route: {}", ingress::host(&status, &transport).await);
     if let Some(ip) = host {
         println!(
             "  guest route to {ip} {}",
