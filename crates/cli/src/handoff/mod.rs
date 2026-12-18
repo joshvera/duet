@@ -135,9 +135,11 @@ pub(crate) async fn offer(
     guests::applied(events).await?;
     match offered.try_recv() {
         Ok(true) => Ok(report(&package, &who, then, &summary)),
-        Ok(false) => {
-            Err("Not handed off: the relay refused the package as over its limits.".into())
-        },
+        Ok(false) => Err(
+            "Not handed off: the relay or duet refused the package, as over \
+             the relay's limits or because it appears to contain an invite."
+                .into(),
+        ),
         Err(_) => Err(
             "Not handed off: the relay did not take the offer; it predates handoffs and needs \
              an update."

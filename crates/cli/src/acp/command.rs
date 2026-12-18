@@ -23,7 +23,7 @@ use crate::{
 pub(crate) const ERROR_CHARS: usize = 400;
 
 pub(crate) const DESCRIPTION: &str = "duet: the share's link and status; mode <mode>, guests, \
-     kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
+     invite <name>, revoke <invite>, kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
 
 /// Room messages `/duet room` shows.
 const ROOM_SHOWN: usize = 20;
@@ -84,7 +84,17 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             // asked the host agent for a rule): fenced, so a client that
             // renders Markdown shows them as written, never as links.
             .map(|list| fence(&rights::tools::describe_list(&list, &rights, Some(&ledger)))),
-        ("kick", [name]) => guests::kick(&events, name).await,
+        ("invite" | "revoke", [_, ..]) => {
+            host::invites::control(&events, verb == "invite", &rest.join(" "))
+                .await
+                .map(|mut reply| {
+                    if verb == "invite" {
+                        reply.push_str(" See /duet status for the private file.");
+                    }
+                    reply
+                })
+        },
+        ("kick", [name]) => guests::kick(&events, &rights, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
             .map(|()| "The share is closed to new guests.".into()),

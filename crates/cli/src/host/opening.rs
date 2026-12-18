@@ -44,6 +44,7 @@ pub(crate) struct Offer {
     /// At most this many guests ever join: the last one admitted closes
     /// the share in the same step (`HostMessage::Open`'s `admit`).
     pub(crate) admit: Option<u32>,
+    pub(crate) pair: Option<String>,
 }
 
 /// Open a session where guests can reach it. With `record`, a recording
@@ -106,6 +107,14 @@ pub(crate) async fn open(
         }),
         _ => Vec::new(),
     };
+    let rights = match &session.conn {
+        Conn::Local { hosted, .. } => hosted.rights(),
+        _ => Rights::new(mode),
+    };
+    let room = Room::new(rights.clone());
+    if session.review_link.is_some() || matches!(session.conn, Conn::Local { .. }) {
+        room.protect(secrecy::SecretString::from(session.join_link.clone()));
+    }
     Ok(Link {
         conn: session.conn,
         join_link: session.join_link,
@@ -115,11 +124,11 @@ pub(crate) async fn open(
         page: session.host_link.as_ref().map(|_| Page::new()),
         host_link: session.host_link,
         audit: AuditLog::default(),
-        rights: Rights::new(mode),
+        room,
+        rights,
         lists: VecDeque::new(),
         kicked: Kicked::default(),
         idle: None,
-        room: Room::default(),
         code,
         pair: None,
         pairing: None,
@@ -187,19 +196,17 @@ pub(super) async fn open_session(
             (relay, *host_page, key)
         },
         Via::Sheprd(_) if offer.reviewers => {
-            bail!(
-                "reviewer links need a duet relay for now: an end-to-end share has one secret, \
-                 and it lets a guest in"
-            )
+            bail!("reviewer links need a duet relay for now")
         },
         Via::Sheprd(endpoints) => {
             let relays = e2e::choose_relays(endpoints).await?;
+            let pair = offer.pair.clone();
             let opened = local_session(mode, ttl, size, label, view, offer, record);
-            let (hosted, invite) = e2e::host(opened.session.clone(), relays).await?;
+            let (hosted, invite) = e2e::host(opened.session.clone(), relays, mode, pair).await?;
             let conn = Conn::Local {
                 session: opened.session,
                 from_guests: opened.from_guests,
-                _hosted: hosted,
+                hosted,
             };
             return Ok(Session {
                 conn,

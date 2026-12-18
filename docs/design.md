@@ -27,22 +27,27 @@ while a human supervises and approves every move.
 ## Pairing
 
 `duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
-read-only Sheprd share for two hours. The CLI needs a terminal and asks
-for Enter before recording. MCP requires local consent before opening.
-Its approval pane shows the join link once ready and closes if startup
-fails, including a decline or timeout. NAME is an escaped display label.
+read-only Sheprd share for two hours with one reusable invite, `i1`.
+The CLI needs a terminal and asks for Enter before recording. MCP
+checks for local invite delivery before asking for recording consent.
+Declining consent or timing out leaves nothing shared. On success the
+approval pane shows the join link if present. A dialog-only harness
+shows the invite file path in a second question. NAME is an escaped
+display label.
 
-The first connection spends the one
-admission, even a viewer. Confirm with NAME out of band before approving
-auto locally for that guest until the share ends. Keys and critical input
-still ask. A disconnect requires a fresh share.
+On the invite's first join the local person can approve auto for all
+holders of that invite, including reconnects. Confirm the recipient out
+of band. Keys and critical input still ask. Other invites follow the
+share.
 
 Unlike recording consent, the auto question stays open without a deadline
 on the bar, approval pane and available harness dialogs. A local surface
 that becomes available or times out gets another chance. The host page
 never gets the question. A denial leaves the guest read-only, and revoke
-ends the share through the usual stop event. Leaving, kicking, changing
-mode or ending the share withdraws the question. See [pairing](pairing.md).
+ends the share through the usual stop event. On disconnect or a refused
+yes, the next join with the same invite gets a fresh question. A kick,
+revocation, successful mode change for the share or paired invite, or
+share end cancels pairing. See [pairing](pairing.md).
 
 ## Relay
 
@@ -1002,8 +1007,9 @@ Each MCP connection is a guest with its own identity:
   there. Closing would need Sheprd to take a withdraw on the guest
   connection for that connection's own waiting prompts (by command id,
   answered like a deny), or to deny them when it closes; duet would send
-  it on a kick and at the end of a share. duet checks for a kick before sending. A kicked guest can join again as a new guest through the link
-  until the share is locked, so kick then lock to keep someone out.
+  it on a kick and at the end of a share. duet checks for a kick before sending. On HTTP a kicked guest
+  can rejoin until the share is locked. On Sheprd a kick revokes the
+  whole invite, including sibling tunnels.
 
 ## Handoff
 
@@ -1239,7 +1245,7 @@ looser share cap) is asked of the person first, like every grant of
 for it. With nobody to ask, or a no, nothing changes. Lowering a cap
 asks nobody, and every change is noted on every surface. Caps are
 tokens and cost; the budgets of [Guest rights](#guest-rights) count
-prompts, characters, and requests a minute, and both apply. A guest that rejoins gets a new id and a new
+prompts, characters, and requests a minute, and both apply. On HTTP a guest that rejoins gets a new id and a new
 account: when one leaves at its cap, the note says so; lock the share to
 stop that.
 
@@ -1289,6 +1295,16 @@ and say "not allowed".
 
 ### Modes per guest
 
+On Sheprd, each connection still has its own guest id. The local session
+binds that id to an authenticated invite during initialization. A guest
+mode applies to every holder of that invite, including later connections.
+`Rights` clamps the current lease or share mode to the invite ceiling before
+`Mode::decide_as` and checks again before input delivery. An explicit grant
+above the ceiling fails. The ceiling survives reductions, lease expiry,
+bypass ending and disconnect. Pairing sets an Auto ceiling and starts
+read-only. Ordinary invites allow up to Bypass under the usual grant rules.
+A ceiling alone grants nothing.
+
 `share_guest_mode { guest?, mode, minutes? }` (`/duet guest-mode`):
 
 - With a guest (name or id, as `share_kick`), gives it `mode` for
@@ -1325,6 +1341,15 @@ rights, as it could always type in the share's mode; the visibility rule
 still holds.
 
 ### Budgets
+
+Sheprd counts host request and prompt budgets by invite. Siblings and
+reconnects share those counters and the separate transport rate limit.
+The host retains them for the share lifetime, including after a leave.
+Model usage and caps also follow the authenticated invite. A named
+Sheprd turn still identifies its connection, which the pending delivery
+maps to the invite account. Room mutes follow the same invite across
+connections. Room posting rates still use connection ids.
+The following connection-based budget behavior applies to the HTTP relay.
 
 `share_limits { max_prompts?, max_prompt_chars?, requests_per_minute? }`
 (`/duet limits`) sets the share's budget; each guest is counted apart, and
@@ -1398,6 +1423,20 @@ They see each input alone: rules are a tripwire, not a sandbox, and the
 visibility rule still holds for everything they let through.
 
 ### Who may give more
+
+Before opening a Sheprd share or asking for recording or invite approval,
+MCP checks that it can show the private invite file path locally. It
+prefers a private display (bar, approval pane or ACP dialog). Otherwise
+the harness must support form elicitation and the whole message must fit
+in four rows (60 columns each at fallback width). Without either route
+duet refuses. Issuing another invite still requires a local yes.
+
+Once the invite is live, the fallback dialog asks only whether the person
+saw the path. Declining or ignoring it leaves the invite active. Revoke
+explicitly to invalidate the link. Revocation needs no approval. Neither
+the link nor the path goes to the host page, MCP logs or tool replies.
+ACP users can read the latest private note with `/duet status` even after
+guest activity fills the ordinary note history.
 
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,
@@ -1523,9 +1562,8 @@ session, reviews each turn, and posts notes; it never types.
   guest. Both tokens are compared in constant time on every request. A
   relay that predates it answers without `review_path`, and the host stops
   rather than print a guest link as if it were a reviewer's. An end-to-end
-  share (`--via sheprd`) has one secret, which lets a guest in, so it
-  refuses reviewers for now: a second secret, dial key, and tunnel key
-  would do it.
+  share (`--via sheprd`) issues guest invites only. Reviewer admission
+  on that route is deferred.
 - **Policy.** `Mode::decide_as(Role::Reviewer, ..)` allows reads,
   `send_message`, and `Action::Review`, and denies input, mode requests,
   and taking a handoff (`Action::TakeHandoff`) in every mode; `Action::Review` is denied to plain guests. The relay
@@ -2119,25 +2157,49 @@ sequenceDiagram
     participant R as Sheprd relay
     participant G as Guest (duet join --mcp)
     H->>R: listen on route = SHA-256(fresh P-256 key), proven
-    H->>R: dial keys: only the one the link's secret makes
+    H->>R: dial keys for every live invite
     Note over H: link: relays, route, tunnel fingerprint, secret
     G->>R: dial route with the derived dial key
     R-->>H: incoming stream
     H-->>G: tunnel identity (X25519 + ML-KEM-768 public keys)
     Note over G: checks it against the link's fingerprint
     G->>H: Noise IK message 1 (ML-KEM ciphertext inside)
-    Note over H: accepts only the guest key the secret makes
+    Note over H: checks both keys belong to the same live invite
     H-->>G: Noise message 2
     G->>H: MCP JSON-RPC lines, encrypted
     H-->>G: answers from the session's own tools
 ```
 
 - **Per share, fresh:** a P-256 relay key (the route, the same on every
-  relay), X25519 and ML-KEM-768 tunnel keys, and a 32-byte secret.
+  relay), X25519 and ML-KEM-768 host tunnel keys.
+- **Per invite**, a fresh 32-byte secret. The original invite is `i1`
+  (handle `default`, or the pair name). Use `/duet invite NAME` or
+  `share_invite { name }` for another. The host assigns an id and keeps
+  the exact unique host handle for management. The escaped display label
+  and guest-supplied names never authenticate a connection. A share
+  issues at most 16 invites, counting revoked ones. Ids are reserved.
+  Masking is best effort. The host checks screen output, conversation
+  snapshots and recordings for issued tokens, including revoked ones.
+  It refuses matching host room posts and handoffs, including notes and
+  raw Git patches. The same eight-character threshold and chunk limits
+  apply as for reviewers. An agent running as the same OS user can read
+  the file and send the secret in base64, hex or reversed. Grant auto
+  only to trusted guests and revoke any invite that may have leaked.
+- **Revocation** with `/duet revoke NAME` or `share_revoke { invite }`
+  accepts the host handle or invite id. The host invalidates admission
+  under the session lock, removes all matching guests, cancels their
+  tunnels and withdraws pending duet approvals. Each listener replaces
+  its dial key list, including after reconnect. Issuance waits up to five
+  seconds for a listener to confirm the new key before showing the path.
+  On timeout the host revokes the invite and deletes its file. The revoke
+  reply reports local tunnel closure and relay acknowledgment separately.
+  While a relay catches up the host already refuses the handshake.
+  The host cannot recall data already delivered or prompts already
+  submitted to an external Sheprd chat.
 - **From the secret** (SHA-256 with a purpose label): the guest's relay
-  dial key and its static tunnel key. The host names that one dial key on
-  each relay, so anyone else hears `offline`; and it accepts the
-  handshake only from that tunnel key, so a relay that lets a stranger
+  dial key and its static tunnel key. The host names every live dial key on
+  each relay. Other dialers hear `offline`. The Noise handshake must
+  prove the matching static key for the same live invite, so a relay that lets a stranger
   through still gets nothing. The relay's word is never authorization.
 - **The link** is `duet+sheprd://join/<route>/<fingerprint>?relay=…#<secret>`.
   The tunnel identity (1,216 bytes) is not in it: the host sends it first
@@ -2148,12 +2210,11 @@ sequenceDiagram
   `conn::Conn` feeds it what it would send the `/host` WebSocket, so the
   host's mode check and approvals are unchanged. Each tunnel carries
   newline-delimited JSON-RPC (1 MiB per message, 8 requests in flight,
-  8 guests per relay), and ends when the share expires or stops. All
-  tunnels of a share together make at most 600 requests a minute, as a
-  relay allows an address: a tunnel has no address, and nothing tells one
-  link holder's tunnels from another's, so dialling again gives no fresh
-  allowance (one guest calling too fast slows the share's other guests,
-  as guests behind one address do on a relay). Each
+  8 guests per relay), and ends when the share expires or stops. One
+  invite can hold four concurrent tunnels across all relays, counting
+  handshakes from the moment the host recognizes the dial key. All
+  tunnels of one invite share a bucket of 600 requests, refilling at
+  600 per minute. A different invite has its own bucket. Each
   tunnel is one guest, as one `Mcp-Session-Id` is on the relay: it joins
   on `initialize` (refused once the share is locked), every call checks
   it was not kicked, and closing the tunnel leaves.

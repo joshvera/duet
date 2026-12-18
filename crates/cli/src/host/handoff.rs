@@ -34,6 +34,31 @@ pub(crate) struct State {
 }
 
 impl Link {
+    fn contains_invite(&self, package: &Package) -> bool {
+        let unsafe_text = |text: &str| self.mask_text(text.to_owned()) != text;
+        unsafe_text(&package.from)
+            || unsafe_text(&package.note)
+            || unsafe_text(&package.conversation)
+            || package.git.as_ref().is_some_and(|git| {
+                // Inspect the wire fields directly. Rendering can encode
+                // patch lines or normalize text before the check.
+                unsafe_text(&git.committed)
+                    || unsafe_text(&git.uncommitted)
+                    || unsafe_text(&git.head)
+                    || git.branch.as_deref().is_some_and(unsafe_text)
+                    || git.pushed.as_deref().is_some_and(unsafe_text)
+                    || git
+                        .base
+                        .as_ref()
+                        .is_some_and(|base| unsafe_text(&base.name) || unsafe_text(&base.commit))
+                    || git
+                        .commits
+                        .iter()
+                        .any(|commit| unsafe_text(&commit.sha) || unsafe_text(&commit.subject))
+                    || git.withheld.iter().any(|path| unsafe_text(path))
+            })
+    }
+
     pub(super) async fn on_handoff(&mut self, ask: Ask) -> anyhow::Result<()> {
         match ask {
             Ask::Snapshot(reply) => {
@@ -45,6 +70,11 @@ impl Link {
                 then,
                 kept,
             } => {
+                // Reject the whole package. Editing a patch would corrupt it.
+                if self.contains_invite(&package) {
+                    let _ = kept.send(false);
+                    return Ok(());
+                }
                 self.handoff.after = Some(then);
                 self.handoff.offered = Some(kept);
                 self.conn

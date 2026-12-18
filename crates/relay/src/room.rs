@@ -183,6 +183,13 @@ pub(crate) fn post(session: &SharedSession, guest: &Guest, text: &str) -> Value 
                 .into(),
         );
     }
+    if guard
+        .guests
+        .invite(&guest.id)
+        .is_some_and(|invite| invite.muted())
+    {
+        return error(PostError::Muted.to_string());
+    }
     let guard = &mut *guard;
     guard.room.keep_only(|id| guard.guests.contains(id));
     let message = match guard
@@ -234,7 +241,8 @@ pub(crate) fn read(session: &SharedSession, guest: &Guest, since: Option<u64>) -
         .map_or_else(|| since.unwrap_or(room.last_id()), |message| message.id);
     let header = json!({
         "open": room.open,
-        "you_are_muted": room.is_muted(&guest.id),
+        "you_are_muted": room.is_muted(&guest.id)
+            || guard.guests.invite(&guest.id).is_some_and(|invite| invite.muted()),
         "next_since": next_since,
         "more": more,
         "seq": guard.changes.seq(),

@@ -50,7 +50,7 @@ pub(crate) async fn dial(invite: &Invite) -> anyhow::Result<Dialed> {
 
 async fn attempt(endpoint: &Endpoint, invite: &Invite) -> anyhow::Result<Dialed> {
     let connection = client::reach(endpoint).await?;
-    let dial_key = keys::dial_key(&invite.secret);
+    let dial_key = keys::dial_key(&invite.secret.bytes()?);
     let (send, recv) = match client::dial(&connection, invite.route, &dial_key).await {
         Ok(halves) => halves,
         Err(RelayError::Refused(Status::Offline)) => {
@@ -64,7 +64,7 @@ async fn attempt(endpoint: &Endpoint, invite: &Invite) -> anyhow::Result<Dialed>
     if identity.fingerprint() != invite.fingerprint {
         bail!("the host's identity is not the one the link names; not connecting");
     }
-    let guest = keys::guest_keys(&invite.secret);
+    let guest = keys::guest_keys(&invite.secret.bytes()?);
     let (initiator, first) = Initiator::session(&guest, &identity, invite.route.as_bytes())?;
     let tunnel = stream::connect(io, initiator, &first, identity.x25519())
         .await
@@ -79,7 +79,7 @@ async fn attempt(endpoint: &Endpoint, invite: &Invite) -> anyhow::Result<Dialed>
 }
 
 /// One frame, reading no further than it.
-async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
+pub(super) async fn read_frame<S: AsyncRead + Unpin>(stream: &mut S) -> anyhow::Result<Vec<u8>> {
     let mut decoder = Decoder::default();
     loop {
         if let Some(frame) = decoder.next_frame() {

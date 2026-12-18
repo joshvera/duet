@@ -153,7 +153,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Share a recorded terminal via Sheprd for two hours, with one unverified connection.
+    /// Share a recorded terminal via Sheprd for two hours, with one reusable invite capped at auto.
     Pair(pair::Args),
     /// Run an agent in a shared terminal and print a join link for it.
     Share {

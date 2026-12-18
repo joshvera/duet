@@ -1,25 +1,35 @@
 //! The host side: listen on Sheprd relays with a fresh key per share, let
-//! only the share's dial key through, and serve each guest that completes
+//! only live invite dial keys through, and serve each guest that completes
 //! the end-to-end handshake the session's MCP tools.
 
 use std::{sync::Arc, time::Duration};
 
-use anyhow::bail;
+use crate::rights::Rights;
+use anyhow::{Context, bail};
+use duet_protocol::{
+    Mode,
+    identity::{Ceiling, InviteId},
+};
 use duet_relay::local::LocalSession;
 use p256::ecdsa::SigningKey;
 use sheprd_relay::{
     RouteId,
     client::{self, Listener, Pending},
-    wire::Key,
 };
 use sheprd_tunnel::{Keys, Responder, frame, stream};
-use tokio::{io::AsyncWriteExt, sync::mpsc, task::JoinSet, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, watch},
+    task::JoinSet,
+    time::timeout,
+};
 use tracing::debug;
 
 use super::{
     AbortOnDrop,
-    keys::{dial_key, guest_keys, relay_key},
-    link::{Invite, Secret},
+    invites::{Registry, dial_keys},
+    keys::relay_key,
+    link::Invite,
     relays::Relay,
     serve,
 };
@@ -33,6 +43,9 @@ const FIRST_LISTEN: Duration = Duration::from_secs(20);
 const MAX_GUESTS: usize = 8;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
+// None is disconnected. A listening relay can have no live keys.
+type Published = Option<Vec<sheprd_relay::wire::Key>>;
+
 /// What every listener of one share holds.
 struct Share {
     route_key: SigningKey,
@@ -41,16 +54,114 @@ struct Share {
     /// The host's tunnel identity, framed: sent first on every session so
     /// the guest can check it against the link's fingerprint.
     hello: Vec<u8>,
-    /// The only tunnel key accepted: the one the link's secret makes.
-    guest: [u8; 32],
-    dial: Key,
+    registry: Registry,
     session: LocalSession,
 }
 
 /// Listening for a share's guests. Dropping it stops listening and ends
 /// every guest's tunnel.
 pub(crate) struct Hosted {
-    _listeners: JoinSet<()>,
+    listeners: JoinSet<()>,
+    published: Vec<watch::Receiver<Published>>,
+    pub(crate) approval: Arc<tokio::sync::Semaphore>,
+    pub(crate) files: std::collections::HashMap<InviteId, crate::invite::OwnerFile>,
+    share: Arc<Share>,
+}
+
+impl Hosted {
+    #[cfg(test)]
+    pub(crate) fn add_listener(&mut self, state: watch::Receiver<Published>) {
+        self.published.push(state);
+    }
+
+    /// Issuance waits for one acknowledgment, including across reconnects.
+    /// Revocation drains every connected listener. Other invites may change
+    /// in the meantime, so compare only the affected key.
+    pub(crate) fn publication(&self, id: InviteId) -> impl Future<Output = bool> + Send + 'static {
+        let record = self
+            .share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.invite.id == id)
+            .cloned();
+        let issuing = record.as_ref().is_some_and(|r| r.invite.live());
+        let listeners = self.published.clone();
+        async move {
+            let Some(record) = record else { return false };
+            // In-process test hosts have no relay listeners.
+            if listeners.is_empty() {
+                return true;
+            }
+            let key = record.dial;
+            let pending = listeners.into_iter().map(|mut rx| {
+                Box::pin(async move {
+                    rx.wait_for(|state| {
+                        state
+                            .as_ref()
+                            .is_some_and(|keys| keys.contains(&key) == issuing)
+                    })
+                    .await
+                    .map(|_| ())
+                })
+            });
+            timeout(Duration::from_secs(5), async {
+                if issuing {
+                    futures_util::future::select_ok(pending).await.is_ok() && record.invite.live()
+                } else {
+                    futures_util::future::join_all(pending)
+                        .await
+                        .iter()
+                        .all(Result::is_ok)
+                }
+            })
+            .await
+            .unwrap_or(false)
+        }
+    }
+
+    pub(crate) fn rights(&self) -> Rights {
+        self.share.registry.rights.clone()
+    }
+
+    pub(crate) fn issue(&self, handle: String) -> anyhow::Result<(InviteId, Invite)> {
+        self.share.registry.issue(handle, Ceiling(Mode::Bypass))
+    }
+
+    pub(crate) fn revoke(&self, query: &str) -> anyhow::Result<InviteId> {
+        self.share.registry.revoke(query)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn first(&self) -> Option<duet_relay::local::LocalInvite> {
+        self.share
+            .registry
+            .records
+            .borrow()
+            .first()
+            .map(|r| r.invite.clone())
+    }
+
+    pub(crate) fn by_identity(&self, identity: &str) -> Option<duet_relay::local::LocalInvite> {
+        self.share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.invite.id.to_string() == identity)
+            .map(|r| r.invite.clone())
+    }
+
+    pub(crate) fn label(&self, id: InviteId) -> Option<String> {
+        self.share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.invite.id == id)
+            .map(|r| r.display.clone())
+    }
 }
 
 /// Listen for `session`'s guests on `relays`; returns once at least one
@@ -58,24 +169,20 @@ pub(crate) struct Hosted {
 pub(crate) async fn host(
     session: LocalSession,
     relays: Vec<Relay>,
+    mode: Mode,
+    pair: Option<String>,
 ) -> anyhow::Result<(Hosted, Invite)> {
-    let secret = Secret::random()?;
-    let route_key = relay_key()?;
-    let keys = Keys::generate()?;
-    let identity = keys.identity();
-    let share = Arc::new(Share {
-        route: client::route(&route_key),
-        route_key,
-        hello: frame::encode(&identity.to_bytes())?,
-        guest: guest_keys(&secret).identity().x25519(),
-        dial: client::public(&dial_key(&secret)),
-        keys,
-        session,
-    });
+    let (mut hosted, invite) = prepare(session, &relays, mode, pair)?;
     let (ready_tx, mut ready) = mpsc::channel(relays.len().max(1));
-    let mut listeners = JoinSet::new();
     for relay in &relays {
-        listeners.spawn(listen(relay.clone(), Arc::clone(&share), ready_tx.clone()));
+        let (published, rx) = watch::channel(None);
+        hosted.published.push(rx);
+        hosted.listeners.spawn(listen(
+            relay.clone(),
+            Arc::clone(&hosted.share),
+            ready_tx.clone(),
+            published,
+        ));
     }
     drop(ready_tx);
     let mut errors = Vec::new();
@@ -101,15 +208,46 @@ pub(crate) async fn host(
             errors.join("; ")
         );
     }
-    let invite = Invite {
-        relays: relays.into_iter().map(|relay| relay.endpoint).collect(),
-        route: share.route,
-        fingerprint: identity.fingerprint(),
-        secret,
+    Ok((hosted, invite))
+}
+
+pub(crate) fn prepare(
+    session: LocalSession,
+    relays: &[Relay],
+    mode: Mode,
+    pair: Option<String>,
+) -> anyhow::Result<(Hosted, Invite)> {
+    let route_key = relay_key()?;
+    let keys = Keys::generate()?;
+    let identity = keys.identity();
+    let registry = Registry::new(
+        session.clone(),
+        mode,
+        relays.iter().map(|r| r.endpoint.clone()).collect(),
+        client::route(&route_key),
+        identity.fingerprint(),
+    );
+    let limit = if pair.is_some() {
+        Mode::Auto
+    } else {
+        Mode::Bypass
     };
+    let (_, invite) = registry.issue(pair.unwrap_or_else(|| "default".into()), Ceiling(limit))?;
+    let share = Arc::new(Share {
+        route: client::route(&route_key),
+        route_key,
+        hello: frame::encode(&identity.to_bytes())?,
+        registry,
+        keys,
+        session,
+    });
     Ok((
         Hosted {
-            _listeners: listeners,
+            listeners: JoinSet::new(),
+            published: Vec::new(),
+            approval: Arc::new(tokio::sync::Semaphore::new(1)),
+            files: Default::default(),
+            share,
         },
         invite,
     ))
@@ -117,11 +255,17 @@ pub(crate) async fn host(
 
 /// Keep listening on `relay` while the share lives, reconnecting with
 /// backoff. The first attempt's outcome goes to `ready`.
-async fn listen(relay: Relay, share: Arc<Share>, ready: mpsc::Sender<Result<(), String>>) {
+async fn listen(
+    relay: Relay,
+    share: Arc<Share>,
+    ready: mpsc::Sender<Result<(), String>>,
+    published: watch::Sender<Published>,
+) {
     let mut ready = Some(ready);
     let mut backoff = Duration::from_secs(1);
     while !share.session.is_expired() {
-        let result = listen_once(&relay, &share, &mut ready).await;
+        let result = listen_once(&relay, &share, &mut ready, &published).await;
+        published.send_replace(None);
         if let Some(ready) = ready.take() {
             let reason = result.err().map_or_else(
                 || "the relay dropped the listener".to_owned(),
@@ -140,26 +284,40 @@ async fn listen_once(
     relay: &Relay,
     share: &Arc<Share>,
     ready: &mut Option<mpsc::Sender<Result<(), String>>>,
+    published: &watch::Sender<Published>,
 ) -> anyhow::Result<()> {
     relay.check_address().await?;
     let connection = client::reach_pinned(&relay.endpoint, relay.pin).await?;
     let mut listener = Listener::listen(connection, &share.route_key, b"").await?;
-    listener.set_dial_keys(vec![share.dial]).await?;
+    let mut records = share.registry.records.subscribe();
+    let keys = dial_keys(&mut records);
+    timeout(HANDSHAKE, listener.set_dial_keys(keys.clone())).await??;
+    published.send_replace(Some(keys));
     if let Some(ready) = ready.take() {
         let _ = ready.send(Ok(())).await;
     }
     debug!(relay = %relay.endpoint, "listening");
     let mut guests = JoinSet::new();
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_GUESTS));
     loop {
         tokio::select! {
+            changed = records.changed() => {
+                changed?;
+                let keys = dial_keys(&mut records);
+                timeout(HANDSHAKE,listener.set_dial_keys(keys.clone())).await??;
+                published.send_replace(Some(keys));
+            },
             pending = listener.next_stream() => {
                 let pending = pending?;
-                if guests.len() >= MAX_GUESTS {
+                // Bound pending headers separately from admitted sessions.
+                // A rejected fifth dial never takes a serving slot.
+                if guests.len() >= MAX_GUESTS * 2 {
                     continue;
                 }
                 let share = Arc::clone(share);
+                let slots = Arc::clone(&slots);
                 guests.spawn(async move {
-                    if let Err(error) = guest(pending, &share).await {
+                    if let Err(error) = guest(pending, &share, &slots).await {
                         debug!("guest session ended: {error:#}");
                     }
                 });
@@ -172,20 +330,62 @@ async fn listen_once(
 
 /// One dial: send the host's identity, run the handshake as the
 /// responder, accept only the link's guest key, then serve MCP.
-async fn guest(pending: Pending, share: &Share) -> anyhow::Result<()> {
-    let tunnel = timeout(HANDSHAKE, async {
-        let incoming = pending.incoming().await?;
-        let mut io = tokio::io::join(incoming.recv, incoming.send);
+async fn guest(
+    pending: Pending,
+    share: &Share,
+    slots: &tokio::sync::Semaphore,
+) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE;
+    let incoming = tokio::time::timeout_at(deadline, pending.incoming()).await??;
+    accept(
+        tokio::io::join(incoming.recv, incoming.send),
+        incoming.key,
+        share,
+        slots,
+        deadline,
+    )
+    .await
+}
+
+async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
+    mut io: S,
+    dial: sheprd_relay::wire::Key,
+    share: &Share,
+    slots: &tokio::sync::Semaphore,
+    deadline: tokio::time::Instant,
+) -> anyhow::Result<()> {
+    let (tunnel, invite, _invite_slot, _relay_slot) = tokio::time::timeout_at(deadline, async {
+        let record = share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.accepts_dial(&dial))
+            .cloned()
+            .context("unknown invite")?;
+
+        let invite_slot = record.slots.clone().try_acquire_owned().context("invite full")?;
+        let relay_slot = slots.try_acquire().context("relay full")?;
         io.write_all(&share.hello).await?;
         io.flush().await?;
         let responder = Responder::session(&share.keys, share.route.as_bytes())?;
-        let tunnel =
-            stream::accept(io, &share.keys, responder, |remote| *remote == share.guest).await?;
-        anyhow::Ok(tunnel)
+        let tunnel = tokio::select! {
+            biased;
+            () = record.invite.cancelled() => bail!("invite revoked"),
+            accepted = stream::accept(io,&share.keys,responder,|remote|record.accepts(&dial,remote)) => accepted?,
+        };
+        anyhow::Ok((tunnel, record.invite, invite_slot, relay_slot))
     })
     .await??;
     let _pump = AbortOnDrop(tunnel.task);
     debug!("a guest joined over the end-to-end tunnel");
-    serve::serve(tunnel.io, share.session.clone()).await;
+    tokio::select! {
+        biased;
+        () = invite.cancelled() => {},
+        () = serve::connection(tunnel.io, share.session.clone(),share.session.invited(invite.clone())) => {},
+    }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

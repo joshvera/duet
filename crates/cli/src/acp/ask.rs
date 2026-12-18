@@ -87,6 +87,16 @@ impl Surface for ClientDialog {
         self.proxy.note(text);
     }
 
+    fn can_notify_privately(&self) -> bool {
+        true
+    }
+
+    fn private_note(&self, text: &str) -> bool {
+        // Read by the local /duet status command, outside the agent feed.
+        self.proxy.private_note(text);
+        true
+    }
+
     fn ask(&self, asked: &Asked) -> BoxFuture<'static, Answer> {
         let (proxy, timeout, human_delay) = (self.proxy.clone(), self.timeout, self.human_delay);
         // The session the guest request is bound to (see `Target`); the

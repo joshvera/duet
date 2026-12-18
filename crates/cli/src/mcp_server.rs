@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
-    Route, Transport, approve,
+    Route, Transport,
     audit::AuditLog,
     catalog::{self, DuetCommand, MAX_TTL_MINUTES},
     channel,
@@ -36,6 +36,7 @@ use crate::{
     usage::{self, Ledger},
 };
 
+mod display;
 mod joined;
 mod reply;
 
@@ -64,7 +65,7 @@ struct Active {
     /// Whether guests may read the repository's code.
     code: CodeAccess,
     ttl: Duration,
-    link: String,
+    link: Option<String>,
     /// The person's name, for whose session the paste block says it is.
     host_name: Option<String>,
     /// The recording file, when recording.
@@ -494,6 +495,20 @@ async fn call(
                 Err(message) => error_result(message),
             }
         },
+        "share_invite" | "share_revoke" => {
+            let Some(share) = active.as_ref() else {
+                return error_result("Not shared.".into());
+            };
+            let issue = name == "share_invite";
+            let field = if issue { "name" } else { "invite" };
+            let Some(query) = params["arguments"][field].as_str() else {
+                return error_result(format!("Missing {field}."));
+            };
+            match host::invites::control(&share.events, issue, query).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_kick" => {
             let Some(share) = active.as_ref() else {
                 return ok("Not shared.".into());
@@ -501,7 +516,7 @@ async fn call(
             let Some(query) = params["arguments"]["guest"].as_str() else {
                 return error_result("Say which guest: a name or an id from share_guests.".into());
             };
-            match guests::kick(&share.events, query).await {
+            match guests::kick(&share.events, &share.rights, query).await {
                 Ok(text) => ok(text),
                 Err(message) => error_result(message),
             }
@@ -678,21 +693,20 @@ async fn create(
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane = match source.takes_input {
+    let person_pane = match source.takes_input || matches!(via, host::Via::Sheprd(_)) {
         true => source::person_pane(harness::detect().as_ref()).await,
         false => None,
     };
     let pane = person_pane.is_some();
-    let mut starting = None;
-    if let Some(pair) = &pair {
-        if let Some(found) = &person_pane {
-            let pane = approval_pane(found, None, &events_tx).await?;
-            surfaces.push(pane.surface.clone());
-            starting = Some(pane);
-        }
-        pair.consent(&source.label, &Supervisor::new(surfaces.clone()))
-            .await?;
-    }
+    let mut starting = display::prepare(
+        &via,
+        pair.as_ref(),
+        &source.label,
+        person_pane.as_ref(),
+        &mut surfaces,
+        &events_tx,
+    )
+    .await?;
     let offer = match &pair {
         Some(pair) => pair.offer(code),
         None => host::Offer {
@@ -724,24 +738,27 @@ async fn create(
         None => None,
     };
     let host_name = crate::person::name().await;
-    let guest_block_file = match &review_link {
-        Some(_) => Some(invite::OwnerFile::guest_block(&invite::banner(
+    // Other invite holders can see this conversation. Never publish the
+    // first credential (which may have the pairing grant) into it.
+    let mut guest_block_file = if review_link.is_some() || matches!(via, host::Via::Sheprd(_)) {
+        Some(invite::OwnerFile::guest_block(&invite::banner(
             &source.label,
             mode,
             ttl,
             &join_link,
             host_name.as_deref(),
-        ))?),
-        None => None,
+        ))?)
+    } else {
+        None
     };
     let audit = link.audit.clone();
     let rights = link.rights.clone();
     let room = link.room.clone();
 
-    if pair.is_none()
+    if starting.is_none()
         && let Some(found) = &person_pane
     {
-        let pane = approval_pane(found, Some(&join_link), &events_tx).await?;
+        let pane = display::approval_pane(found, Some(&join_link), &events_tx).await?;
         surfaces.push(pane.surface.clone());
         starting = Some(pane);
     }
@@ -749,16 +766,25 @@ async fn create(
         pane.started(&join_link);
     }
     link.pair = pair;
-    source.start_feed(events_tx.clone());
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
+    let delivery = link.first_file(&supervisor, &mut guest_block_file)?;
+    source.start_feed(events_tx.clone());
     let closer = link.closer();
-    let task = tokio::spawn(link.run(
+    let mut task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
         source.sink.clone(),
         supervisor.clone(),
         ledger.clone(),
     ));
+    // A receipt can outlast a short share. Serve guests in the meantime.
+    tokio::select! {
+        biased;
+        _ = &mut task => {
+            anyhow::bail!("Share ended during invite delivery.");
+        },
+        () = delivery => {},
+    }
     Ok(Active {
         host_name,
         label: source.label.clone(),
@@ -769,7 +795,7 @@ async fn create(
         posts: String::new(),
         code,
         ttl,
-        link: join_link,
+        link: (!matches!(via, host::Via::Sheprd(_))).then_some(join_link),
         recording,
         review_link,
         reviews,
@@ -784,27 +810,6 @@ async fn create(
         closer,
         task,
     })
-}
-
-async fn approval_pane(
-    found: &crate::pane::Found,
-    link: Option<&str>,
-    events: &mpsc::Sender<Event>,
-) -> anyhow::Result<approve::StartingPane> {
-    let socket = approve::private_socket_path()?;
-    let mut pane = approve::StartingPane::bind(socket.clone(), link, events.clone())?;
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let approver = [
-        exe,
-        "approve".into(),
-        "--socket".into(),
-        socket.to_string_lossy().into_owned(),
-    ];
-    found.pane.split_below(&approver).await?;
-    if link.is_none() {
-        tokio::time::timeout(Duration::from_secs(10), &mut pane.connected).await??;
-    }
-    Ok(pane)
 }
 
 /// Code access a share started by the agent gets. The model asks for it,

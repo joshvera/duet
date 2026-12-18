@@ -184,18 +184,30 @@ pub(crate) fn find<'a>(guests: &'a [GuestStatus], query: &str) -> Result<&'a Gue
 }
 
 /// End one guest's access; the share and the other guests go on.
-pub(crate) async fn kick(events: &mpsc::Sender<Event>, query: &str) -> Result<String, String> {
+pub(crate) async fn kick(
+    events: &mpsc::Sender<Event>,
+    rights: &crate::rights::Rights,
+    query: &str,
+) -> Result<String, String> {
     let guests = list(events).await?;
     let guest = find(&guests, query)?;
+    let invite = rights.invite(&guest.id);
+    if invite.is_none() && rights.identity(&guest.id).is_none() {
+        return Err("Guest disconnected before removal.".into());
+    }
     events
         .send(Event::Kick(guest.id.clone()))
         .await
         .map_err(|_| "The share ended.".to_owned())?;
     applied(events).await?;
-    Ok(format!(
-        "Removed {} ({}). The link still lets new guests in; call share_lock to close it.",
-        guest.name, guest.id
-    ))
+    let detail = match invite {
+        Some(invite) if invite.live() => {
+            return Err("The invite is still live. Use share_revoke.".into());
+        },
+        Some(_) => "Revoked the Sheprd invite for all holders.",
+        None => "The link still lets new guests in until share_lock.",
+    };
+    Ok(format!("Removed {} ({}). {detail}", guest.name, guest.id))
 }
 
 /// Close the share to new guests, or open it again, once the relay has.
@@ -264,6 +276,22 @@ mod tests {
         assert_eq!(sheprd_name(Some(&alex)), "Alex (g2)");
         assert!(sheprd_chat_protocol::Guest::new(sheprd_name(Some(&alex)), "duet").is_valid());
         assert_eq!(sheprd_name(None), "guest");
+    }
+
+    #[tokio::test]
+    async fn http_kick_only_explains_link_reuse() -> Result<(), String> {
+        let (events, mut rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                if let Event::ListGuests(reply) = event {
+                    let _ = reply.send(vec![status("g1", "Alex")]);
+                }
+            }
+        });
+        let result = kick(&events, &crate::rights::Rights::default(), "Alex").await?;
+        assert!(result.contains("share_lock"));
+        assert!(!result.contains("Sheprd"));
+        Ok(())
     }
 
     #[test]

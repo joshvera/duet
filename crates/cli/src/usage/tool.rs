@@ -23,7 +23,12 @@ pub(crate) async fn set_cap(
     let guest = match arguments["guest"].as_str() {
         Some(query) => {
             let list = guests::list(share.events).await?;
-            Some(guests::find(&list, query)?.clone())
+            let mut guest = guests::find(&list, query)?.clone();
+            guest.id = share
+                .rights
+                .identity(&guest.id)
+                .ok_or("Guest disconnected.")?;
+            Some(guest)
         },
         None => None,
     };

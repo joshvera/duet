@@ -1,4 +1,4 @@
-//! The actual pair preset, host link and two competing Sheprd tunnels.
+//! The actual pair preset, host link and two sibling Sheprd tunnels.
 use super::*;
 use crate::{
     Cli, Command,
@@ -36,6 +36,24 @@ async fn info(io: &mut BufReader<DuplexStream>) -> anyhow::Result<Value> {
     )?)
 }
 
+#[test]
+fn pair_selects_one_named_invite_without_an_admission_limit() -> anyhow::Result<()> {
+    let Command::Pair(args) =
+        Cli::try_parse_from(["duet", "pair", "Alice", "--", "codex"])?.command
+    else {
+        anyhow::bail!("expected pair");
+    };
+    let args = args.share()?;
+    assert!(matches!(&args.via, hosting::Via::Sheprd(_)));
+    assert_eq!(args.ttl, Duration::from_secs(7200));
+    assert_eq!(args.mode, Mode::ReadOnly);
+    assert_eq!(args.offer.code, duet_protocol::code::CodeAccess::Ask);
+    assert_eq!(args.offer.admit, None);
+    assert!(args.record && !args.offer.reviewers);
+    assert_eq!(args.offer.pair.as_deref(), Some("Alice"));
+    Ok(())
+}
+
 async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     let endpoint = relay().await?;
     let Command::Pair(args) = Cli::try_parse_from([
@@ -49,15 +67,9 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     ])?
     .command
     else {
-        anyhow::bail!("expected pair");
+        anyhow::bail!("expected pair")
     };
     let args = args.share()?;
-    assert!(matches!(&args.via, hosting::Via::Sheprd(_)));
-    assert_eq!(args.ttl, Duration::from_secs(7200));
-    assert_eq!(args.mode, Mode::ReadOnly);
-    assert_eq!(args.offer.code, duet_protocol::code::CodeAccess::Ask);
-    assert_eq!(args.offer.admit, Some(1));
-    assert!(args.record && !args.offer.reviewers);
     let dir = crate::approve::private_dir()?;
     let mut link = hosting::open(
         &args.via,
@@ -94,11 +106,8 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     const INIT: &str =
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"test"}}}"#;
     let (one, two) = tokio::try_join!(rpc(&mut first, INIT), rpc(&mut second, INIT))?;
-    let mut guest = match (one.get("result"), two.get("result")) {
-        (Some(_), None) if two.get("error").is_some() => first,
-        (None, Some(_)) if one.get("error").is_some() => second,
-        _ => anyhow::bail!("expected exactly one admission"),
-    };
+    assert!(one.get("result").is_some() && two.get("result").is_some());
+    let mut guest = first;
     let before = info(&mut guest).await?;
     assert_eq!(before["mode"], "read-only");
     assert_eq!(before["recorded"], true);
@@ -109,7 +118,7 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     {
         let q = questions.recv().await.context("missing grant")?;
         assert!(
-            q.text.contains("first connection, unverified")
+            q.text.contains("all holders")
                 && q.text.contains("Confirm with Alice out of band")
                 && q.text.contains("auto"),
             "{}",
@@ -157,7 +166,11 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
             assert_eq!(reply["result"]["isError"], true);
         }
     }
-    drop((guest, a.keep, b.keep));
+    assert_eq!(
+        info(&mut second).await?["mode"],
+        if accepted { "auto" } else { "read-only" }
+    );
+    drop((guest, second, a.keep, b.keep));
     while !notes
         .recv()
         .await
@@ -166,12 +179,13 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
         .contains(" left")
     {}
     let third = dial(&invite).await?;
-    assert!(
-        rpc(&mut BufReader::new(third.io), INIT)
-            .await?
-            .get("error")
-            .is_some()
+    let mut rejoined = BufReader::new(third.io);
+    assert!(rpc(&mut rejoined, INIT).await?.get("result").is_some());
+    assert_eq!(
+        info(&mut rejoined).await?["mode"],
+        if accepted { "auto" } else { "read-only" }
     );
+    assert!(questions.try_recv().is_err());
     tx.send(Event::Stop).await?;
     task.await??;
     std::fs::remove_dir_all(dir)?;

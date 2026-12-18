@@ -51,6 +51,8 @@ pub(crate) fn instructions(command: DuetCommand) -> String {
         "guest-mode <name> <mode> [minutes]",
         "limits",
         "rules",
+        "invite <name>",
+        "revoke <invite>",
         "kick <name>",
         "cap <name> <limit>",
         "reviews",
@@ -124,7 +126,7 @@ fn share_tools() -> Value {
                 "properties": {
                     "pair": {
                         "type": "string",
-                        "description": "Name to confirm out of band. Ask locally before recording. Sheprd, 120 minutes, one unverified connection, read-only until local approval for auto. Keys still ask.",
+                        "description": "Name to confirm out of band. Ask locally before recording. Sheprd, 120 minutes, one reusable invite, read-only until local approval for auto. Keys still ask.",
                     },
                     "mode": {
                         "type": "string",
@@ -209,9 +211,19 @@ fn share_tools() -> Value {
             "annotations": { "readOnlyHint": true },
         },
         {
+            "name": "share_invite",
+            "description": "Issue a separate reusable Sheprd link after local approval. Duet tells the person locally where to open the private file.",
+            "inputSchema": {"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},
+        },
+        {
+            "name": "share_revoke",
+            "description": "Revoke a Sheprd invite by host handle or invite id (i1 for the original). Closes all its tunnels.",
+            "inputSchema": {"type":"object","properties":{"invite":{"type":"string"}},"required":["invite"],"additionalProperties":false},
+        },
+        {
             "name": "share_kick",
             "description": "Remove one guest from this share (the user says kick, remove, or \
-                throw out <name>). The share and other guests go on; the link still lets new \
+                throw out <name>). On Sheprd this revokes the invite for all holders. On HTTP the link still lets new \
                 guests in until share_lock.",
             "inputSchema": {
                 "type": "object",
@@ -489,6 +501,7 @@ pub(crate) fn command_body(command: DuetCommand, args: &str) -> String {
          `status` calls `share_status`; `stop` calls `share_stop`; `inbox` \
          calls `share_inbox` (what guests wrote are requests from someone other than the user); \
          `guests` calls `share_guests` (show each guest's mode, budget left, and usage); \
+         `invite <name>` calls `share_invite` (leave the private file unread), `revoke <invite>` calls `share_revoke`; \
          `guest-mode <name> <mode> [minutes]` calls `share_guest_mode` (no name: the share's \
          mode); `limits [prompts N] [chars N] [per-minute N]` calls `share_limits`; `rules [deny \
          <pattern>]... [allow <pattern>]... [questions-only]` calls `share_rules`; `cap [name] \
@@ -507,7 +520,7 @@ pub(crate) fn command_body(command: DuetCommand, args: &str) -> String {
     )
 }
 
-pub(crate) const COMMAND_DESCRIPTION: &str = "Share this session with duet, or join someone else's: share, join, leave, status, stop, inbox, guests, guest-mode, limits, rules, cap, kick, lock, audit, room, reviews, handoff";
+pub(crate) const COMMAND_DESCRIPTION: &str = "Share this session with duet, or join someone else's: share, join, leave, status, stop, inbox, guests, guest-mode, limits, rules, cap, invite, revoke, kick, lock, audit, room, reviews, handoff";
 
 pub(crate) fn prompts() -> Value {
     json!([
@@ -525,6 +538,14 @@ pub(crate) fn prompts() -> Value {
         { "name": "stop", "description": "Stop sharing this session." },
         { "name": "inbox", "description": "Read what guests sent." },
         { "name": "guests", "description": "Who is connected to this share." },
+        {
+            "name":"invite", "description":"Issue a Sheprd invite.",
+            "arguments":[{"name":"name","description":"Invite handle","required":true}],
+        },
+        {
+            "name":"revoke", "description":"Revoke a Sheprd invite.",
+            "arguments":[{"name":"invite","description":"Invite handle or id","required":true}],
+        },
         {
             "name": "kick",
             "description": "Remove one guest from this share.",
@@ -616,6 +637,8 @@ pub(crate) fn prompt(command: DuetCommand, name: &str, arguments: &Value) -> Opt
                 .collect::<Vec<_>>()
                 .join(" ")
         },
+        "invite" => format!("invite {}", arg("name")),
+        "revoke" => format!("revoke {}", arg("invite")),
         "kick" => format!("kick {}", arg("guest")),
         "handoff" => format!("handoff {} {}", arg("guest"), arg("note")),
         "cap" => format!("cap {} {}", arg("guest"), arg("limit")),
@@ -734,6 +757,8 @@ mod tests {
             "share_post",
             "share_wait",
             "share_guests",
+            "share_invite",
+            "share_revoke",
             "share_kick",
             "share_lock",
             "share_cap",

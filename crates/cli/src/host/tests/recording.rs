@@ -455,7 +455,9 @@ async fn a_handoff_is_recorded_without_its_patches() -> anyhow::Result<()> {
     let package = duet_protocol::handoff::Package {
         from: "claude".into(),
         git: Some(duet_protocol::handoff::GitState {
-            head: "a".repeat(40),
+            // Not "a" * 40: the fake guest token is all "a", and a package
+            // sharing a run of it is refused as carrying an invite.
+            head: "0123456789abcdef0123456789abcdef01234567".into(),
             uncommitted: "diff --git a/a b/a\n+UNPUSHED_WORK\n".into(),
             ..Default::default()
         }),

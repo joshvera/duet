@@ -1,29 +1,52 @@
 # Pairing and changing drivers
 
-Status: single admission implemented. Invite identity and swaps proposed. Updated 2026-12-18.
+Status: Sheprd invite pairing implemented. Handoff follow remains proposed. Date: 2026-12-18.
 
 ## Summary
 
 Run `duet pair alice -- codex` from a terminal and press Enter to
 consent to recording. Without terminal stdin the command refuses before
 opening a share. In a running agent, request `share { pair: "alice" }`.
-The local recording question can time out. Declining, missing it or
-failing to start recording leaves nothing shared and closes the approval
-pane. On success the pane shows the join link, including on reconnect.
+Duet first checks that a private local display or the harness dialog
+can show the invite file path in full. If neither can, it refuses
+before asking to record. Declining the recording question, missing it
+or failing to start recording leaves nothing shared and closes the
+approval pane. On success an open pane shows the join link, including
+on reconnect.
 
-The recorded Sheprd share lasts two hours. The first connection spends
-the only admission, even a viewer. The name is escaped for display and
-never matched against the guest. The guest starts read-only. Confirm
-their identity out of band before answering the separate auto question.
+With only a harness dialog, a second question shows the private file
+path. Open the file outside the shared session and send the link to
+the intended recipient. Accepting just confirms you saw the path.
+Declining or missing this second question leaves the invite active.
+Use `share_revoke { invite: "i1" }` to withdraw it. The host page and
+agent tool replies receive neither the path nor the link.
+
+The recorded Sheprd share lasts two hours. The label is escaped
+for display and never matched against the guest. Confirm identity
+out of band before answering the separate auto question.
 
 That question stays on local surfaces without a deadline. The terminal
 bar and approval pane keep it open. A harness dialog that times out is
 asked again, and a pane that connects later can answer too. The host
-page never receives it. Yes grants auto to that guest for the rest of
-the share. Keys and critical input still ask. No leaves the guest
-read-only without asking again. Revoke ends the recorded share. A mode
-change, kick, departure or share end withdraws the question. After a
-disconnect, start a new share.
+page never receives it. Yes grants auto to every holder of that invite, including
+reconnects. Keys and critical input still ask. No leaves the invite
+read-only without asking again.
+
+If a yes fails, Duet tells you why. The next connection using that same
+invite gets a fresh question. A disconnect before you answer also
+withdraws the old question. Duet never carries a failed yes over to a
+new connection or another invite. A refused manual mode change leaves
+an open question in place.
+
+Ending the recorded share, changing the share or paired invite's mode,
+kicking the paired guest or explicitly revoking the invite ends pairing.
+Revoking the invite closes all its tunnels.
+
+Invite masking is best effort. An agent running as your OS user can read
+the private file and send the secret in base64, hex or reversed. Reserve
+auto for guests you trust. If an invite may have leaked, revoke it
+immediately with `/duet revoke alice` (using its name or id). Issue a
+fresh invite for anyone who still needs access.
 
 ## Motivation
 
@@ -47,21 +70,25 @@ No account directory, remote tool approval, transfer of environment or
 credentials, automatic patch application, or guarantee that only one
 person edits. Agree when to stop editing.
 
-## Proposed guide after invite identity
+## Guide
 
-For swaps, both people use running agents with `duet mcp`.
-Bob asks his agent for `share { pair: "alice" }`. His local pane asks
+For a new terminal Bob runs `duet pair alice -- codex`. For a running
+agent with `duet mcp`, Bob asks for `share { pair: "alice" }`. His local
+pane asks for permission to share read-only over Sheprd and record for
+two hours. Bob approves, opens the private invite file and sends the
+link to Alice. She pastes it into her agent's `join` tool.
 
-```text
-Share this Codex conversation with invite alice? Sheprd, 2h, recording on
-Anyone holding this invite can send ordinary prompts. Keys still ask.
-```
-
-Bob approves and sends the invite privately. Alice pastes it into her
-agent's `join` tool. She sees "recording on, auto, expires 16:00".
-Bob sees "invite alice, guest Alice (claude, g1), auto". Alice sends
+On the first join Bob checks with Alice out of band and answers a second
+local question to grant auto to every holder of her invite. Without
+approval the invite stays read-only. Alice sends
 `send_prompt { text: "Check the empty diff too" }`. Bob sees the prompt
 as it goes through. If she sends Escape, he gets a question.
+
+Bob can issue another invite with `/duet invite carol` and revoke
+Alice's with `/duet revoke alice`. This closes every connection using
+Alice's invite. Carol can keep watching.
+
+The following swap workflow is proposed.
 
 **Swap.** Bob pauses work and asks for
 `share_handoff { guest: "g1", then: "follow" }`. He checks the recipient,
@@ -92,31 +119,19 @@ in [Rollout](#rollout).
 
 ### Start and admit
 
-`Command::Pair` in `cli/src/main.rs` and `pair` on `CreateArgs` in
+`Command::Pair` in `cli/src/main.rs` and the `pair` option in
 `cli/src/mcp_server.rs` both build a `Pair` preset in `cli/src/pair.rs`.
 Reject conflicting settings. Start a fresh Sheprd share, 120 minutes,
 recording on, no input rules, ordinary code permissions unchanged.
 Show the recording warning before consent. Refuse if recording cannot
 start. Report a later recording failure to both sides.
 
-Today `cli/src/e2e/host.rs` and `keys.rs` derive one guest dial key and
-tunnel identity per share. Before (2), use `Offer::admit = Some(1)`
-(`cli/src/host/opening.rs`, `relay/src/guest.rs`). This spends the whole
-share's allowance at first admission. Even a viewer can use it. Say
-"first connection, unverified". Start read-only. Have Bob confirm the
-connection with Alice out of band before granting that guest auto locally.
-Denial leaves it read-only. Until (2), never advertise invite identity.
-A lost join reply, disconnect or kick after admission needs a new share.
-
-With (2), use its per-invite keys, revocation, budgets and lasting ceiling
-in `Rights`. The initial approval grants only that invite `Mode::Auto`,
-bounded by Auto. Other invites and the share stay at `Mode::ReadOnly`.
-Keep the grant separate from the ceiling. Today `State::cap` removes
-overrides and `Rights::cap` is test-only (`cli/src/rights/mod.rs`).
-Recheck admission and clamp rights on every request, grant, lease expiry,
-reconnect and before delivery. A reduction survives reconnect. A kick
-revokes all sibling connections and pending approvals for that invite.
-Keep accounting across connections. Refuse new identities at capacity.
+The preset issues one named invite with a fresh secret and derived
+dial and static keys. The share remains read-only. The local auto
+grant and the Auto ceiling belong to that invite across reconnects.
+Other invites have their own keys and budgets. A kick or revocation
+ends all tunnels under that invite and cancels pending duet approvals.
+See [Sheprd admission](design.md#end-to-end-over-sheprds-relays).
 
 ### Offer, take and follow
 
@@ -218,8 +233,7 @@ lease until repeated questions prove costly.
 
 ## Rollout
 
-**Before identity (no dependency).** Ship single admission and manual
-approval. Keep ordinary handoff. Test racing joins and disconnect.
+**Before identity.** The earlier single-admission preset is superseded by step 2.
 
 Each remaining slice maps to the identity step of the same number.
 

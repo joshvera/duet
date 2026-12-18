@@ -20,6 +20,11 @@ use crate::{
 pub(crate) struct Closer(oneshot::Sender<Instant>);
 
 impl Closer {
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(oneshot::channel().0)
+    }
+
     /// Give the link until `within` from now: it stops sending then,
     /// [`FINISH`] before `within` runs out, records the end, and
     /// finishes its recording.
@@ -112,6 +117,14 @@ impl Link {
     /// Record `entry` when recording. A recording that stops says so to
     /// the supervisor; the share goes on.
     pub(super) async fn record(&mut self, entry: Entry<'_>, supervisor: &Supervisor) {
+        let masked;
+        let entry = match entry {
+            Entry::Event(text) if self.recorder.is_some() && self.mask_links() => {
+                masked = self.mask_text(text.to_owned());
+                Entry::Event(&masked)
+            },
+            other => other,
+        };
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };

@@ -24,7 +24,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::{
     audit::AuditLog,
-    code::{self, SharedCode},
+    code::SharedCode,
     conn::Conn,
     guests::{self, Kicked},
     page::Page,
@@ -40,12 +40,13 @@ use crate::{
 pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(crate) mod handoff;
+pub(crate) mod invites;
 mod opening;
 mod owner;
 mod record;
 mod route;
 mod text;
-mod withhold;
+pub(crate) mod withhold;
 
 pub(crate) use opening::{Offer, Probe, open, probe, starts_on_demand};
 pub(crate) use record::Closer;
@@ -127,12 +128,7 @@ pub(crate) enum Event {
     /// Give one guest, by id, a mode of its own for `lasting` (or until
     /// changed), or put it back on the share's with `None`. `who` names
     /// it for the person, safe to print.
-    GuestMode {
-        guest: String,
-        who: String,
-        mode: Option<Mode>,
-        lasting: Option<Duration>,
-    },
+    GuestMode(Grant, Option<oneshot::Sender<Result<(), String>>>),
     /// A guest's own mode ran out, unless `lease` was replaced since.
     GuestLeaseEnd {
         guest: String,
@@ -153,6 +149,7 @@ pub(crate) enum Event {
     ListGuests(oneshot::Sender<Vec<GuestStatus>>),
     /// End one guest's access, by id.
     Kick(String),
+    Invite(invites::Control),
     /// Close the share to new guests, or open it again.
     Lock(bool),
     /// A handoff's snapshot or offer (`host::handoff`).
@@ -207,6 +204,8 @@ pub(crate) enum Via {
 }
 
 pub(crate) struct Link {
+    // Keep the preset armed across failed grants. Only the current
+    // question belongs to a particular connection.
     pub(crate) pair: Option<crate::pair::Pair>,
     pairing: Option<crate::pair::Pending>,
     conn: Conn,
@@ -214,9 +213,7 @@ pub(crate) struct Link {
     /// The reviewer link, when asked for: reviewers read and post reviews,
     /// never type.
     pub(crate) review_link: Option<String>,
-    /// The screen's output with the guests' link withheld, on a share
-    /// with reviewers.
-    screen: withhold::Screen,
+    screen: withhold::Links,
     /// What reviewers said.
     pub(crate) reviews: ReviewLog,
     /// The private host page's link, from relays that serve one. A secret
@@ -269,6 +266,19 @@ pub(crate) enum Watched {
 }
 
 impl Link {
+    // Guest ids are unique per share. A leave notification can be delayed
+    // or dropped, and the reusable invite can outlive that connection.
+    fn pair_invite(&self, guest: &Guest) -> Option<duet_relay::local::LocalInvite> {
+        self.rights
+            .invite(&guest.id)
+            .filter(|invite| invite.id == duet_protocol::identity::InviteId(1))
+    }
+
+    fn finish_pairing(&mut self) {
+        self.pairing = None;
+        self.pair = None;
+    }
+
     /// Also tell `to` when a guest joins or sends a note.
     pub(crate) fn watch(&mut self, to: mpsc::Sender<Watched>) {
         self.watch = Some(to);
@@ -317,7 +327,7 @@ impl Link {
         };
         // Requests still waiting on the person are withdrawn, and a yes
         // given since delivers nothing.
-        self.pairing = None;
+        self.finish_pairing();
         let _ = self.ended.send(true);
         if expired {
             self.note(EXPIRED, &supervisor).await;
@@ -361,11 +371,18 @@ impl Link {
                 (guest, answer) = crate::pair::answered(&mut self.pairing) => {
                     self.pairing = None;
                     match answer {
-                        Answer::Once => self.guest_mode(
-                            guest.id.clone(), guests::who(Some(&guest)), Some(Mode::Auto),
-                            None, events_tx, supervisor
-                        ).await?,
+                        Answer::Once => {
+                            let invite = self.pair_invite(&guest);
+                            let grant = Grant::requested(guest, invite, Mode::Auto);
+                            self.apply_grant(grant, None, events_tx, supervisor).await?;
+                            if self.pair.is_some() {
+                                supervisor.guest_note(
+                                    "Auto was not granted. Duet will ask again if this invite reconnects.",
+                                );
+                            }
+                        },
                         Answer::Revoke => {
+                            self.finish_pairing();
                             // This loop drains the queue. Never wait for space in it.
                             if events_tx.try_send(Event::Stop).is_err() {
                                 self.on_event(Event::Stop, events_tx, sink, supervisor).await?;
@@ -373,6 +390,7 @@ impl Link {
                             }
                         },
                         Answer::Deny | Answer::Unavailable => {
+                            self.finish_pairing();
                             supervisor.guest_note("Pairing not approved. The guest remains read-only.");
                         },
                     }
@@ -403,7 +421,7 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
-        self.pairing = None;
+        self.finish_pairing();
         let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         for guest in change.taken_back {
@@ -434,21 +452,14 @@ impl Link {
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(mut bytes) => {
-                // Reviewers read the screen: the guests' link there (the
-                // person showing it, say) would let them join as guests.
-                if self.review_link.is_some() {
+                if self.mask_links() {
                     self.screen.withhold(&self.join_link, &mut bytes);
                 }
                 self.record(Entry::Output(&bytes), supervisor).await;
                 self.conn.output(bytes).await?;
             },
             Event::Conversation { text, idle } => {
-                // Reviewers read the conversation too: the guests' link
-                // there would let them join as guests.
-                let text = match self.review_link {
-                    Some(_) => withhold::conversation(text, &self.join_link),
-                    None => text,
-                };
+                let text = self.mask_text(text);
                 self.handoff.conversation.clone_from(&text);
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;
@@ -487,15 +498,9 @@ impl Link {
             },
             Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
             Event::LeaseEnd { lease } => self.lease_end(lease, supervisor).await?,
-            Event::GuestMode {
-                guest,
-                who,
-                mode,
-                lasting,
-            } => {
-                self.pairing = None;
-                self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
-                    .await?
+            Event::GuestMode(grant, reply) => {
+                self.apply_grant(grant, reply, events_tx, supervisor)
+                    .await?;
             },
             Event::GuestLeaseEnd { guest, who, lease } => {
                 self.guest_lease_end(guest, &who, lease, supervisor).await?;
@@ -524,8 +529,18 @@ impl Link {
                 self.lists.push_back((reply, self.rights.counted()));
                 self.conn.send(&HostMessage::ListGuests).await?;
             },
+            Event::Invite(command) => self.invite_control(command, events_tx, supervisor),
             Event::Kick(guest) => {
-                self.pairing = None;
+                if let Some(invite) = self.rights.invite(&guest) {
+                    self.revoke_invite(&invite.id.to_string())?;
+                    self.note(format!("revoked invite {}", invite.id), supervisor)
+                        .await;
+                    return Ok(true);
+                }
+                if matches!(self.conn, Conn::Local { .. }) {
+                    return Ok(true);
+                }
+                self.finish_pairing();
                 self.rights.forget(&guest);
                 let text = format!("the host removed guest {}", printable(&guest, 40));
                 self.record(Entry::Event(&text), supervisor).await;
@@ -628,7 +643,7 @@ impl Link {
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
                     ledger: ledger.clone(),
-                    ended: Ended::of(&self.ended),
+                    ended: Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref()),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -648,6 +663,12 @@ impl Link {
                         .over_rate(request_id, guest.as_ref(), over, supervisor)
                         .await;
                 }
+                if guest
+                    .as_ref()
+                    .is_some_and(|g| !self.rights.permits(&g.id, mode))
+                {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 let current = self.rights.mode_of(guest.as_ref(), now);
                 let asked = Action::RequestMode { mode };
                 if current.decide_as(role_of(guest.as_ref()), &asked) == Decision::Deny {
@@ -656,13 +677,20 @@ impl Link {
                 if mode <= current {
                     return self.done(request_id, Outcome::Done, supervisor).await;
                 }
+                let mut who = guests::who(guest.as_ref());
+                if let Some(label) = guest.as_ref().and_then(|g| self.invite_label(g)) {
+                    who.push_str(&format!(" and all holders of {label}"));
+                }
+                let ended = Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref());
+                if ended.is_over() {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 let answer = supervisor.ask(&Asked {
-                    who: guests::who(guest.as_ref()),
+                    who,
                     request: Request::Mode(mode),
                 });
                 let events_tx = events_tx.clone();
                 let kicked = self.kicked.clone();
-                let ended = Ended::of(&self.ended);
                 tokio::spawn(async move {
                     // Withdrawn when the share ends: it grants nothing then.
                     let Some(answer) = ended.answer(answer).await else {
@@ -672,20 +700,24 @@ impl Link {
                         Answer::Once => {
                             // A yes gives the mode to the guest who asked,
                             // not to every guest; bypass is time-boxed.
-                            let grant = match guest {
-                                Some(guest) => Event::GuestMode {
-                                    who: guests::who(Some(&guest)),
-                                    guest: guest.id,
-                                    mode: Some(mode),
-                                    lasting: (mode == Mode::Bypass).then_some(BYPASS_LEASE),
+                            let outcome = match guest {
+                                Some(guest) => {
+                                    let grant = Grant::requested(guest, ended.invite(), mode);
+                                    if grant.send(&events_tx).await.is_ok() {
+                                        Outcome::Done
+                                    } else {
+                                        Outcome::NotAllowed
+                                    }
                                 },
-                                None => Event::SetMode(mode),
+                                None => {
+                                    let _ = events_tx.send(Event::SetMode(mode)).await;
+                                    Outcome::Done
+                                },
                             };
-                            let _ = events_tx.send(grant).await;
                             let _ = events_tx
                                 .send(Event::Done {
                                     request_id,
-                                    outcome: Outcome::Done,
+                                    outcome,
                                     delivery: Delivery::Session,
                                 })
                                 .await;
@@ -722,21 +754,36 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    if let Some(pair) = self.pair.take()
+                    if let Some(pair) = &self.pair
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))
+                        && self.pair_invite(&guest).is_some()
+                        && self
+                            .pairing
+                            .as_ref()
+                            .is_none_or(|p| self.pair_invite(&p.guest).is_none())
                     {
                         self.pairing = pair.ask(guest.clone(), supervisor);
                     }
                 }
-                let who = guests::who(Some(&guest));
+                let mut who = guests::who(Some(&guest));
+                if let Some(label) = self.invite_label(&guest) {
+                    who = format!("{label}, {who}");
+                }
                 let what = match change {
                     GuestChange::Joined => "joined".to_owned(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
+                    GuestChange::Left if matches!(self.conn, Conn::Local { .. }) => "left".into(),
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {
-                    self.pairing = None;
+                    if self
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|p| p.guest.id == guest.id)
+                    {
+                        self.pairing = None;
+                    }
                     self.rights.forget(&guest.id);
                 }
                 let code = match change {
@@ -779,47 +826,8 @@ impl Link {
                 call,
                 guest,
             } => {
-                // A read can ask the person, and runs git: it counts
-                // against the guest's requests a minute like input does.
-                if let Err(over) = self.rights.request(Some(&guest), crate::clock::now()) {
-                    return self
-                        .code_over_rate(request_id, &guest, over, supervisor)
-                        .await;
-                }
-                let Some(admitted) = self.code.admit(&guest) else {
-                    let result = CodeResult::Error {
-                        message: code::BUSY.to_owned(),
-                    };
-                    return self
-                        .conn
-                        .send(&HostMessage::CodeResult { request_id, result })
-                        .await;
-                };
-                let (code, kicked) = (self.code.clone(), self.kicked.clone());
-                let (supervisor, events_tx) = (supervisor.clone(), events_tx.clone());
-                let ended = Ended::of(&self.ended);
-                tokio::spawn(async move {
-                    let _admitted = admitted;
-                    let summary = call.clone();
-                    // A read still waiting on the person when the share
-                    // ends is withdrawn: nobody is left to answer.
-                    let served = tokio::select! {
-                        biased;
-                        () = ended.over() => return,
-                        served = code.serve(&guest, call, &supervisor, &kicked) => served,
-                    };
-                    let result = served.result;
-                    // Recorded like the audit log: the path, never the code.
-                    let who = guests::who(Some(&guest));
-                    let read = events::code_read(&who, &summary, &result);
-                    let _ = events_tx.send(Event::Recorded(read)).await;
-                    let _ = events_tx
-                        .send(Event::CodeResult { request_id, result })
-                        .await;
-                    if served.end_share {
-                        let _ = events_tx.send(Event::Stop).await;
-                    }
-                });
+                self.code_read(request_id, call, guest, events_tx, supervisor)
+                    .await?;
             },
             RelayMessage::Error { message } => {
                 supervisor.guest_note(format!("relay says: {}", printable(&message, 200)));
@@ -933,5 +941,6 @@ async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Opt
 
 mod costs;
 mod limits;
+pub(crate) use limits::Grant;
 #[cfg(test)]
 pub(crate) mod tests;

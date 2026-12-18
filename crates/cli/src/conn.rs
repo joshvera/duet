@@ -12,12 +12,12 @@ use crate::{e2e::Hosted, host::Socket};
 
 pub(crate) enum Conn {
     Relay(Box<Socket>),
-    /// The session's guest MCP runs here; `_hosted` listens for guests and
+    /// The session's guest MCP runs here; `hosted` listens for guests and
     /// stops with it.
     Local {
         session: LocalSession,
         from_guests: mpsc::Receiver<RelayMessage>,
-        _hosted: Hosted,
+        hosted: Hosted,
     },
     /// A connection that fails every send, or never finishes one, for
     /// tests of how a link ends.
@@ -35,7 +35,21 @@ impl Conn {
                     .send(Message::Text(serde_json::to_string(message)?.into()))
                     .await?;
             },
-            Self::Local { session, .. } => {
+            Self::Local {
+                session, hosted, ..
+            } => {
+                if let HostMessage::Usage { guest, usage } = message
+                    && let Some(invite) = hosted.by_identity(guest)
+                {
+                    invite.set_usage(*usage);
+                    return Ok(());
+                }
+                if let HostMessage::RoomMute { guest, muted } = message
+                    && let Some(invite) = hosted.by_identity(guest)
+                {
+                    session.mute(&invite, *muted);
+                    return Ok(());
+                }
                 if !session.apply(message.clone()) {
                     anyhow::bail!("the session refused the message");
                 }

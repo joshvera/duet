@@ -27,8 +27,13 @@ pub(super) fn shared(share: &Active) -> String {
         },
         _ => "",
     };
+    let instruction = if share.link.is_some() {
+        format!("\nGive the user {give} to send.")
+    } else {
+        String::new()
+    };
     format!(
-        "{}{}\nShared: {}.\n{}{}\nGive the user {give} to send.{next}{}",
+        "{}{}\nShared: {}.\n{}{}{instruction}{next}{}",
         guest_block(share),
         reviewer_block(share),
         share.about,
@@ -42,6 +47,9 @@ pub(super) fn shared(share: &Active) -> String {
 /// Reviewers read this agent's conversation, so the guest link that
 /// would let them join as guests is never put in it.
 fn guest_block(share: &Active) -> String {
+    let Some(link) = &share.link else {
+        return "Invite i1 issued. The person was told locally.".into();
+    };
     match &share.guest_block_file {
         Some(file) => format!(
             "\nThe guests' paste block, with their join link, is in {}: tell the user to open \
@@ -55,7 +63,7 @@ fn guest_block(share: &Active) -> String {
             &share.label,
             share.rights.share_mode(),
             share.ttl,
-            &share.link,
+            link,
             share.host_name.as_deref(),
         ),
     }
@@ -64,9 +72,12 @@ fn guest_block(share: &Active) -> String {
 /// Where guests join, for `share_status`: the link, or on a share with
 /// reviewers the file that holds it.
 pub(super) fn guest_link(share: &Active) -> String {
+    let Some(link) = &share.link else {
+        return "(invite details provided locally)".into();
+    };
     match &share.guest_block_file {
         Some(file) => format!("(guest link in {})", file.path().display()),
-        None => format!("at {}", share.link),
+        None => format!("at {link}"),
     }
 }
 
@@ -176,4 +187,56 @@ pub(super) fn ok(text: String) -> Value {
 
 pub(super) fn error_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{host, usage::Ledger};
+    use duet_protocol::code::CodeAccess;
+
+    #[tokio::test]
+    async fn sheprd_reply_keeps_instructions_without_private_invite_details() -> anyhow::Result<()>
+    {
+        let share = Active {
+            label: "agent".into(),
+            kind: Kind::Inbox,
+            about: "posted summaries".into(),
+            approvals: "approval pane",
+            inbox: Some(Inbox::default()),
+            posts: String::new(),
+            code: CodeAccess::Ask,
+            ttl: std::time::Duration::from_secs(60),
+            link: None,
+            host_name: None,
+            recording: Some("record.jsonl".into()),
+            review_link: None,
+            reviews: Default::default(),
+            host_link_file: None,
+            guest_block_file: None,
+            audit: Default::default(),
+            ledger: Ledger::new(Default::default()),
+            rights: Default::default(),
+            supervisor: Default::default(),
+            room: Default::default(),
+            events: tokio::sync::mpsc::channel(1).0,
+            closer: host::Closer::disconnected(),
+            task: tokio::spawn(async { Ok(()) }),
+        };
+        let text = shared(&share);
+        for expected in [
+            "Invite i1",
+            "posted summaries",
+            "approval pane",
+            "record.jsonl",
+            "share_post",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        for absent in ["duet+sheprd://", "guest-link.txt", "Give the user"] {
+            assert!(!text.contains(absent));
+        }
+        share.task.await??;
+        Ok(())
+    }
 }

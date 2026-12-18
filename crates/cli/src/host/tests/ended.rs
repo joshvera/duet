@@ -196,3 +196,51 @@ async fn a_prompt_in_sheprds_dialog_is_given_up_when_the_share_ends() -> anyhow:
     assert!(reported.try_recv().is_err(), "a late yes was reported");
     Ok(())
 }
+
+#[tokio::test]
+async fn revoking_an_invite_withdraws_a_pending_input_question() -> anyhow::Result<()> {
+    let opened = duet_relay::local::open(
+        Mode::Ask,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    );
+    let session = opened.session;
+    let rights = Rights::local(Mode::Ask, session.clone());
+    let invite = rights.register(
+        duet_protocol::identity::InviteId(1),
+        duet_protocol::identity::Ceiling(Mode::Auto),
+    );
+    let guest = session.invited(invite.clone());
+    guest
+        .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let inbox = crate::inbox::Inbox::default();
+    let (events, mut rx) = mpsc::channel(4);
+    let route = Route {
+        events,
+        sink: Sink::Inbox(inbox.clone()),
+        supervisor: Supervisor::new(vec![surface]),
+        ledger: Ledger::new(Cap::default()),
+        kicked: Kicked::default(),
+        ended: Ended::default().for_guest(&rights, Some(&alex())),
+    };
+    route.spawn(3, Decision::AskSupervisor, Some(alex()), prompt("pending"));
+    let mut q = tokio::time::timeout(Duration::from_secs(3), questions.recv())
+        .await?
+        .context("no approval")?;
+    session.revoke(&invite);
+    tokio::time::timeout(Duration::from_secs(3), q.reply.closed()).await?;
+    assert!(q.reply.send(Answer::Once).is_err());
+    assert!(matches!(
+        rx.recv().await,
+        Some(Event::Done {
+            outcome: Outcome::Denied,
+            ..
+        })
+    ));
+    assert_eq!(inbox.len(), 0);
+    Ok(())
+}

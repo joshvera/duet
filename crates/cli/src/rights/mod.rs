@@ -4,7 +4,8 @@
 //! visibility step; the host's tools (`tools`) change them, asking the
 //! person before anything gives guests more.
 //!
-//! Guests are told apart by the id the relay gives them. The relay is
+//! Sheprd keys rights by the invite authenticated at the host. HTTP guests
+//! are told apart by the id the relay gives them. The relay is
 //! untrusted, so a dishonest one could say a request came from the guest
 //! with the most rights; it still cannot get past the visibility rule.
 
@@ -19,6 +20,8 @@ use std::{
 };
 
 use budget::Usage;
+use duet_protocol::identity::{Ceiling, InviteId};
+use duet_relay::local::{LocalInvite, LocalSession};
 
 use crate::host::BYPASS_LEASE;
 pub(crate) use budget::{Budget, Over};
@@ -76,6 +79,7 @@ struct State {
     share_mode: Option<Mode>,
     /// Set while the share is in bypass, and only then.
     share_lease: Option<ShareLease>,
+    ceilings: HashMap<String, Ceiling>,
     own: HashMap<String, Lease>,
     budget: Budget,
     usage: HashMap<String, Usage>,
@@ -87,13 +91,31 @@ struct State {
 
 /// A share's guest rights. Cheap to clone: every clone is the same.
 #[derive(Clone, Default)]
-pub(crate) struct Rights(Arc<Mutex<State>>);
+pub(crate) struct Rights {
+    state: Arc<Mutex<State>>,
+    local: Option<Arc<LocalSession>>,
+}
 
 fn key(guest: Option<&Guest>) -> &str {
     guest.map_or(ANONYMOUS, |guest| guest.id.as_str())
 }
 
 impl State {
+    fn clamp(&self, id: &str, mode: Mode) -> Mode {
+        self.ceilings
+            .get(id)
+            .map_or(mode, |limit| limit.clamp(mode))
+    }
+
+    fn effective(&self, id: &str, now: Instant, fallback: Mode) -> Mode {
+        let mode = self
+            .own
+            .get(id)
+            .filter(|lease| lease.until.is_none_or(|until| now < until))
+            .map_or(fallback, |lease| lease.mode);
+        self.clamp(id, mode)
+    }
+
     fn lasting_share_mode(&self) -> Mode {
         self.share_lease
             .map_or(self.share_mode.unwrap_or(Mode::ReadOnly), |lease| {
@@ -134,9 +156,9 @@ impl State {
 
     /// The guest's count: its own, or the anonymous one once
     /// [`MAX_COUNTED`] guests are counted.
-    fn usage(&mut self, guest: Option<&Guest>) -> (&mut Usage, Budget) {
+    fn usage(&mut self, mut key: &str) -> (&mut Usage, Budget) {
         let budget = self.budget;
-        let mut key = key(guest);
+
         // One place is kept for the anonymous count itself.
         if key != ANONYMOUS && !self.usage.contains_key(key) && self.usage.len() >= MAX_COUNTED - 1
         {
@@ -147,6 +169,48 @@ impl State {
 }
 
 impl Rights {
+    pub(crate) fn local(mode: Mode, session: LocalSession) -> Self {
+        let mut rights = Self::new(mode);
+        rights.local = Some(Arc::new(session));
+        rights
+    }
+
+    /// Install once before publishing the keys. Session callbacks only take
+    /// the policy lock. Resolve guest ids before taking that lock elsewhere.
+    pub(crate) fn register(&self, id: InviteId, limit: Ceiling) -> LocalInvite {
+        let key = id.to_string();
+        self.lock().ceilings.insert(key.clone(), limit);
+        let state = self.state.clone();
+        LocalInvite::new(id, move || {
+            let now = crate::clock::now();
+            let state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.effective(&key, now, state.share_mode_at(now))
+        })
+    }
+
+    pub(crate) fn invite(&self, id: &str) -> Option<LocalInvite> {
+        self.local.as_ref()?.invite_of(id)
+    }
+
+    pub(crate) fn identity(&self, id: &str) -> Option<String> {
+        match &self.local {
+            None => Some(id.to_owned()),
+            Some(session) => Some(session.invite_of(id)?.id.to_string()),
+        }
+    }
+
+    pub(crate) fn fallback(&self, id: &str, mode: Mode) -> Mode {
+        self.identity(id)
+            .map_or(Mode::ReadOnly, |key| self.lock().clamp(&key, mode))
+    }
+
+    pub(crate) fn permits(&self, id: &str, mode: Mode) -> bool {
+        self.identity(id)
+            .is_some_and(|key| self.lock().clamp(&key, mode) == mode)
+    }
+
     /// A share starting in `share_mode`; one that starts in bypass ends
     /// it like any other, back to read-only.
     pub(crate) fn new(share_mode: Mode) -> Self {
@@ -156,7 +220,7 @@ impl Rights {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -178,12 +242,11 @@ impl Rights {
     /// mode is compared with this, not with the bypass, so a grant made
     /// during a bypass is asked like any other.
     pub(crate) fn lasting_mode_of(&self, guest: Option<&Guest>, now: Instant) -> Mode {
+        let Some(id) = self.identity(key(guest)) else {
+            return Mode::ReadOnly;
+        };
         let state = self.lock();
-        state
-            .own
-            .get(key(guest))
-            .filter(|lease| lease.until.is_none_or(|until| now < until))
-            .map_or(state.lasting_share_mode(), |lease| lease.mode)
+        state.effective(&id, now, state.lasting_share_mode())
     }
 
     /// Set the share's mode. Bypass is time-boxed whichever way it is
@@ -253,32 +316,46 @@ impl Rights {
     /// The mode a guest acts in now: its own while it lasts, else the
     /// share's.
     pub(crate) fn mode_of(&self, guest: Option<&Guest>, now: Instant) -> Mode {
+        let Some(id) = self.identity(key(guest)) else {
+            return Mode::ReadOnly;
+        };
         let state = self.lock();
-        state
-            .own
-            .get(key(guest))
-            .filter(|lease| lease.until.is_none_or(|until| now < until))
-            .map_or(state.share_mode_at(now), |lease| lease.mode)
+        state.effective(&id, now, state.share_mode_at(now))
     }
 
     /// Give a guest a mode of its own, for `lasting` or until changed.
     /// Returns the lease's id, for [`Self::expire`].
+    #[cfg(test)]
     pub(crate) fn grant(
         &self,
         id: &str,
         mode: Mode,
         lasting: Option<Duration>,
         now: Instant,
-    ) -> u64 {
+    ) -> Option<u64> {
+        self.grant_identity(self.identity(id)?, mode, lasting, now)
+    }
+
+    pub(crate) fn grant_identity(
+        &self,
+        id: String,
+        mode: Mode,
+        lasting: Option<Duration>,
+        now: Instant,
+    ) -> Option<u64> {
         let mut state = self.lock();
+        if state.clamp(&id, mode) != mode {
+            return None;
+        }
+
         state.next_lease += 1;
         let lease = Lease {
             mode,
             until: lasting.map(|lasting| now + lasting),
             id: state.next_lease,
         };
-        state.own.insert(id.to_owned(), lease);
-        lease.id
+        state.own.insert(id, lease);
+        Some(lease.id)
     }
 
     /// The share's mode was lowered to `mode`: guests whose own mode is
@@ -290,8 +367,11 @@ impl Rights {
     }
 
     /// A guest left or was kicked: its id never comes back, so its mode
-    /// and count go.
+    /// and count go on HTTP. Invite rights and usage outlive connections.
     pub(crate) fn forget(&self, id: &str) {
+        if self.local.is_some() {
+            return;
+        }
         let mut state = self.lock();
         state.own.remove(id);
         state.usage.remove(id);
@@ -300,6 +380,9 @@ impl Rights {
     /// The guests counted now, by id: those with a count or a mode of
     /// their own.
     pub(crate) fn counted(&self) -> Vec<String> {
+        if self.local.is_some() {
+            return Vec::new();
+        }
         let state = self.lock();
         let mut ids: Vec<String> = state
             .usage
@@ -330,20 +413,22 @@ impl Rights {
 
     /// Count one request the host handles against the guest's rate.
     pub(crate) fn request(&self, guest: Option<&Guest>, now: Instant) -> Result<(), Over> {
+        let id = self.identity(key(guest)).unwrap_or_default();
         let mut state = self.lock();
-        let (usage, budget) = state.usage(guest);
+        let (usage, budget) = state.usage(&id);
         usage.request(&budget, now)
     }
 
     /// Check guest input against the rules, then charge it to the guest's
     /// budget. Refused input is charged nothing.
     pub(crate) fn check(&self, guest: Option<&Guest>, input: &Input) -> Result<(), Refusal> {
+        let id = self.identity(key(guest)).unwrap_or_default();
         let mut state = self.lock();
         state
             .rules
             .check(input)
             .map_err(|rule| Refusal::Rule { rule })?;
-        let (usage, budget) = state.usage(guest);
+        let (usage, budget) = state.usage(&id);
         usage.charge(&budget, input)
     }
 
@@ -378,8 +463,12 @@ impl Rights {
     /// One guest's rights and what is left of its budget, for the guest
     /// list: "mode auto (its own, 4m left); 3 of 10 prompts left".
     pub(crate) fn describe_guest(&self, id: &str, now: Instant) -> String {
+        let Some(identity) = self.identity(id) else {
+            return "disconnected".into();
+        };
+        let id = identity.as_str();
         let state = self.lock();
-        let share = state.share_mode.unwrap_or(Mode::ReadOnly);
+        let share = state.clamp(id, state.share_mode_at(now));
         let mode = match state.own.get(id) {
             Some(lease) => match lease.until {
                 None => format!("mode {} (its own)", lease.mode),
@@ -391,6 +480,10 @@ impl Rights {
                 Some(_) => format!("mode {share} (the share's)"),
             },
             None => format!("mode {share} (the share's)"),
+        };
+        let mode = match state.ceilings.get(id) {
+            Some(limit) => format!("invite {id}, ceiling {}, {mode}", limit.0),
+            None => mode,
         };
         let remaining = state.remaining(id, now);
         if remaining.is_empty() {
@@ -463,6 +556,61 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn invite_ceiling_and_prompt_budget_outlive_leases_bypass_and_reconnect()
+    -> anyhow::Result<()> {
+        use duet_protocol::wire::{TermSize, View};
+        let opened = duet_relay::local::open(
+            Mode::Auto,
+            Duration::from_secs(60),
+            TermSize { cols: 80, rows: 24 },
+            "test",
+            View::Screen,
+        );
+        let session = opened.session;
+        let rights = Rights::local(Mode::Auto, session.clone());
+        let invite = rights.register(InviteId(1), Ceiling(Mode::Ask));
+        let first = session.invited(invite.clone());
+        const INIT: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        assert!(first.mcp(INIT).await.is_some());
+        let now = crate::clock::now();
+        let a = guest("g1");
+        assert_eq!(rights.mode_of(Some(&a), now), Mode::Ask);
+        assert!(rights.grant("g1", Mode::Auto, None, now).is_none());
+        assert!(
+            rights
+                .grant("g1", Mode::ReadOnly, Some(Duration::from_secs(1)), now)
+                .is_some()
+        );
+        assert_eq!(rights.mode_of(Some(&a), now), Mode::ReadOnly);
+        let later = now + Duration::from_secs(2);
+        assert_eq!(rights.mode_of(Some(&a), later), Mode::Ask);
+        let bypass = rights.set_share_mode(Mode::Bypass, later);
+        assert_eq!(rights.mode_of(Some(&a), later), Mode::Ask);
+        assert_eq!(rights.lasting_mode_of(Some(&a), later), Mode::Ask);
+        let (lease, _, _) = bypass
+            .lease
+            .ok_or_else(|| anyhow::anyhow!("missing bypass"))?;
+        rights.lease_end(lease);
+        assert_eq!(rights.mode_of(Some(&a), later), Mode::Ask);
+        rights.set_budget(Budget {
+            max_prompts: Some(1),
+            ..Budget::default()
+        });
+        let input = Input::Prompt { text: "hi".into() };
+        assert!(rights.check(Some(&a), &input).is_ok());
+        drop(first);
+        rights.forget("g1");
+        let next = session.invited(invite);
+        next.mcp(INIT).await;
+        assert_eq!(rights.mode_of(Some(&guest("g2")), later), Mode::Ask);
+        assert!(rights.check(Some(&guest("g2")), &input).is_err());
+        let other = session.invited(rights.register(InviteId(2), Ceiling(Mode::Bypass)));
+        other.mcp(INIT).await;
+        assert!(rights.check(Some(&guest("g3")), &input).is_ok());
+        Ok(())
+    }
+
     #[test]
     fn a_guest_mode_overrides_the_share_until_it_runs_out() {
         let rights = Rights::new(Mode::ReadOnly);
@@ -485,10 +633,13 @@ mod tests {
         // The share's mode moves; a guest of its own stays.
         rights.set_share_mode(Mode::Ask, now);
         let newer = rights.grant("g1", Mode::Bypass, None, now);
-        assert!(!rights.expire("g1", lease), "an old timer ends nothing");
+        assert!(
+            !rights.expire("g1", lease.unwrap_or_default()),
+            "an old timer ends nothing"
+        );
         assert_eq!(rights.mode_of(Some(&alex), later), Mode::Bypass);
         assert_eq!(rights.describe_guest("g1", later), "mode bypass (its own)");
-        assert!(rights.expire("g1", newer));
+        assert!(rights.expire("g1", newer.unwrap_or_default()));
         assert_eq!(rights.mode_of(Some(&alex), later), Mode::Ask);
         assert!(!rights.clear("g1"));
         assert_eq!(rights.describe_guest("g1", later), "mode ask (the share's)");

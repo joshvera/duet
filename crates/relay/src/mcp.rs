@@ -74,7 +74,7 @@ pub(crate) async fn handle(
         let Some(id) = request.id else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        return match join_guest(&session, client, role, id, &request.params) {
+        return match join_guest(&session, client, role, id, &request.params, None) {
             Ok((body, _, token)) => {
                 let Ok(header) = HeaderValue::from_str(&token) else {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -275,9 +275,21 @@ pub(crate) fn join_guest(
     role: Role,
     id: Value,
     params: &Value,
+    invite: Option<crate::local::LocalInvite>,
 ) -> Result<Initialized, (Value, JoinError)> {
     let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
-    let joined = admit(&mut lock(session), client, role, from);
+    let joined = {
+        let mut guard = lock(session);
+        if invite.as_ref().is_some_and(|i| !i.live()) {
+            Err(JoinError::Locked)
+        } else {
+            let result = admit(&mut guard, client, role, from);
+            if let (Ok((guest, _, _)), Some(invite)) = (&result, invite) {
+                guard.guests.bind(&guest.id, invite);
+            }
+            result
+        }
+    };
     match joined {
         Ok((guest, token, _)) => {
             let body = reply_body(id, Ok(initialize(session, &guest, params)));

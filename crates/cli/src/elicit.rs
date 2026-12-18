@@ -90,7 +90,7 @@ impl Elicitation {
     /// For tests: answers count however fast they come, unless
     /// `human_delay` says otherwise.
     #[cfg(test)]
-    fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
+    pub(crate) fn with_timeout(peer: Peer, timeout: Duration, inbox: bool) -> Self {
         Self {
             peer,
             timeout,
@@ -130,6 +130,37 @@ impl Surface for Elicitation {
                 json!({ "level": "notice", "logger": "duet", "data": text }),
             );
         }
+    }
+
+    fn invite_dialog(
+        &self,
+        heading: &str,
+        path: &std::path::Path,
+    ) -> Option<BoxFuture<'static, ()>> {
+        let path = path.to_str()?;
+        if !self.reach().asks || !path.bytes().all(|b| matches!(b, b' '..=b'~')) {
+            return None;
+        }
+        let width = self.width.unwrap_or_else(line_width);
+        let mut message = wrap(heading, width);
+        // Hard-wrap the path so a space in a directory name is never dropped.
+        for chunk in path.as_bytes().chunks(width) {
+            message.push('\n');
+            message.push_str(std::str::from_utf8(chunk).ok()?);
+        }
+        if message.lines().count() > MAX_LINES {
+            return None;
+        }
+        let params = form(
+            &message,
+            "I've seen the path",
+            "The invite stays active either way.",
+        );
+        let (peer, timeout) = (self.peer.clone(), self.timeout);
+        // This is a receipt, never a grant. No retry or action on the answer.
+        Some(Box::pin(async move {
+            let _ = peer.request("elicitation/create", params, timeout).await;
+        }))
     }
 
     fn can_ask(&self, asked: &Asked) -> bool {
@@ -433,6 +464,25 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn invite_dialog_shows_a_mac_path_whole_at_fallback_width() -> anyhow::Result<()> {
+        let (dialog, mut client) = elicitation(true, Duration::from_secs(5));
+        let path = "/var/folders/ab/cdefghijklmnopqrstuvwx0000gn/T/duet-0123456789abcdef0123456789abcdef/guest-link.txt";
+        let heading = crate::host::invites::heading(duet_protocol::identity::InviteId(2), "Alice");
+        let delivery = dialog
+            .invite_dialog(&heading, path.as_ref())
+            .ok_or_else(|| anyhow::anyhow!("path should fit"))?;
+        let task = tokio::spawn(delivery);
+        let request = client.next().await?;
+        let message = request["params"]["message"].as_str().unwrap_or_default();
+        assert!(message.lines().count() <= MAX_LINES);
+        assert!(message.lines().all(|line| line.len() <= FALLBACK_WIDTH));
+        assert_eq!(message.replace('\n', ""), format!("{heading}{path}"));
+        client.send(json!({"jsonrpc":"2.0","id":request["id"],"result":{"action":"accept","content":{"allow":true}}})).await?;
+        task.await?;
+        Ok(())
+    }
+
     #[test]
     fn long_lines_wrap_and_lose_nothing_but_the_break_spaces() {
         let text = "guest Bob via duet asks: look at the relay test, then rm -rf build\n\nAccept?";
@@ -484,6 +534,45 @@ mod tests {
         assert_eq!(cancelled["method"], "notifications/cancelled");
         assert_eq!(cancelled["params"]["requestId"], request["id"]);
         assert!(!request.to_string().contains("Your agent asks"));
+        Ok(())
+    }
+
+    /// Without an approve pane the dialog is the only place to say yes, so
+    /// both pairing questions must fit the narrowest one with a 24-byte
+    /// agent label, like a pane's process name.
+    #[tokio::test(start_paused = true)]
+    async fn pairing_questions_fit_the_narrowest_dialog() -> anyhow::Result<()> {
+        for first_join in [false, true] {
+            let (mut dialog, mut client) = elicitation(true, ANSWER_TIMEOUT);
+            dialog.width = Some(FALLBACK_WIDTH);
+            let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog)]);
+            let pair = crate::pair::Pair::new("Alice".into())?;
+            let asking: BoxFuture<'_, ()> = if first_join {
+                let mut pending = pair.ask(crate::host::tests::alex(), &supervisor);
+                anyhow::ensure!(pending.is_some(), "no question");
+                Box::pin(async move {
+                    crate::pair::answered(&mut pending).await;
+                })
+            } else {
+                Box::pin(async {
+                    let _ = pair.consent("Claude Code in tmux pane", &supervisor).await;
+                })
+            };
+            // A question too long for the dialog is never sent: the standing
+            // one retries, so bound the wait.
+            let request = tokio::time::timeout(Duration::from_secs(30), async {
+                tokio::select! {
+                    () = asking => anyhow::bail!("answered without a dialog"),
+                    request = client.next() => request,
+                }
+            })
+            .await
+            .map_err(|_| anyhow::anyhow!("no dialog (first join: {first_join})"))??;
+            assert_eq!(
+                request["method"], "elicitation/create",
+                "first join: {first_join}"
+            );
+        }
         Ok(())
     }
 
