@@ -80,6 +80,7 @@ const EVICT_IDLE: Duration = Duration::from_secs(5 * 60);
 
 /// One guest's MCP connection.
 struct Entry {
+    invite: Option<crate::local::LocalInvite>,
     id: String,
     /// The per-guest secret, sent back as `Mcp-Session-Id`.
     token: TokenHash,
@@ -178,6 +179,7 @@ impl Guests {
         self.next_id += 1;
         let now = Instant::now();
         let entry = Entry {
+            invite: None,
             id: format!("g{}", self.next_id),
             token: TokenHash::of(&token),
             client: clean_guest_name(client),
@@ -267,12 +269,28 @@ impl Guests {
         true
     }
 
+    pub(crate) fn bind(&mut self, id: &str, invite: crate::local::LocalInvite) {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) {
+            entry.invite = Some(invite);
+        }
+    }
+
+    pub(crate) fn invite(&self, id: &str) -> Option<crate::local::LocalInvite> {
+        self.entries.iter().find(|e| e.id == id)?.invite.clone()
+    }
+
     /// The guest's own mode, if the host gave it one.
     pub(crate) fn mode_of(&self, id: &str) -> Option<Mode> {
         self.entries
             .iter()
             .find(|entry| entry.id == id)
-            .and_then(|entry| entry.mode)
+            .and_then(|entry| {
+                entry
+                    .invite
+                    .as_ref()
+                    .map(crate::local::LocalInvite::mode)
+                    .or(entry.mode)
+            })
     }
 
     /// Whether the guest with this id is in the session.

@@ -15,10 +15,14 @@ use std::{
 use duet_protocol::{
     Mode,
     guest::{Guest, Role},
+    identity::InviteId,
     wire::{HostMessage, RelayMessage, TermSize, View},
 };
 use serde_json::Value;
-use tokio::{sync::mpsc, time::Instant};
+use tokio::{
+    sync::{mpsc, watch},
+    time::Instant,
+};
 
 use crate::{
     audit::Audit,
@@ -45,10 +49,7 @@ const AUDIT_PLACES: usize = 32;
 #[derive(Clone)]
 pub struct LocalSession {
     session: SharedSession,
-    /// Its guests' requests, limited together as a relay limits one
-    /// address's: a tunnel has no address, and nothing tells one link
-    /// holder's tunnels from another's, so a guest that dials again gets
-    /// no fresh allowance.
+    /// Fallback for callers with just one credential.
     calls: Arc<Mutex<Bucket>>,
 }
 
@@ -87,7 +88,67 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
     }
 }
 
+/// Shared by every tunnel authenticated with the same credential.
+/// The mode reader captures only host policy, never the session lock.
+#[derive(Clone)]
+pub struct LocalInvite {
+    pub id: InviteId,
+    calls: Arc<Mutex<Bucket>>,
+    revoked: Arc<watch::Sender<bool>>,
+    mode: Arc<dyn Fn() -> Mode + Send + Sync>,
+}
+
+impl LocalInvite {
+    pub fn new(id: InviteId, mode: impl Fn() -> Mode + Send + Sync + 'static) -> Self {
+        Self {
+            id,
+            calls: Arc::new(Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now()))),
+            revoked: Arc::new(watch::Sender::new(false)),
+            mode: Arc::new(mode),
+        }
+    }
+
+    #[must_use]
+    pub fn live(&self) -> bool {
+        !*self.revoked.borrow()
+    }
+
+    pub async fn cancelled(&self) {
+        let mut rx = self.revoked.subscribe();
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    pub(crate) fn mode(&self) -> Mode {
+        (self.mode)()
+    }
+}
+
 impl LocalSession {
+    #[must_use]
+    pub fn invite_of(&self, guest: &str) -> Option<LocalInvite> {
+        lock(&self.session)
+            .guests
+            .invite(guest)
+            .filter(LocalInvite::live)
+    }
+
+    /// Serialize invalidation and removal with initialize, including a second
+    /// initialize on a tunnel already in the session.
+    pub fn revoke(&self, invite: &LocalInvite) {
+        let mut session = lock(&self.session);
+        invite.revoked.send_replace(true);
+        for status in session.guests.list() {
+            let guest = status.guest.id;
+            if session
+                .guests
+                .invite(&guest)
+                .is_some_and(|i| i.id == invite.id)
+            {
+                session.apply(HostMessage::Kick { guest });
+            }
+        }
+    }
+
     /// Let at most `count` guests ever join, as `HostMessage::Open`'s
     /// `admit` does on a relay.
     pub fn admit_at_most(&self, count: u32) {
@@ -147,11 +208,23 @@ impl LocalSession {
     /// when the last clone is dropped.
     #[must_use]
     pub fn guest(&self) -> LocalGuest {
+        self.connection(None)
+    }
+
+    #[must_use]
+    pub fn invited(&self, invite: LocalInvite) -> LocalGuest {
+        self.connection(Some(invite))
+    }
+
+    fn connection(&self, invite: Option<LocalInvite>) -> LocalGuest {
         LocalGuest {
             inner: Arc::new(Connection {
                 session: Arc::clone(&self.session),
                 joined: Mutex::new(None),
-                calls: Arc::clone(&self.calls),
+                calls: invite
+                    .as_ref()
+                    .map_or_else(|| self.calls.clone(), |i| i.calls.clone()),
+                invite,
             }),
         }
     }
@@ -167,7 +240,7 @@ struct Connection {
     session: SharedSession,
     /// The guest and its token once it initialized.
     joined: Mutex<Option<(Guest, String)>>,
-    /// The session's allowance for its guests' requests.
+    invite: Option<LocalInvite>,
     calls: Arc<Mutex<Bucket>>,
 }
 
@@ -206,7 +279,7 @@ impl LocalGuest {
     /// `None` for a notification, or once the session expired.
     pub async fn mcp(&self, body: &[u8]) -> Option<String> {
         let session = &self.inner.session;
-        if lock(session).is_expired() {
+        if lock(session).is_expired() || self.inner.invite.as_ref().is_some_and(|i| !i.live()) {
             return None;
         }
         let request = match mcp::parse(body) {
@@ -229,6 +302,7 @@ impl LocalGuest {
                 Role::Guest,
                 id.unwrap_or(Value::Null),
                 &params,
+                self.inner.invite.clone(),
             ) {
                 Ok((reply, guest, token)) => (reply, Some((guest, token))),
                 Err((reply, _)) => (reply, None),
@@ -624,5 +698,40 @@ mod tests {
             message.starts_with("Too many requests"),
             "a new tunnel too: {fresh}"
         );
+    }
+
+    #[tokio::test]
+    async fn invite_rate_survives_redial_and_revocation_is_selective() {
+        let opened = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let session = opened.session;
+        let a = LocalInvite::new(InviteId(1), || Mode::Auto);
+        let b = LocalInvite::new(InviteId(2), || Mode::ReadOnly);
+        let first = session.invited(a.clone());
+        let sibling = session.invited(a.clone());
+        let other = session.invited(b.clone());
+        for guest in [&first, &sibling, &other] {
+            assert!(call(guest, INIT).await.get("result").is_some());
+        }
+        assert_eq!(session.invite_of("g2").unwrap().id, a.id);
+        let ping = r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#;
+        for _ in 0..2 * GUEST_CALLS_PER_MINUTE {
+            if call(&first, ping).await.get("error").is_some() {
+                break;
+            }
+        }
+        drop(first);
+        let redial = session.invited(a.clone());
+        assert!(
+            call(&redial, INIT).await["error"]["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("Too many")
+        );
+        assert!(call(&other, ping).await.get("result").is_some());
+        session.revoke(&a);
+        assert!(session.invite_of("g2").is_none());
+        assert!(sibling.mcp(ping.as_bytes()).await.is_none());
+        assert!(session.invited(a).mcp(INIT.as_bytes()).await.is_none());
+        assert!(call(&other, ping).await.get("result").is_some());
     }
 }
