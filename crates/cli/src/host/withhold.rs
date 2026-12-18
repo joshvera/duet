@@ -72,47 +72,68 @@ fn token(join_link: &str) -> Option<&str> {
         .filter(|token| token.len() >= 16)
 }
 
-/// Finds runs of the token's characters: for each character fed, the
-/// longest stretch of the token that ends there. Characters it does not
-/// count (spaces, line breaks, punctuation, box drawing) are skipped
-/// rather than ending a run, so a token broken over lines or indented
-/// still matches.
+/// Only compare full windows after RUN counted characters in the token's
+/// alphabet. Overlapping windows cover longer matches, even across chunks.
 struct Matcher {
     token: Vec<u8>,
-    /// For each place in the token, the length of the longest stretch of
-    /// it ending at that place and at the last character fed.
-    row: Vec<usize>,
+    alphabet: Box<[bool; 256]>,
+    successors: Box<[u64; 256]>,
+    recent: [u8; RUN],
+    length: usize,
+    #[cfg(test)]
+    scans: usize,
 }
 
 impl Matcher {
     fn new(token: &str) -> Self {
+        let token = token.to_ascii_lowercase().into_bytes();
+        let mut alphabet = Box::new([false; 256]);
+        for &byte in &token {
+            alphabet[usize::from(byte)] = true;
+        }
+        // Folding to six bits can admit extra candidates. Only an
+        // exact window comparison below decides what to mask.
+        let mut successors = Box::new([0; 256]);
+        for pair in token.windows(2) {
+            successors[usize::from(pair[0])] |= 1_u64 << (pair[1] % 64);
+        }
         Self {
-            token: token.to_ascii_lowercase().into_bytes(),
-            row: vec![0; token.len()],
+            successors,
+            token,
+            alphabet,
+            recent: [0; RUN],
+            length: 0,
+            #[cfg(test)]
+            scans: 0,
         }
     }
 
-    /// Whether `byte` is one a token could hold, and so is matched.
+    // Skip formatting, but count punctuation present in the actual token.
     fn counts(&self, byte: u8) -> bool {
-        byte.is_ascii_alphanumeric() || self.token.contains(&byte)
+        byte.is_ascii_alphanumeric() || self.alphabet[usize::from(byte)]
     }
 
-    /// Feed a counted character: the longest run of the token that ends
-    /// with it.
-    fn push(&mut self, byte: u8) -> usize {
+    fn push(&mut self, byte: u8) -> bool {
         let byte = byte.to_ascii_lowercase();
-        let mut longest = 0;
-        // From the end, so `row[at - 1]` is still the last character's.
-        for at in (0..self.token.len()).rev() {
-            let run = match (self.token[at] == byte, at) {
-                (false, _) => 0,
-                (true, 0) => 1,
-                (true, _) => self.row[at - 1] + 1,
-            };
-            self.row[at] = run;
-            longest = longest.max(run);
+        if !self.alphabet[usize::from(byte)] {
+            self.length = 0;
+            return false;
         }
-        longest
+        let previous = self.recent[RUN - 1];
+        if self.successors[usize::from(previous)] & (1_u64 << (byte % 64)) == 0 {
+            self.length = 0;
+        }
+        self.recent.rotate_left(1);
+        self.recent[RUN - 1] = byte;
+        self.length = (self.length + 1).min(RUN);
+        if self.length < RUN {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            self.scans += 1;
+        }
+        self.token.windows(RUN).any(|window| window == self.recent)
     }
 }
 
@@ -128,6 +149,15 @@ pub(crate) fn conversation(text: String, join_link: &str) -> String {
         text
     };
     let mut matcher = Matcher::new(token);
+    // Most snapshots contain no match. Avoid allocating per-character
+    // positions for each invite on that path.
+    if !text
+        .bytes()
+        .any(|byte| matcher.counts(byte) && matcher.push(byte))
+    {
+        return text;
+    }
+    matcher.length = 0;
     // Where each counted character is, and whether it is withheld.
     let mut counted: Vec<(usize, bool)> = Vec::new();
     for (at, c) in text.char_indices() {
@@ -135,10 +165,10 @@ pub(crate) fn conversation(text: String, join_link: &str) -> String {
         if !matcher.counts(byte) {
             continue;
         }
-        let run = matcher.push(byte);
+        let matched = matcher.push(byte);
         counted.push((at, false));
-        if run >= RUN {
-            let from = counted.len() - run;
+        if matched {
+            let from = counted.len() - RUN;
             counted[from..]
                 .iter_mut()
                 .for_each(|(_, held)| *held = true);
@@ -253,17 +283,13 @@ impl Screen {
             if !text || !matcher.counts(byte) {
                 continue;
             }
-            let run = matcher.push(byte);
-            if self.recent.len() == matcher.token.len() {
+            let matched = matcher.push(byte);
+            if self.recent.len() == RUN {
                 self.recent.pop_front();
             }
             self.recent.push_back(at);
-            if run >= RUN {
-                let skip = self.recent.len().saturating_sub(run);
-                self.recent
-                    .iter()
-                    .skip(skip)
-                    .for_each(|&held| bytes[held] = MASK);
+            if matched {
+                self.recent.iter().for_each(|&held| bytes[held] = MASK);
             }
         }
     }
@@ -372,6 +398,30 @@ mod tests {
         let bytes: Vec<&[u8]> = whole.as_bytes().chunks(1).collect();
         let text = String::from_utf8_lossy(&screen(&bytes)).into_owned();
         assert!(!leaks(&text), "{text:?}");
+    }
+
+    #[test]
+    fn ordinary_output_skips_full_token_scans() {
+        let text = "building the workspace… 0123456 tests pending\n".repeat(128);
+        let mut links = Links::default();
+        for n in 0..16 {
+            links.add(SecretString::from(format!(
+                "duet+sheprd://join#{TOKEN}_{n}"
+            )));
+        }
+        let mut bytes = text.clone().into_bytes();
+        links.withhold(LINK, &mut bytes);
+        assert_eq!(bytes, text.as_bytes());
+        assert_eq!(shown(&text), text);
+        for screen in
+            std::iter::once(&links.first).chain(links.others.iter().map(|(_, screen)| screen))
+        {
+            assert_eq!(
+                screen.matcher.as_ref().map_or(0, |m| m.scans),
+                0,
+                "unrelated output scanned against the entire token"
+            );
+        }
     }
 
     #[test]
