@@ -178,3 +178,81 @@ async fn share_guests_and_share_audit_keep_tailnet_nodes_private() -> anyhow::Re
     assert!(report.contains("session_info"), "{report}");
     Ok(())
 }
+
+#[tokio::test]
+async fn private_join_survives_a_full_display() -> anyhow::Result<()> {
+    recover_private_join(false).await
+}
+
+#[tokio::test]
+async fn private_join_survives_a_full_relay_queue_and_late_display() -> anyhow::Result<()> {
+    recover_private_join(true).await
+}
+
+async fn recover_private_join(late: bool) -> anyhow::Result<()> {
+    let (mut link, _first) = local_pair().await?;
+    link.pair = None;
+    let Conn::Local {
+        session,
+        hosted,
+        from_guests,
+    } = &mut link.conn
+    else {
+        bail!("expected local session")
+    };
+    let invite = hosted
+        .first()
+        .context("missing invite")?
+        .on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "private-laptop");
+    let origin = invite.origin().context("missing node")?.to_owned();
+    let session = session.clone();
+    let (local, _questions, mut notes, live) = crate::surface::tests::live_channel();
+    if late {
+        live.store(false, std::sync::atomic::Ordering::Relaxed);
+        for _ in 0..from_guests.capacity() {
+            session.apply(HostMessage::ListGuests);
+        }
+        assert_eq!(from_guests.capacity(), 0);
+    } else {
+        for _ in 0..notes.capacity() {
+            local.show("busy");
+        }
+        assert_eq!(notes.capacity(), 0);
+    }
+    let guest = session.invited(invite.clone());
+    let response = guest
+        .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    assert!(response.is_some());
+    if late {
+        session.replace_connection(&invite);
+        while from_guests.try_recv().is_ok() {}
+    }
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::new(vec![local]),
+        Ledger::new(Cap::default()),
+    ));
+    // The first list is a barrier while the private display is unavailable.
+    let list = guests::list(&tx).await.map_err(anyhow::Error::msg)?;
+    assert_eq!(list.iter().any(|s| s.guest.id == "g2"), !late);
+    while let Ok(note) = notes.try_recv() {
+        assert!(!note.text.contains("private-laptop"));
+    }
+    live.store(true, std::sync::atomic::Ordering::Relaxed);
+    guests::list(&tx).await.map_err(anyhow::Error::msg)?;
+    tx.send(Event::Stop).await?;
+    task.await??;
+    let shown: Vec<_> = std::iter::from_fn(|| notes.try_recv().ok())
+        .filter(|note| note.from_guest)
+        .map(|note| note.text)
+        .collect();
+    assert!(
+        shown.contains(&format!("g2 joined from {origin}")),
+        "{shown:?}"
+    );
+    Ok(())
+}
