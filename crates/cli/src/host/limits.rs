@@ -224,19 +224,17 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<bool> {
-        let first_invite = grant
+        let initial = grant
             .invite
             .as_ref()
-            .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1));
+            .is_some_and(|invite| invite.id == duet_protocol::identity::InviteId(1));
         let result = self.guest_mode(grant, events_tx, supervisor).await?;
         if let Err(reason) = &result {
             supervisor.guest_note(reason);
+        } else if initial {
+            self.finish_pairing();
         }
         let applied = result.is_ok();
-        if applied && first_invite {
-            // A replacement may be waiting for its join notification.
-            self.pair = None;
-        }
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
@@ -257,12 +255,7 @@ impl Link {
             lasting,
         } = grant;
         let identity = match invite {
-            Some(invite) if invite.live() => {
-                if invite.id == duet_protocol::identity::InviteId(1) {
-                    self.pairing = None;
-                }
-                invite.id.to_string()
-            },
+            Some(invite) if invite.live() => invite.id.to_string(),
             None if !matches!(self.conn, super::Conn::Local { .. }) => guest.clone(),
             _ => {
                 return Ok(Err(format!(
@@ -337,7 +330,7 @@ impl Link {
             // The lease key survives reconnect. An unrelated invite's
             // timer must not withdraw the initial pairing grant.
             if guest == duet_protocol::identity::InviteId(1).to_string() {
-                self.pairing = None;
+                self.finish_pairing();
             }
             self.conn
                 .send(&HostMessage::GuestMode { guest, mode: None })
@@ -360,7 +353,7 @@ impl Link {
         let Some((mode, others_keep_theirs)) = self.rights.lease_end(lease) else {
             return Ok(());
         };
-        self.pairing = None;
+        self.finish_pairing();
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         let mut note = format!("bypass ended: guests are now in mode {mode}");
         if others_keep_theirs {

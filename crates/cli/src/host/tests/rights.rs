@@ -7,6 +7,7 @@ use super::*;
 
 mod lease;
 mod listed;
+mod pairing;
 mod reconnect;
 mod slept;
 mod withheld;

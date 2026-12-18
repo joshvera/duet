@@ -127,7 +127,7 @@ impl Pair {
         Ok(())
     }
 
-    pub(crate) fn ask(self, guest: Guest, supervisor: &Supervisor) -> Option<Pending> {
+    pub(crate) fn ask(&self, guest: Guest, supervisor: &Supervisor) -> Option<Pending> {
         let action = Action::RequestMode { mode: Mode::Auto };
         if Self::MODE.decide_as(guest.role, &action) != Decision::AskSupervisor {
             return None;
@@ -138,21 +138,14 @@ impl Pair {
             self.label(),
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
-        Some(Pending {
-            pair: self,
-            guest,
-            answer,
-            invite: None,
-        })
+        Some(Pending { guest, answer })
     }
 }
 
 /// Owned by the link so leaving, kicking or reducing rights withdraws
 /// the question, including a yes that hasn't been applied yet.
 pub(crate) struct Pending {
-    pub(crate) pair: Pair,
     pub(crate) guest: Guest,
-    pub(crate) invite: Option<duet_relay::local::LocalInvite>,
     answer: BoxFuture<'static, Answer>,
 }
 

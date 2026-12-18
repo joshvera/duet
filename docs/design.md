@@ -44,8 +44,10 @@ Unlike recording consent, the auto question stays open without a deadline
 on the bar, approval pane and available harness dialogs. A local surface
 that becomes available or times out gets another chance. The host page
 never gets the question. A denial leaves the guest read-only, and revoke
-ends the share through the usual stop event. Leaving, kicking, changing
-mode or ending the share withdraws the question. See [pairing](pairing.md).
+ends the share through the usual stop event. On disconnect or a refused
+yes, the next join with the same invite gets a fresh question. A kick,
+revocation, successful mode change for the share or paired invite, or
+share end cancels pairing. See [pairing](pairing.md).
 
 ## Relay
 
