@@ -30,9 +30,17 @@ bar and approval pane keep it open. A harness dialog that times out is
 asked again, and a pane that connects later can answer too. The host
 page never receives it. Yes grants auto to every holder of that invite, including
 reconnects. Keys and critical input still ask. No leaves the invite
-read-only without asking again. Ending the recorded share, changing
-mode, kicking the guest or losing that connection withdraws the
-question. Revoking the invite closes all its tunnels.
+read-only without asking again.
+
+If a yes fails, Duet tells you why. The next connection using that same
+invite gets a fresh question. A disconnect before you answer also
+withdraws the old question. Duet never carries a failed yes over to a
+new connection or another invite. A refused manual mode change leaves
+an open question in place.
+
+Ending the recorded share, changing the share or paired invite's mode,
+kicking the paired guest or explicitly revoking the invite ends pairing.
+Revoking the invite closes all its tunnels.
 
 Invite masking is best effort. An agent running as your OS user can read
 the private file and send the secret in base64, hex or reversed. Reserve
