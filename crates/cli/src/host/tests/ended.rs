@@ -190,7 +190,10 @@ enum Change {
 
 async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     let (allow, decision) = std::sync::mpsc::channel();
-    let (chat, commands) = crate::sheprd::fake_chat_after(None, move || {
+    // An expired lease overrides a non-delivery reply before the timer fires.
+    let reply =
+        matches!(change, Change::Expired).then_some(sheprd_chat_protocol::Rejection::NotReady);
+    let (chat, commands) = crate::sheprd::fake_chat_after(reply, move || {
         let _ = decision.recv();
     })?;
     let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();

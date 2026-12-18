@@ -1635,6 +1635,8 @@ waiting in Sheprd until the person decides. If a handoff offer or other
 mode change takes away the guest's right to send the pending prompt, duet
 stops waiting, denies the request, removes the charge and tells the person
 to deny it in Sheprd. Allowing it there still sends it to the agent.
+Once duet receives confirmation that Sheprd delivered the prompt, it
+reports `Done` and keeps the charge even if the guest has since lost access.
 
 Only when the chat answers `unsupported` (Sheprd before revision 6) does
 duet fall back to a plain prompt framed as a guest's, and then only through

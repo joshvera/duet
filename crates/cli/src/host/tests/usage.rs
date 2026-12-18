@@ -110,6 +110,58 @@ async fn sheprd_holds_a_capped_guests_next_prompt() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn sheprd_delivery_survives_a_read_only_downgrade() -> anyhow::Result<()> {
+    confirmed_delivery(Mode::Ask, |rights| {
+        rights.set_share_mode(Mode::ReadOnly, crate::clock::now());
+    })
+    .await
+}
+
+#[tokio::test]
+async fn sheprd_delivery_survives_the_guest_leaving() -> anyhow::Result<()> {
+    confirmed_delivery(Mode::ReadOnly, |rights| rights.forget(&alex().id)).await
+}
+
+async fn confirmed_delivery(mode: Mode, revoke: fn(&Rights)) -> anyhow::Result<()> {
+    let (mut route, _asked, mut reported, _commands) = sheprd_route(None)?;
+    route.ledger = capped();
+    route.rights = Rights::new(mode);
+    if mode == Mode::ReadOnly {
+        route
+            .rights
+            .grant(&alex().id, Mode::Ask, None, crate::clock::now());
+    }
+    let Sink::Sheprd(chat) = &mut route.sink else {
+        bail!("expected a Sheprd chat");
+    };
+    let rights = route.rights.clone();
+    let ledger = route.ledger.clone();
+    let (send, charged) = std::sync::mpsc::channel();
+    chat.after_delivery = Some(Arc::new(move || {
+        assert!(send.send(ledger.budget(Some(&alex())).1).is_ok());
+        revoke(&rights);
+    }));
+    route
+        .clone()
+        .run(1, Decision::AskSupervisor, Some(alex()), prompt("one"))
+        .await;
+    let before = charged.try_recv()?;
+    assert_eq!((before.prompts, before.waiting), (1, true));
+    assert_eq!(
+        route.rights.mode_of(Some(&alex()), crate::clock::now()),
+        Mode::ReadOnly
+    );
+    assert_eq!(
+        (
+            outcome(&mut reported).await,
+            route.ledger.budget(Some(&alex())).1
+        ),
+        (Some(Outcome::Done), before)
+    );
+    Ok(())
+}
+
 /// A prompt the Sheprd chat refuses is taken back: it neither counts nor
 /// keeps the guest waiting on a turn that never comes.
 #[tokio::test]

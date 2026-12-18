@@ -243,6 +243,9 @@ impl Route {
                     ));
                     Some(Outcome::Denied)
                 },
+                // Sheprd already delivered it. Later rights changes cannot
+                // undo delivery or release the guest's charge.
+                Ok(Some(Outcome::Done)) => return self.done(request_id, Outcome::Done).await,
                 // A lease can expire before the link handles its timer,
                 // especially on waking from sleep. Sheprd has answered
                 // already, so do not claim its dialog is still open.
@@ -256,9 +259,7 @@ impl Route {
                 },
                 Ok(outcome) => outcome,
             };
-            if outcome != Some(Outcome::Done) {
-                self.ledger.withdraw(guest.as_ref(), &input, text);
-            }
+            self.ledger.withdraw(guest.as_ref(), &input, text);
             if let Some(outcome) = outcome {
                 return self.done(request_id, outcome).await;
             }

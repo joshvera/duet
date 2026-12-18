@@ -71,6 +71,9 @@ pub(crate) struct SheprdChat {
     waiting: Waiting,
     /// The chat answered `unsupported` to a guest prompt: it is too old.
     legacy: Arc<AtomicBool>,
+    /// Run after delivery is confirmed, before the route processes the reply.
+    #[cfg(test)]
+    pub(crate) after_delivery: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// What connecting returns: the chat, its agent's name, and its
@@ -124,6 +127,8 @@ impl SheprdChat {
                 writer: Arc::new(Mutex::new(stream)),
                 waiting,
                 legacy: Arc::default(),
+                #[cfg(test)]
+                after_delivery: None,
             },
             agent,
             conversation,
@@ -152,7 +157,16 @@ impl SheprdChat {
                 self.legacy.store(true, Ordering::Relaxed);
                 Ok(GuestAck::Unsupported)
             },
-            rejection => Ok(GuestAck::Answered(outcome(rejection))),
+            rejection => {
+                let answer = outcome(rejection);
+                #[cfg(test)]
+                if answer == Outcome::Done
+                    && let Some(after_delivery) = &self.after_delivery
+                {
+                    after_delivery();
+                }
+                Ok(GuestAck::Answered(answer))
+            },
         }
     }
 
