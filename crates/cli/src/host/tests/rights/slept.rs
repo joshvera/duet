@@ -63,12 +63,16 @@ async fn a_guests_own_mode_gains_no_time_while_the_machine_sleeps() -> anyhow::R
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
 
     tokio::time::pause();
-    let grant = Event::GuestMode {
-        guest: "g1".into(),
-        who: "Alex".into(),
-        mode: Some(Mode::Auto),
-        lasting: Some(Duration::from_secs(10 * 60)),
-    };
+    let grant = Event::GuestMode(
+        Grant {
+            invite: None,
+            guest: "g1".into(),
+            who: "Alex".into(),
+            mode: Some(Mode::Auto),
+            lasting: Some(Duration::from_secs(10 * 60)),
+        },
+        None,
+    );
     link.on_event(grant, &events_tx, &sink, &supervisor).await?;
     pass(Duration::from_secs(60)).await;
     assert!(next(&mut events).await.is_none(), "ended inside its time");
@@ -96,12 +100,16 @@ async fn a_bypass_that_runs_out_keeps_guests_own_modes() -> anyhow::Result<()> {
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
 
     tokio::time::pause();
-    let grant = Event::GuestMode {
-        guest: "g1".into(),
-        who: "Alex".into(),
-        mode: Some(Mode::Auto),
-        lasting: None,
-    };
+    let grant = Event::GuestMode(
+        Grant {
+            invite: None,
+            guest: "g1".into(),
+            who: "Alex".into(),
+            mode: Some(Mode::Auto),
+            lasting: None,
+        },
+        None,
+    );
     link.on_event(grant, &events_tx, &sink, &supervisor).await?;
     link.on_event(Event::SetMode(Mode::Bypass), &events_tx, &sink, &supervisor)
         .await?;

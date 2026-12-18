@@ -101,10 +101,17 @@ impl OwnerFile {
         Self::save("host-page.txt", &host_page(link))
     }
 
+    const GUEST_FILE: &str = "guest-link.txt";
+
+    /// Same width as the final path, without creating a directory before consent.
+    pub(crate) fn guest_path_preview() -> std::path::PathBuf {
+        crate::approve::private_dir_path([0; 16]).join(Self::GUEST_FILE)
+    }
+
     /// The guests' paste block, on a share with reviewers: the guest link
     /// would let a reviewer join as a guest.
     pub(crate) fn guest_block(block: &str) -> anyhow::Result<Self> {
-        Self::save("guest-link.txt", block)
+        Self::save(Self::GUEST_FILE, block)
     }
 
     fn save(name: &str, text: &str) -> anyhow::Result<Self> {
@@ -140,10 +147,14 @@ impl Drop for OwnerFile {
 /// An end-to-end encrypted share: no relay can serve its MCP or a page to
 /// fetch, so the block says how to get duet, whose tools join it.
 fn encrypted(whose: &str, label: &str, mode: &str, minutes: u64, link: &str) -> String {
+    let route = if link.starts_with("duet+tailnet:") {
+        "over Tailscale. One node per invite."
+    } else {
+        "through Sheprd's relays. Anyone with the link can join."
+    };
     format!(
         "
-duet: sharing `{label}` ({mode}, {minutes} min), end-to-end encrypted through
-Sheprd's relays. Anyone with the link can join.
+duet: sharing `{label}` ({mode}, {minutes} min), end-to-end encrypted {route}
 
 Paste this in Slack, or straight into an agent:
 ------------------------------------------------------------------------

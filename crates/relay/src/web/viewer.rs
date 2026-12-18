@@ -82,7 +82,7 @@ pub(crate) async fn events(
     };
     let (feed, joined) = {
         let mut guard = lock(&session);
-        let joined = admit(&mut guard, CLIENT, role, client);
+        let joined = admit(&mut guard, CLIENT, role, client, None);
         (guard.changes.feed(), joined)
     };
     let (guest, guest_token) = match joined {

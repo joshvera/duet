@@ -341,20 +341,20 @@ fn a_guest_typing_a_frame_neither_escapes_nor_bills_another() {
     );
     // A delivery matches only its very words, in a channel tag at most.
     let go = Ledger::framed(&alex, "go");
-    assert!(is_turn_of(&go, &go, Form::Framed));
+    assert!(is_turn_of(&go, &go, &Form::Framed));
     assert!(is_turn_of(
         &format!("<channel source=\"duet\">\n{go}\n</channel>"),
         &go,
-        Form::Framed
+        &Form::Framed
     ));
-    assert!(!is_turn_of(&format!("x {go}"), &go, Form::Framed));
-    assert!(!is_turn_of("go", &go, Form::Framed));
+    assert!(!is_turn_of(&format!("x {go}"), &go, &Form::Framed));
+    assert!(!is_turn_of("go", &go, &Form::Framed));
     assert!(!is_turn_of(
         &format!("<channel source=\"duet\">{go}</channel>"),
         &go,
-        Form::Typed
+        &Form::Typed
     ));
-    assert!(!is_turn_of(&go, &go, Form::Untracked));
+    assert!(!is_turn_of(&go, &go, &Form::Untracked));
 }
 
 #[test]
@@ -485,4 +485,18 @@ fn guest_names_reach_reports_and_notes_cleaned() {
             assert!(!text.contains(marker), "{marker} in {text}");
         }
     }
+}
+
+#[test]
+fn named_turn_charges_invite_after_connection_leaves() {
+    let ledger = Ledger::new(Cap::default());
+    ledger.set_measures(Measures::TOKENS_AND_COST);
+    let account = guest("i1", "Alex");
+    ledger.delivered(Some(&account), "hi", Form::Named("g7".into()));
+    let mut meter = Meter::new(&ledger);
+    meter.prompt_by("turn", Some("g7"));
+    meter.spend(None, spent(5, 7, Some(110)));
+    let (_, usage) = ledger.budget(Some(&account));
+    assert_eq!(usage.cost_micros, Some(110));
+    assert!(!usage.waiting);
 }

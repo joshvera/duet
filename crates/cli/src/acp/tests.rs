@@ -853,3 +853,19 @@ async fn code_questions_are_asked_in_the_client_dialog() -> anyhow::Result<()> {
     assert_eq!(answer.await?, Answer::Once);
     Ok(())
 }
+
+#[tokio::test]
+async fn guest_notes_cannot_evict_private_invite_paths() {
+    let rig = rig();
+    let dialog = ClientDialog::new(rig.proxy.clone());
+    assert!(dialog.private_note("private path"));
+    for _ in 0..16 {
+        dialog.show_from_guest("guest post");
+    }
+    let supervisor = crate::surface::Supervisor::new(vec![std::sync::Arc::new(dialog)]);
+    supervisor.private_guest_note("private node");
+    let notes = rig.proxy.notes();
+    assert!(notes.iter().any(|note| note == "private node"));
+    assert!(notes.iter().any(|note| note == "private path"));
+    assert!(notes.iter().any(|note| note == "guest post"));
+}

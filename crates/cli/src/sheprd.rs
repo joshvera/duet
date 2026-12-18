@@ -522,7 +522,12 @@ mod tests {
         };
         assert!(
             ledger
-                .admit(Some(&alex), &add, crate::usage::Form::Named, "add a test")
+                .admit(
+                    Some(&alex),
+                    &add,
+                    crate::usage::Form::Named(alex.id.clone()),
+                    "add a test"
+                )
                 .is_ok()
         );
         assert!(

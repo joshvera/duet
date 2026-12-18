@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{opening::*, *};
-use crate::recording::Store;
+use crate::{code, recording::Store};
 
 mod admit;
 mod ended;
@@ -807,3 +807,65 @@ async fn review_notes_reach_surfaces_as_guests_notes() -> anyhow::Result<()> {
 mod usage;
 
 mod rights;
+
+#[tokio::test]
+async fn sheprd_conversation_keeps_tailnet_origin_private() -> anyhow::Result<()> {
+    use duet_protocol::identity::{Ceiling, InviteId};
+    use sheprd_chat_protocol::{Command, Entry, EntryId, EntryKind, Transcript};
+
+    let session = duet_relay::local::open(
+        Mode::Auto,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    )
+    .session;
+    let rights = Rights::local(Mode::Auto, session.clone());
+    let invite = rights
+        .register(InviteId(1), Ceiling(Mode::Auto))
+        .on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "private-laptop");
+    let connection = session.invited(invite);
+    connection
+        .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    let (mut route, _asked, mut reported, commands) = sheprd_route(None)?;
+    route.ended = route.ended.for_guest(&rights, Some(&alex()));
+    assert!(
+        route
+            .ended
+            .invite()
+            .context("missing invite")?
+            .origin()
+            .is_some_and(|s| s.contains("private-laptop"))
+    );
+    route
+        .run(
+            1,
+            Decision::AskSupervisor,
+            Some(alex()),
+            prompt("add a test"),
+        )
+        .await;
+    assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
+    let Command::GuestPrompt { text, guest } = commands.try_recv()? else {
+        bail!("missing guest prompt");
+    };
+    let mut transcript: Transcript = serde_json::from_value(serde_json::json!({"agent":"Claude"}))?;
+    transcript.entries.push(Entry {
+        id: EntryId(1),
+        kind: EntryKind::User {
+            text,
+            files: 0,
+            note: None,
+            guest: Some(guest),
+        },
+    });
+    let shown = crate::sheprd::render(&transcript).text;
+    assert!(!shown.contains("private-laptop"), "{shown}");
+    assert!(
+        shown.contains("### Guest Alex (g1) via duet\nadd a test"),
+        "{shown}"
+    );
+    Ok(())
+}

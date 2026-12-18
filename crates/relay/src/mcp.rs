@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
+    audit::AuditGuest,
     client::Client,
     guest::{JoinError, Joined, authenticate, summary},
     metrics::Refusal,
@@ -74,7 +75,7 @@ pub(crate) async fn handle(
         let Some(id) = request.id else {
             return StatusCode::BAD_REQUEST.into_response();
         };
-        return match join_guest(&session, client, role, id, &request.params) {
+        return match join_guest(&session, client, role, id, &request.params, None) {
             Ok((body, _, token)) => {
                 let Ok(header) = HeaderValue::from_str(&token) else {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -133,6 +134,9 @@ pub(crate) async fn answer(
     let tool = serde_json::from_value::<GuestTool>(call.params["name"].clone()).ok();
     // Code reads name a path: the audit keeps it, never what was read.
     let path = audited_path(tool, &call.params["arguments"]);
+    let invite = tool_call
+        .then(|| lock(session).guests.invite(&guest.id))
+        .flatten();
     let outcome = match call.method {
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools::offered(session, guest.role) })),
@@ -146,10 +150,14 @@ pub(crate) async fn answer(
     };
     let reply = reply_body(call.id, outcome).to_string();
     if tool_call {
+        let audit_guest = AuditGuest {
+            guest,
+            origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
+        };
         let sizes = (call.size, reply.len());
         lock(session)
             .audit
-            .call(guest, client, tool, audited, sizes, path);
+            .call(audit_guest, client, tool, audited, sizes, path);
     }
     reply
 }
@@ -244,6 +252,7 @@ pub(crate) fn admit(
     client: &str,
     role: Role,
     from: Client,
+    invite: Option<crate::local::LocalInvite>,
 ) -> Result<Joined, JoinError> {
     let joined = session.guests.join(client, role);
     match &joined {
@@ -255,7 +264,16 @@ pub(crate) fn admit(
                     change: GuestChange::Left,
                 });
             }
-            session.audit.joined(guest, from);
+            session.audit.joined(
+                AuditGuest {
+                    guest,
+                    origin: invite.as_ref().and_then(crate::local::LocalInvite::origin),
+                },
+                from,
+            );
+            if let Some(invite) = invite {
+                session.guests.bind(&guest.id, invite);
+            }
             let _ = session.notify(RelayMessage::GuestChanged {
                 guest: guest.clone(),
                 change: GuestChange::Joined,
@@ -275,9 +293,17 @@ pub(crate) fn join_guest(
     role: Role,
     id: Value,
     params: &Value,
+    invite: Option<crate::local::LocalInvite>,
 ) -> Result<Initialized, (Value, JoinError)> {
     let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
-    let joined = admit(&mut lock(session), client, role, from);
+    let joined = {
+        let mut guard = lock(session);
+        if invite.as_ref().is_some_and(|i| !i.live()) {
+            Err(JoinError::Locked)
+        } else {
+            admit(&mut guard, client, role, from, invite)
+        }
+    };
     match joined {
         Ok((guest, token, _)) => {
             let body = reply_body(id, Ok(initialize(session, &guest, params)));

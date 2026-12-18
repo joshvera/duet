@@ -81,12 +81,12 @@ impl Measures {
 /// How a delivered prompt shows in the source, so its turn is matched
 /// only in the exact form the sink wrote it: guest text is untrusted, and
 /// duet's frame is public.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Form {
     /// Starts no turn of its own (the inbox): nothing to match.
     Untracked,
     /// The source names the guest on the turn itself (a Sheprd chat).
-    Named,
+    Named(String),
     /// Typed into a terminal, framed on one line (`framing::line`): the
     /// turn is exactly those words.
     Typed,
@@ -369,7 +369,7 @@ impl Ledger {
         let index = inner
             .pending
             .iter()
-            .position(|pending| is_turn_of(turn, &pending.text, pending.form))?;
+            .position(|pending| is_turn_of(turn, &pending.text, &pending.form))?;
         inner.pending.remove(index).map(|pending| pending.guest)
     }
 
@@ -382,9 +382,9 @@ impl Ledger {
         if let Some(index) = inner
             .pending
             .iter()
-            .position(|pending| pending.guest == id && pending.form == Form::Named)
+            .position(|pending| matches!(&pending.form, Form::Named(source) if source == id))
         {
-            inner.pending.remove(index);
+            return inner.pending.remove(index).map(|pending| pending.guest);
         }
         inner.accounts.contains_key(id).then(|| id.to_owned())
     }
@@ -489,7 +489,7 @@ impl Inner {
                 .into_iter()
                 .partition(|pending| {
                     let lasts = match pending.form {
-                        Form::Named => NAMED_FOR,
+                        Form::Named(_) => NAMED_FOR,
                         _ => PENDING_FOR,
                     };
                     now.duration_since(pending.at) < lasts
@@ -640,13 +640,13 @@ pub(crate) fn dollars_to_micros(dollars: f64) -> Option<u64> {
 /// message wraps them in its tag). The frame names the guest, and guest
 /// text inside is defused so it cannot hold a frame of its own: no guest
 /// can write words that read as another's delivery, or hide its own.
-fn is_turn_of(turn: &str, sent: &str, form: Form) -> bool {
+fn is_turn_of(turn: &str, sent: &str, form: &Form) -> bool {
     let (turn, sent) = (turn.trim(), sent.trim());
     if sent.is_empty() {
         return false;
     }
     match form {
-        Form::Untracked | Form::Named => false,
+        Form::Untracked | Form::Named(_) => false,
         Form::Typed => turn == sent,
         Form::Framed => {
             let turn = match turn.strip_prefix("<channel ") {

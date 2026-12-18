@@ -156,8 +156,8 @@ pub(crate) async fn offer(
     match offered.try_recv() {
         Ok(true) => Ok(report(&package, &who, then, &summary)),
         Ok(false) => Err(
-            "Not handed off: the relay refused the package as over its limits. Guests remain \
-             read-only."
+            "Not handed off: the relay or duet refused the package, as over \
+             the relay's limits or because it appears to contain an invite. Guests remain read-only."
                 .into(),
         ),
         Err(_) => Err(

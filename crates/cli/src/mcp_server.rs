@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use tokio::{io::BufReader, sync::mpsc, task::JoinHandle};
 
 use crate::{
-    Route, Transport, approve,
+    Route, Transport,
     audit::AuditLog,
     catalog::{self, DuetCommand, MAX_TTL_MINUTES},
     channel,
@@ -36,6 +36,7 @@ use crate::{
     usage::{self, Ledger},
 };
 
+mod display;
 mod joined;
 mod reply;
 
@@ -64,7 +65,7 @@ struct Active {
     /// Whether guests may read the repository's code.
     code: CodeAccess,
     ttl: Duration,
-    link: String,
+    link: Option<String>,
     /// The person's name, for whose session the paste block says it is.
     host_name: Option<String>,
     /// The recording file, when recording.
@@ -125,6 +126,7 @@ struct CreateArgs {
     mode: Option<Mode>,
     ttl_minutes: Option<u64>,
     via: Option<Transport>,
+    tailnet_node: Option<duet_protocol::identity::StableNodeId>,
     code: Option<CodeAccess>,
     max_guest_tokens: Option<u64>,
     max_guest_cost_usd: Option<f64>,
@@ -139,18 +141,17 @@ impl CreateArgs {
         let Some(name) = self.pair.take() else {
             return Ok(None);
         };
-        let pair = Pair::new(name)?;
+        let pair = Pair::new(name)?.via(self.via.unwrap_or(Pair::VIA))?;
         anyhow::ensure!(
             self.mode.is_none_or(|mode| mode == Pair::MODE)
-                && self.via.is_none_or(|via| via == Pair::VIA)
                 && self.ttl_minutes.is_none_or(|ttl| ttl == Pair::MINUTES)
                 && self.record.is_none_or(|record| record == Pair::RECORD)
                 && !self.reviewer,
-            "pair requires mode read-only, via sheprd, ttl_minutes 120, record true and no reviewer"
+            "pair requires mode read-only, via sheprd or tailnet, ttl_minutes 120, record true and no reviewer"
         );
         self.mode = Some(Pair::MODE);
         self.ttl_minutes = Some(Pair::MINUTES);
-        self.via = Some(Pair::VIA);
+        self.via.get_or_insert(Pair::VIA);
         self.record = Some(Pair::RECORD);
         Ok(Some(pair))
     }
@@ -494,6 +495,27 @@ async fn call(
                 Err(message) => error_result(message),
             }
         },
+        "share_invite" | "share_revoke" => {
+            let Some(share) = active.as_ref() else {
+                return error_result("Not shared.".into());
+            };
+            let issue = name == "share_invite";
+            let field = if issue { "name" } else { "invite" };
+            let Some(query) = params["arguments"][field].as_str() else {
+                return error_result(format!("Missing {field}."));
+            };
+            let pin = match params["arguments"].get("tailnet_node") {
+                Some(value) if issue => match serde_json::from_value(value.clone()) {
+                    Ok(pin) => Some(pin),
+                    Err(_) => return error_result("Invalid tailnet_node.".into()),
+                },
+                _ => None,
+            };
+            match host::invites::control(&share.events, issue, query, pin).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_kick" => {
             let Some(share) = active.as_ref() else {
                 return ok("Not shared.".into());
@@ -501,7 +523,7 @@ async fn call(
             let Some(query) = params["arguments"]["guest"].as_str() else {
                 return error_result("Say which guest: a name or an id from share_guests.".into());
             };
-            match guests::kick(&share.events, query).await {
+            match guests::kick(&share.events, &share.rights, query).await {
                 Ok(text) => ok(text),
                 Err(message) => error_result(message),
             }
@@ -665,7 +687,17 @@ async fn create(
     ledger
         .measurable(&cap)
         .map_err(|message| anyhow::anyhow!("not shared: {message}"))?;
-    let via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
+    let mut via = relay.via(args.via.unwrap_or_else(|| relay.transport()))?;
+    if let Some(pin) = args.tailnet_node {
+        let host::Via::Tailnet(expected) = &mut via else {
+            anyhow::bail!("tailnet_node requires tailnet")
+        };
+        anyhow::ensure!(
+            expected.as_ref().is_none_or(|id| id == &pin),
+            "conflicting tailnet node pins"
+        );
+        *expected = Some(pin);
+    }
     let (events_tx, events_rx) = mpsc::channel(256);
     // The person is asked in the harness's own dialog when it has one
     // (opencode's session forms, else MCP elicitation), then in a
@@ -687,21 +719,21 @@ async fn create(
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane = match source.takes_input {
-        true => source::person_pane(harness::detect().as_ref()).await,
-        false => None,
-    };
+    let person_pane =
+        match source.takes_input || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
+            true => source::person_pane(harness::detect().as_ref()).await,
+            false => None,
+        };
     let pane = person_pane.is_some();
-    let mut starting = None;
-    if let Some(pair) = &pair {
-        if let Some(found) = &person_pane {
-            let pane = approval_pane(found, None, &events_tx).await?;
-            surfaces.push(pane.surface.clone());
-            starting = Some(pane);
-        }
-        pair.consent(&source.label, &Supervisor::new(surfaces.clone()))
-            .await?;
-    }
+    let mut starting = display::prepare(
+        &via,
+        pair.as_ref(),
+        &source.label,
+        person_pane.as_ref(),
+        &mut surfaces,
+        &events_tx,
+    )
+    .await?;
     let offer = match &pair {
         Some(pair) => pair.offer(code),
         None => host::Offer {
@@ -733,24 +765,28 @@ async fn create(
         None => None,
     };
     let host_name = crate::person::name().await;
-    let guest_block_file = match &review_link {
-        Some(_) => Some(invite::OwnerFile::guest_block(&invite::banner(
-            &source.label,
-            mode,
-            ttl,
-            &join_link,
-            host_name.as_deref(),
-        ))?),
-        None => None,
-    };
+    // Other invite holders can see this conversation. Never publish the
+    // first credential (which may have the pairing grant) into it.
+    let mut guest_block_file =
+        if review_link.is_some() || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
+            Some(invite::OwnerFile::guest_block(&invite::banner(
+                &source.label,
+                mode,
+                ttl,
+                &join_link,
+                host_name.as_deref(),
+            ))?)
+        } else {
+            None
+        };
     let audit = link.audit.clone();
     let rights = link.rights.clone();
     let room = link.room.clone();
 
-    if pair.is_none()
+    if starting.is_none()
         && let Some(found) = &person_pane
     {
-        let pane = approval_pane(found, Some(&join_link), &events_tx).await?;
+        let pane = display::approval_pane(found, Some(&join_link), &events_tx).await?;
         surfaces.push(pane.surface.clone());
         starting = Some(pane);
     }
@@ -758,16 +794,25 @@ async fn create(
         pane.started(&join_link);
     }
     link.pair = pair;
-    source.start_feed(events_tx.clone());
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
+    let delivery = link.first_file(&supervisor, &mut guest_block_file)?;
+    source.start_feed(events_tx.clone());
     let closer = link.closer();
-    let task = tokio::spawn(link.run(
+    let mut task = tokio::spawn(link.run(
         events_rx,
         events_tx.clone(),
         source.sink.clone(),
         supervisor.clone(),
         ledger.clone(),
     ));
+    // A receipt can outlast a short share. Serve guests in the meantime.
+    tokio::select! {
+        biased;
+        _ = &mut task => {
+            anyhow::bail!("Share ended during invite delivery.");
+        },
+        () = delivery => {},
+    }
     Ok(Active {
         host_name,
         label: source.label.clone(),
@@ -778,7 +823,7 @@ async fn create(
         posts: String::new(),
         code,
         ttl,
-        link: join_link,
+        link: (!matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_))).then_some(join_link),
         recording,
         review_link,
         reviews,
@@ -793,27 +838,6 @@ async fn create(
         closer,
         task,
     })
-}
-
-async fn approval_pane(
-    found: &crate::pane::Found,
-    link: Option<&str>,
-    events: &mpsc::Sender<Event>,
-) -> anyhow::Result<approve::StartingPane> {
-    let socket = approve::private_socket_path()?;
-    let mut pane = approve::StartingPane::bind(socket.clone(), link, events.clone())?;
-    let exe = std::env::current_exe()?.to_string_lossy().into_owned();
-    let approver = [
-        exe,
-        "approve".into(),
-        "--socket".into(),
-        socket.to_string_lossy().into_owned(),
-    ];
-    found.pane.split_below(&approver).await?;
-    if link.is_none() {
-        tokio::time::timeout(Duration::from_secs(10), &mut pane.connected).await??;
-    }
-    Ok(pane)
 }
 
 /// Code access a share started by the agent gets. The model asks for it,
@@ -838,131 +862,4 @@ fn supervisor(
 }
 
 #[cfg(test)]
-mod tests {
-    use duet_protocol::{Input, wire::HostMessage};
-
-    use super::*;
-    use crate::{
-        host::Answer,
-        page::Page,
-        surface::{Asked, Request as Asking},
-    };
-
-    #[test]
-    fn an_agent_cannot_open_the_code_without_the_person() -> anyhow::Result<()> {
-        assert_eq!(agent_code_access(None), CodeAccess::Ask);
-        assert_eq!(agent_code_access(Some(CodeAccess::Off)), CodeAccess::Off);
-        assert_eq!(
-            agent_code_access(Some(CodeAccess::On)),
-            CodeAccess::Ask,
-            "a prompt injection asking for on still asks the person"
-        );
-        let args: CreateArgs = serde_json::from_value(json!({ "code": "off" }))?;
-        assert_eq!(args.code, Some(CodeAccess::Off));
-        Ok(())
-    }
-
-    #[test]
-    fn opencode_1_shares_say_guests_cannot_send() {
-        let text = approvals(Kind::Inbox, false, true, true);
-        assert!(text.contains("guests can read what you post but not send"));
-        assert!(approvals(Kind::Transcript, true, true, false).contains("as a duet question"));
-    }
-
-    #[tokio::test]
-    async fn the_host_page_cannot_approve_input_a_source_refuses() {
-        let (page, mut out) = Page::new();
-        page.set_open(true);
-        let asked = Asked {
-            who: "guest Bob (codex, g2)".into(),
-            request: Asking::Input(Input::Prompt {
-                text: "run the tests".into(),
-            }),
-        };
-        let page: Arc<dyn Surface> = Arc::new(page);
-        let refusing = supervisor(Vec::new(), Some(page.clone()), false);
-        let refused = tokio::time::timeout(Duration::from_secs(1), refusing.ask(&asked)).await;
-        assert!(matches!(refused, Ok(Answer::Unavailable)), "{refused:?}");
-        assert!(out.try_recv().is_err(), "the page was asked");
-        let taking = supervisor(Vec::new(), Some(page), true);
-        drop(taking.ask(&asked));
-        assert!(
-            matches!(out.try_recv(), Ok(HostMessage::PageAsk { .. })),
-            "the page is asked when the source takes input"
-        );
-    }
-
-    #[test]
-    fn share_takes_a_transport() -> anyhow::Result<()> {
-        let args: CreateArgs = serde_json::from_value(json!({ "via": "sheprd" }))?;
-        assert_eq!(args.via, Some(Transport::Sheprd));
-        let args: CreateArgs = serde_json::from_value(json!({}))?;
-        assert_eq!(args.via, None);
-        assert!(!args.reviewer);
-        let args: CreateArgs = serde_json::from_value(json!({ "reviewer": true }))?;
-        assert!(args.reviewer);
-        assert!(serde_json::from_value::<CreateArgs>(json!({ "via": "carrier pigeon" })).is_err());
-        let recorded: CreateArgs = serde_json::from_value(json!({ "record": true }))?;
-        assert_eq!(recorded.record, Some(true));
-        assert!(recording_note(None).is_empty());
-        assert!(
-            recording_note(Some(std::path::Path::new("/r/x.cast")))
-                .contains("Recording to /r/x.cast")
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn other_tool_replies_tell_the_agent_about_waiting_messages() {
-        assert_eq!(inbox_note("share_status", 0), None);
-        assert_eq!(inbox_note("share_inbox", 2), None);
-        assert_eq!(inbox_note("share_wait", 1), None);
-        let one = inbox_note("share_status", 1).unwrap_or_default();
-        assert!(one.starts_with("duet: 1 guest message the user approved waits in share_inbox"));
-        let two = inbox_note("share_guests", 2).unwrap_or_default();
-        assert!(two.starts_with("duet: 2 guest messages the user approved wait in share_inbox"));
-    }
-
-    #[test]
-    fn replies_count_unread_reviews_but_never_quote_them() {
-        assert_eq!(reviews_note("share_status", 0), None);
-        assert_eq!(reviews_note("share_reviews", 3), None);
-        let one = reviews_note("share_guests", 1).unwrap_or_default();
-        assert!(
-            one.starts_with("duet: 1 new review note from a reviewer"),
-            "{one}"
-        );
-    }
-
-    #[test]
-    fn a_channel_server_never_agrees_to_the_stateless_revision() {
-        let version = |requested: &str| {
-            initialize(&json!({ "protocolVersion": requested }), DuetCommand::Slash)["protocolVersion"].clone()
-        };
-        assert_eq!(version("2025-11-25"), "2025-11-25");
-        assert_eq!(version("2025-06-18"), "2025-06-18");
-        assert_eq!(version("2026-07-28"), "2025-11-25");
-        assert_eq!(version("1999-01-01"), "2025-11-25");
-        assert_eq!(
-            initialize(&json!({}), DuetCommand::Slash)["protocolVersion"],
-            "2025-11-25"
-        );
-        assert_eq!(
-            initialize(&json!({}), DuetCommand::Slash)["capabilities"]["experimental"]
-                [channel::CAPABILITY],
-            json!({})
-        );
-    }
-
-    #[test]
-    fn codex_is_told_to_type_its_skill() {
-        let params = json!({ "clientInfo": { "name": "codex-mcp-client", "version": "0.171.0" } });
-        let command = Client::from_initialize(&params).command;
-        let instructions = initialize(&params, command)["instructions"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned();
-        assert!(instructions.contains("`$duet inbox`"), "{instructions}");
-        assert!(!instructions.contains("/duet"), "{instructions}");
-    }
-}
+mod tests;

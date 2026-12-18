@@ -9,10 +9,10 @@
 //!
 //! One share, from the host's side:
 //!
-//! 1. Make a fresh P-256 relay key (the route), fresh tunnel keys, and a
-//!    32-byte secret; derive from the secret the guest's dial key and
+//! 1. Make a fresh P-256 relay key (the route), fresh tunnel keys, and per-invite
+//!    32-byte secrets; derive from the secret the guest's dial key and
 //!    tunnel key ([`keys`]).
-//! 2. Listen on each relay and name only that dial key ([`host`]).
+//! 2. Listen on each relay and name all live dial keys ([`host`]).
 //! 3. Put relays, route, tunnel fingerprint, and secret in the link
 //!    ([`link`]).
 //! 4. On each dial, send the tunnel identity, accept the handshake only
@@ -23,6 +23,7 @@
 
 mod dial;
 mod host;
+mod invites;
 mod keys;
 pub(crate) mod lines;
 mod link;
@@ -30,7 +31,9 @@ mod relays;
 mod serve;
 
 pub(crate) use dial::{Dialed, Keep, dial};
-pub(crate) use host::{Hosted, host};
+#[cfg(test)]
+pub(crate) use host::prepare;
+pub(crate) use host::{Hosted, direct::tailnet, host};
 pub(crate) use link::Invite;
 pub(crate) use relays::choose as choose_relays;
 #[cfg(test)]

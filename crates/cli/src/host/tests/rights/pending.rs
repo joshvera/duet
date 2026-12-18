@@ -11,7 +11,7 @@ async fn stop_on_take_needs_no_queued_stop_or_spare_capacity() -> anyhow::Result
 }
 
 async fn stop_on_take(queue_stop: bool) -> anyhow::Result<()> {
-    let (mut link, _guest) = local_share(Mode::ReadOnly).await;
+    let (mut link, _guest) = offers::local_share(Mode::ReadOnly).await?;
     let (tx, mut rx) = mpsc::channel(if queue_stop { 2 } else { 1 });
     let supervisor = Supervisor::default();
     let sink = Sink::Inbox(Default::default());
@@ -51,7 +51,7 @@ async fn read_only_blocks_relay_input_still_waiting_for_approval() -> anyhow::Re
 }
 
 async fn pending_input(offer: bool) -> anyhow::Result<()> {
-    let (mut link, _guest) = local_share(Mode::Ask).await;
+    let mut link = relay_guest_link(Mode::Ask).await?;
     let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
     let (tx, mut rx) = mpsc::channel(8);
@@ -94,7 +94,7 @@ async fn pending_input(offer: bool) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_display_acknowledgement_cannot_replace_newly_required_approval() -> anyhow::Result<()> {
-    let (mut link, _guest) = local_share(Mode::Auto).await;
+    let mut link = relay_guest_link(Mode::Auto).await?;
     let (surface, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![surface]);
     let (tx, mut rx) = mpsc::channel(8);
@@ -121,5 +121,41 @@ async fn a_display_acknowledgement_cannot_replace_newly_required_approval() -> a
     );
     assert!(questions.try_recv().is_err());
     assert!(inbox.take().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn approval_uses_the_live_invite_grant_on_both_transports() -> anyhow::Result<()> {
+    for tailnet in [false, true] {
+        let (mut link, _connection) = local_pair_via(tailnet).await?;
+        let id = link.rights.identity(&alex().id).context("missing invite")?;
+        link.rights
+            .grant(&alex().id, Mode::Ask, None, crate::clock::now())
+            .context("grant")?;
+        let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![surface]);
+        let (tx, mut rx) = mpsc::channel(8);
+        let inbox = crate::inbox::Inbox::default();
+        let sink = Sink::Inbox(inbox.clone());
+        let ledger = Ledger::new(Cap::default());
+        for (request_id, expected) in [(1, Outcome::Done), (2, Outcome::Denied)] {
+            let input = RelayMessage::Input {
+                request_id,
+                input: prompt("continue"),
+                guest: Some(alex()),
+            };
+            link.on_relay(input, &tx, &sink, &supervisor, &ledger)
+                .await?;
+            let question = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+                .await?
+                .context("missing input question")?;
+            if expected == Outcome::Denied {
+                assert!(link.rights.clear(&id));
+            }
+            assert!(question.reply.send(Answer::Once).is_ok());
+            assert_eq!(outcome(&mut rx).await, Some(expected));
+        }
+        assert_eq!(inbox.len(), 1);
+    }
     Ok(())
 }

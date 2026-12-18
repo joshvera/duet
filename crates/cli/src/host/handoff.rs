@@ -42,6 +42,31 @@ pub(crate) struct State {
 }
 
 impl Link {
+    fn contains_invite(&self, package: &Package) -> bool {
+        let unsafe_text = |text: &str| self.mask_text(text.to_owned()) != text;
+        unsafe_text(&package.from)
+            || unsafe_text(&package.note)
+            || unsafe_text(&package.conversation)
+            || package.git.as_ref().is_some_and(|git| {
+                // Inspect the wire fields directly. Rendering can encode
+                // patch lines or normalize text before the check.
+                unsafe_text(&git.committed)
+                    || unsafe_text(&git.uncommitted)
+                    || unsafe_text(&git.head)
+                    || git.branch.as_deref().is_some_and(unsafe_text)
+                    || git.pushed.as_deref().is_some_and(unsafe_text)
+                    || git
+                        .base
+                        .as_ref()
+                        .is_some_and(|base| unsafe_text(&base.name) || unsafe_text(&base.commit))
+                    || git
+                        .commits
+                        .iter()
+                        .any(|commit| unsafe_text(&commit.sha) || unsafe_text(&commit.subject))
+                    || git.withheld.iter().any(|path| unsafe_text(path))
+            })
+    }
+
     pub(super) async fn refuses_raise(&mut self, mode: Mode, supervisor: &Supervisor) -> bool {
         if (!self.handoff.stopping && self.handoff.after.is_none()) || mode.allowed_during_handoff()
         {
@@ -78,7 +103,15 @@ impl Link {
             } => {
                 // A guest can take the package as soon as the relay sees it.
                 // HandoffTaken is best effort, even for a stop request.
-                self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
+                // Withdraw a stale question, but keep pairing armed for the next join.
+                self.pairing = None;
+                self.apply_mode(Mode::ReadOnly, events_tx, supervisor)
+                    .await?;
+                // Reject the whole package. Editing a patch would corrupt it.
+                if self.contains_invite(&package) {
+                    let _ = kept.send(false);
+                    return Ok(());
+                }
                 // Replies to offers have no ids. Only one may be in flight.
                 if self.handoff.offered.is_some() {
                     self.note(

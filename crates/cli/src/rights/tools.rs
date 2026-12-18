@@ -77,11 +77,23 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             guest.name, guest.id
         ));
     }
+    let bound = share.rights.invite(&guest.id);
+    if !share
+        .rights
+        .permits(&guest.id, mode.unwrap_or(Mode::ReadOnly))
+    {
+        return Err("Guest disconnected or mode exceeds the invite ceiling.".into());
+    }
     let lasting = lasting(mode, args.minutes)?;
     let now = crate::clock::now();
-    let share_mode = share.rights.share_mode();
-    let keeps = share.rights.lasting_share_mode();
-    let who = guests::who(Some(&guest));
+    let share_mode = share.rights.fallback(&guest.id, share.rights.share_mode());
+    let keeps = share
+        .rights
+        .fallback(&guest.id, share.rights.lasting_share_mode());
+    let mut who = guests::who(Some(&guest));
+    if let Some(invite) = &bound {
+        who.push_str(&format!(" and all holders of invite {}", invite.id));
+    }
     // Judged twice: against what the guest and the share have now, and
     // against what they keep once a running share bypass ends, which
     // takes no guest's own mode back (`Rights::lease_end`). So a grant
@@ -113,23 +125,27 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             (Some(mode), None) => format!("give {who} mode {mode}"),
             (None, _) => format!("put {who} back on {then}"),
         };
-        confirm(share, change, bypass_now || bypass_later).await?;
+        let approval = confirm(share, change, bypass_now || bypass_later);
+        if let Some(invite) = &bound {
+            tokio::select! {
+                biased;
+                () = invite.cancelled() => return Err("Invite revoked.".into()),
+                answer = approval => answer?,
+            }
+        } else {
+            approval.await?;
+        }
     }
-    send(
-        share,
-        Event::GuestMode {
-            guest: guest.id.clone(),
-            who,
-            mode,
-            lasting,
-        },
-    )
+    crate::host::Grant {
+        guest: guest.id.clone(),
+        invite: bound,
+        who,
+        mode,
+        lasting,
+    }
+    .send(share.events)
     .await?;
-    if mode.is_some_and(|requested| {
-        requested != share.rights.mode_of(Some(&guest), crate::clock::now())
-    }) {
-        return Err(MODE_NOT_APPLIED.into());
-    }
+    guests::applied(share.events).await?;
     Ok(match (mode, lasting) {
         (Some(mode), Some(lasting)) => format!(
             "{} ({}) now has mode {mode} for {} min, then goes back to {then}.",
@@ -274,12 +290,14 @@ pub(crate) fn describe_list(
         .iter()
         .map(|status| {
             let id = &status.guest.id;
+            let account = rights.identity(id);
             let rights = match status.guest.role {
                 Role::Reviewer => rights.describe_reviewer(id, now),
                 Role::Guest => rights.describe_guest(id, now),
             };
             let usage = ledger
-                .map(|ledger| guests::usage_note(ledger, id))
+                .zip(account)
+                .map(|(ledger, key)| guests::usage_note(ledger, &key))
                 .unwrap_or_default();
             format!("{}; {rights}{usage}", guests::row(status))
         })
@@ -413,20 +431,15 @@ mod tests {
                     Event::ListGuests(reply) => {
                         let _ = reply.send(guests.clone());
                     },
+                    Event::GuestMode(grant, reply) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                        let _ = seen_tx.send(Event::GuestMode(grant, None));
+                    },
                     other => {
-                        match &other {
-                            Event::SetMode(mode) => {
-                                rights.set_share_mode(*mode, crate::clock::now());
-                            },
-                            Event::GuestMode {
-                                guest,
-                                mode: Some(mode),
-                                lasting,
-                                ..
-                            } => {
-                                rights.grant(guest, *mode, *lasting, crate::clock::now());
-                            },
-                            _ => {},
+                        if let Event::SetMode(mode) = &other {
+                            rights.set_share_mode(*mode, crate::clock::now());
                         }
                         let _ = seen_tx.send(other);
                     },
@@ -555,12 +568,15 @@ mod tests {
                  share's mode, read-only"
             )
         );
-        let Some(Event::GuestMode {
-            guest,
-            mode,
-            lasting,
-            ..
-        }) = seen.recv().await
+        let Some(Event::GuestMode(
+            crate::host::Grant {
+                guest,
+                mode,
+                lasting,
+                ..
+            },
+            _,
+        )) = seen.recv().await
         else {
             anyhow::bail!("no grant reached the link");
         };
@@ -582,7 +598,7 @@ mod tests {
         };
         let lowered = guest_mode(&share, args(Some("Alex"), "read-only", None)).await;
         assert!(lowered.is_ok(), "{lowered:?}");
-        assert!(matches!(seen.recv().await, Some(Event::GuestMode { .. })));
+        assert!(matches!(seen.recv().await, Some(Event::GuestMode(..))));
         let raised = guest_mode(&share, args(Some("Alex"), "bypass", None)).await;
         assert!(raised.is_err_and(|e| e.contains("needs the user's yes")));
         let tighter = Budget {

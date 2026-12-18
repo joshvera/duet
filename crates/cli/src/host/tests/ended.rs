@@ -176,7 +176,7 @@ async fn another_guests_downgrade_leaves_the_sheprd_prompt_open() -> anyhow::Res
 
 #[tokio::test]
 async fn sheprd_refusal_survives_lease_expiry_before_the_timer_runs() -> anyhow::Result<()> {
-    pending_in_sheprd(Change::Expired).await
+    pending_in_sheprd(Change::ExpiredRejected).await
 }
 
 #[tokio::test]
@@ -184,9 +184,30 @@ async fn lost_sheprd_ack_after_lease_expiry_leaves_delivery_unconfirmed() -> any
     pending_in_sheprd(Change::LostAck).await
 }
 
+#[tokio::test]
+async fn sheprd_done_after_lease_expiry_keeps_the_charge() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Expired).await
+}
+
+#[tokio::test]
+async fn losing_an_invite_grant_refunds_the_pending_sheprd_prompt() -> anyhow::Result<()> {
+    for tailnet in [false, true] {
+        pending_in_sheprd(Change::Invite { tailnet }).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnect_does_not_refund_a_delivered_sheprd_prompt() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::Disconnect).await
+}
+
 enum Change {
-    LostAck,
+    Disconnect,
+    Invite { tailnet: bool },
     Expired,
+    LostAck,
+    ExpiredRejected,
     End,
     Share,
     Offer,
@@ -197,15 +218,29 @@ enum Change {
 async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     let (allow, decision) = std::sync::mpsc::channel();
     // Sheprd refuses after the lease expires but before its timer fires.
-    let reply =
-        matches!(change, Change::Expired).then_some(sheprd_chat_protocol::Rejection::NotReady);
+    let reply = matches!(change, Change::ExpiredRejected)
+        .then_some(sheprd_chat_protocol::Rejection::NotReady);
     let acknowledge = !matches!(change, Change::LostAck);
     let (chat, commands) =
         crate::sheprd::fake_chat_after(reply, move || decision.recv().is_ok() && acknowledge)?;
     let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
     let (events, mut reported) = mpsc::channel(4);
-    let (mut link, _guest) = rights::local_share(Mode::Ask).await;
-    if matches!(change, Change::Expired | Change::LostAck) {
+    let mut account = alex();
+    let (mut link, connection) = if matches!(change, Change::Invite { .. } | Change::Disconnect) {
+        let tailnet = matches!(change, Change::Invite { tailnet: true });
+        let (link, connection) = rights::local_pair_via(tailnet).await?;
+        account.id = link.rights.identity(&alex().id).context("missing invite")?;
+        link.rights
+            .grant(&alex().id, Mode::Ask, None, crate::clock::now())
+            .context("grant")?;
+        (link, Some(connection))
+    } else {
+        (rights::relay_guest_link(Mode::Ask).await?, None)
+    };
+    if matches!(
+        change,
+        Change::Expired | Change::LostAck | Change::ExpiredRejected
+    ) {
         let now = crate::clock::now();
         link.rights.set_share_mode(Mode::ReadOnly, now);
         link.rights
@@ -219,7 +254,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
         kicked: Kicked::default(),
         rights: link.rights.clone(),
         ledger: ledger.clone(),
-        ended: Ended::of(&link.ended),
+        ended: Ended::of(&link.ended).for_guest(&link.rights, Some(&alex())),
     };
     let running = tokio::spawn(route.clone().run(
         1,
@@ -231,8 +266,11 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     tokio::task::spawn_blocking(move || commands.recv_timeout(Duration::from_secs(5)))
         .await?
         .context("never sent to Sheprd")?;
-    assert_eq!(ledger.budget(Some(&alex())).1.prompts, 1);
+    assert_eq!(ledger.budget(Some(&account)).1.prompts, 1);
     match change {
+        Change::Invite { .. } => {
+            assert!(link.rights.clear(&account.id));
+        },
         Change::End => {
             link.ended.send_replace(true);
         },
@@ -251,7 +289,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
             link.on_event(event, &route.events, &route.sink, &route.supervisor)
                 .await?;
         },
-        Change::Expired | Change::LostAck => {
+        Change::ExpiredRejected | Change::LostAck => {
             crate::clock::tests::suspend(Duration::from_secs(61));
             allow.send(())?;
         },
@@ -260,13 +298,21 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
                 .grant(&alex().id, Mode::ReadOnly, None, crate::clock::now());
             assert!(link.rights.clear(&alex().id));
         },
-        Change::OtherGuest => {
-            link.rights
-                .grant("g2", Mode::ReadOnly, None, crate::clock::now());
+        Change::OtherGuest | Change::Disconnect | Change::Expired => {
+            if matches!(change, Change::Expired) {
+                crate::clock::tests::suspend(Duration::from_secs(61));
+            } else if matches!(change, Change::Disconnect) {
+                drop(connection);
+                assert!(link.rights.invite(&alex().id).is_none());
+            } else {
+                link.rights
+                    .grant("g2", Mode::ReadOnly, None, crate::clock::now())
+                    .context("grant")?;
+            }
             allow.send(())?;
             tokio::time::timeout(Duration::from_secs(5), running).await??;
             assert_eq!(outcome(&mut reported).await, Some(Outcome::Done));
-            assert_eq!(ledger.budget(Some(&alex())).1.prompts, 1);
+            assert_eq!(ledger.budget(Some(&account)).1.prompts, 1);
             return Ok(());
         },
     }
@@ -276,7 +322,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     let Some(Event::Done { outcome, .. }) = reported.recv().await else {
         bail!("no outcome");
     };
-    assert_eq!(ledger.budget(Some(&alex())).1.prompts, 0);
+    assert_eq!(ledger.budget(Some(&account)).1.prompts, 0);
     if matches!(change, Change::LostAck) {
         let note = notes.try_recv()?.text;
         assert_eq!(outcome, Outcome::Failed);
@@ -286,7 +332,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
         );
         return Ok(());
     }
-    if matches!(change, Change::Expired) {
+    if matches!(change, Change::ExpiredRejected) {
         let note = notes.try_recv()?.text;
         assert_eq!(outcome, Outcome::NotReady, "{note}");
         assert!(
@@ -314,5 +360,54 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     allow.send(())?;
     drop(route);
     assert!(reported.recv().await.is_none(), "a late yes was reported");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoking_an_invite_withdraws_a_pending_input_question() -> anyhow::Result<()> {
+    let opened = duet_relay::local::open(
+        Mode::Ask,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    );
+    let session = opened.session;
+    let rights = Rights::local(Mode::Ask, session.clone());
+    let invite = rights.register(
+        duet_protocol::identity::InviteId(1),
+        duet_protocol::identity::Ceiling(Mode::Auto),
+    );
+    let guest = session.invited(invite.clone());
+    guest
+        .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let inbox = crate::inbox::Inbox::default();
+    let (events, mut rx) = mpsc::channel(4);
+    let route = Route {
+        events,
+        sink: Sink::Inbox(inbox.clone()),
+        supervisor: Supervisor::new(vec![surface]),
+        ledger: Ledger::new(Cap::default()),
+        kicked: Kicked::default(),
+        ended: Ended::default().for_guest(&rights, Some(&alex())),
+        rights,
+    };
+    route.spawn(3, Decision::AskSupervisor, Some(alex()), prompt("pending"));
+    let mut q = tokio::time::timeout(Duration::from_secs(3), questions.recv())
+        .await?
+        .context("no approval")?;
+    session.revoke(&invite);
+    tokio::time::timeout(Duration::from_secs(3), q.reply.closed()).await?;
+    assert!(q.reply.send(Answer::Once).is_err());
+    assert!(matches!(
+        rx.recv().await,
+        Some(Event::Done {
+            outcome: Outcome::Denied,
+            ..
+        })
+    ));
+    assert_eq!(inbox.len(), 0);
     Ok(())
 }

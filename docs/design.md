@@ -27,22 +27,27 @@ while a human supervises and approves every move.
 ## Pairing
 
 `duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
-read-only Sheprd share for two hours. The CLI needs a terminal and asks
-for Enter before recording. MCP requires local consent before opening.
-Its approval pane shows the join link once ready and closes if startup
-fails, including a decline or timeout. NAME is an escaped display label.
+read-only Sheprd share for two hours with one reusable invite, `i1`.
+The CLI needs a terminal and asks for Enter before recording. MCP
+checks for local invite delivery before asking for recording consent.
+Declining consent or timing out leaves nothing shared. On success the
+approval pane shows the join link if present. A dialog-only harness
+shows the invite file path in a second question. NAME is an escaped
+display label.
 
-The first connection spends the one
-admission, even a viewer. Confirm with NAME out of band before approving
-auto locally for that guest until the share ends. Keys and critical input
-still ask. A disconnect requires a fresh share.
+On the invite's first join the local person can approve auto for all
+holders of that invite, including reconnects. Confirm the recipient out
+of band. Keys and critical input still ask. Other invites follow the
+share.
 
 Unlike recording consent, the auto question stays open without a deadline
 on the bar, approval pane and available harness dialogs. A local surface
 that becomes available or times out gets another chance. The host page
 never gets the question. A denial leaves the guest read-only, and revoke
-ends the share through the usual stop event. Leaving, kicking, changing
-mode or ending the share withdraws the question. See [pairing](pairing.md).
+ends the share through the usual stop event. On disconnect or a refused
+yes, the next join with the same invite gets a fresh question. A kick,
+revocation, successful mode change for the share or paired invite, or
+share end cancels pairing. See [pairing](pairing.md).
 
 ## Relay
 
@@ -1003,8 +1008,9 @@ Each MCP connection is a guest with its own identity:
   there. Closing would need Sheprd to take a withdraw on the guest
   connection for that connection's own waiting prompts (by command id,
   answered like a deny), or to deny them when it closes; duet would send
-  it on a kick and at the end of a share. duet checks for a kick before sending. A kicked guest can join again as a new guest through the link
-  until the share is locked, so kick then lock to keep someone out.
+  it on a kick and at the end of a share. duet checks for a kick before sending. On HTTP a kicked guest
+  can rejoin until the share is locked. On Sheprd a kick revokes the
+  whole invite, including sibling tunnels.
 
 ## Handoff
 
@@ -1256,7 +1262,7 @@ looser share cap) is asked of the person first, like every grant of
 for it. With nobody to ask, or a no, nothing changes. Lowering a cap
 asks nobody, and every change is noted on every surface. Caps are
 tokens and cost; the budgets of [Guest rights](#guest-rights) count
-prompts, characters, and requests a minute, and both apply. A guest that rejoins gets a new id and a new
+prompts, characters, and requests a minute, and both apply. On HTTP a guest that rejoins gets a new id and a new
 account: when one leaves at its cap, the note says so; lock the share to
 stop that.
 
@@ -1308,6 +1314,16 @@ and say "not allowed".
 
 ### Modes per guest
 
+On Sheprd and tailnet, each connection still has its own guest id. The local session
+binds that id to an authenticated invite during initialization. A guest
+mode applies to every holder of that invite, including later connections.
+`Rights` clamps the current lease or share mode to the invite ceiling before
+`Mode::decide_as` and checks again before input delivery. An explicit grant
+above the ceiling fails. The ceiling survives reductions, lease expiry,
+bypass ending and disconnect. Pairing sets an Auto ceiling and starts
+read-only. Ordinary invites allow up to Bypass under the usual grant rules.
+A ceiling alone grants nothing.
+
 `share_guest_mode { guest?, mode, minutes? }` (`/duet guest-mode`):
 
 - With a guest (name or id, as `share_kick`), gives it `mode` for
@@ -1344,6 +1360,15 @@ rights, as it could always type in the share's mode; the visibility rule
 still holds.
 
 ### Budgets
+
+Sheprd and tailnet count host request and prompt budgets by invite. Siblings and
+reconnects share those counters and the separate transport rate limit.
+The host retains them for the share lifetime, including after a leave.
+Model usage and caps also follow the authenticated invite. A named
+Sheprd turn still identifies its connection, which the pending delivery
+maps to the invite account. Room mutes follow the same invite across
+connections. Room posting rates still use connection ids.
+The following connection-based budget behavior applies to the HTTP relay.
 
 `share_limits { max_prompts?, max_prompt_chars?, requests_per_minute? }`
 (`/duet limits`) sets the share's budget; each guest is counted apart, and
@@ -1417,6 +1442,20 @@ They see each input alone: rules are a tripwire, not a sandbox, and the
 visibility rule still holds for everything they let through.
 
 ### Who may give more
+
+Before opening a Sheprd share or asking for recording or invite approval,
+MCP checks that it can show the private invite file path locally. It
+prefers a private display (bar, approval pane or ACP dialog). Otherwise
+the harness must support form elicitation and the whole message must fit
+in four rows (60 columns each at fallback width). Without either route
+duet refuses. Issuing another invite still requires a local yes.
+
+Once the invite is live, the fallback dialog asks only whether the person
+saw the path. Declining or ignoring it leaves the invite active. Revoke
+explicitly to invalidate the link. Revocation needs no approval. Neither
+the link nor the path goes to the host page, MCP logs or tool replies.
+ACP users can read the latest private note with `/duet status` even after
+guest activity fills the ordinary note history.
 
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,
@@ -1542,9 +1581,8 @@ session, reviews each turn, and posts notes; it never types.
   guest. Both tokens are compared in constant time on every request. A
   relay that predates it answers without `review_path`, and the host stops
   rather than print a guest link as if it were a reviewer's. An end-to-end
-  share (`--via sheprd`) has one secret, which lets a guest in, so it
-  refuses reviewers for now: a second secret, dial key, and tunnel key
-  would do it.
+  share (`--via sheprd`) issues guest invites only. Reviewer admission
+  on that route is deferred.
 - **Policy.** `Mode::decide_as(Role::Reviewer, ..)` allows reads,
   `send_message`, and `Action::Review`, and denies input, mode requests,
   and taking a handoff (`Action::TakeHandoff`) in every mode; `Action::Review` is denied to plain guests. The relay
@@ -2148,25 +2186,49 @@ sequenceDiagram
     participant R as Sheprd relay
     participant G as Guest (duet join --mcp)
     H->>R: listen on route = SHA-256(fresh P-256 key), proven
-    H->>R: dial keys: only the one the link's secret makes
+    H->>R: dial keys for every live invite
     Note over H: link: relays, route, tunnel fingerprint, secret
     G->>R: dial route with the derived dial key
     R-->>H: incoming stream
     H-->>G: tunnel identity (X25519 + ML-KEM-768 public keys)
     Note over G: checks it against the link's fingerprint
     G->>H: Noise IK message 1 (ML-KEM ciphertext inside)
-    Note over H: accepts only the guest key the secret makes
+    Note over H: checks both keys belong to the same live invite
     H-->>G: Noise message 2
     G->>H: MCP JSON-RPC lines, encrypted
     H-->>G: answers from the session's own tools
 ```
 
 - **Per share, fresh:** a P-256 relay key (the route, the same on every
-  relay), X25519 and ML-KEM-768 tunnel keys, and a 32-byte secret.
+  relay), X25519 and ML-KEM-768 host tunnel keys.
+- **Per invite**, a fresh 32-byte secret. The original invite is `i1`
+  (handle `default`, or the pair name). Use `/duet invite NAME` or
+  `share_invite { name }` for another. The host assigns an id and keeps
+  the exact unique host handle for management. The escaped display label
+  and guest-supplied names never authenticate a connection. A share
+  issues at most 16 invites, counting revoked ones. Ids are reserved.
+  Masking is best effort. The host checks screen output, conversation
+  snapshots and recordings for issued tokens, including revoked ones.
+  It refuses matching host room posts and handoffs, including notes and
+  raw Git patches. The same eight-character threshold and chunk limits
+  apply as for reviewers. An agent running as the same OS user can read
+  the file and send the secret in base64, hex or reversed. Grant auto
+  only to trusted guests and revoke any invite that may have leaked.
+- **Revocation** with `/duet revoke NAME` or `share_revoke { invite }`
+  accepts the host handle or invite id. The host invalidates admission
+  under the session lock, removes all matching guests, cancels their
+  tunnels and withdraws pending duet approvals. Each listener replaces
+  its dial key list, including after reconnect. Issuance waits up to five
+  seconds for a listener to confirm the new key before showing the path.
+  On timeout the host revokes the invite and deletes its file. The revoke
+  reply reports local tunnel closure and relay acknowledgment separately.
+  While a relay catches up the host already refuses the handshake.
+  The host cannot recall data already delivered or prompts already
+  submitted to an external Sheprd chat.
 - **From the secret** (SHA-256 with a purpose label): the guest's relay
-  dial key and its static tunnel key. The host names that one dial key on
-  each relay, so anyone else hears `offline`; and it accepts the
-  handshake only from that tunnel key, so a relay that lets a stranger
+  dial key and its static tunnel key. The host names every live dial key on
+  each relay. Other dialers hear `offline`. The Noise handshake must
+  prove the matching static key for the same live invite, so a relay that lets a stranger
   through still gets nothing. The relay's word is never authorization.
 - **The link** is `duet+sheprd://join/<route>/<fingerprint>?relay=…#<secret>`.
   The tunnel identity (1,216 bytes) is not in it: the host sends it first
@@ -2177,12 +2239,11 @@ sequenceDiagram
   `conn::Conn` feeds it what it would send the `/host` WebSocket, so the
   host's mode check and approvals are unchanged. Each tunnel carries
   newline-delimited JSON-RPC (1 MiB per message, 8 requests in flight,
-  8 guests per relay), and ends when the share expires or stops. All
-  tunnels of a share together make at most 600 requests a minute, as a
-  relay allows an address: a tunnel has no address, and nothing tells one
-  link holder's tunnels from another's, so dialling again gives no fresh
-  allowance (one guest calling too fast slows the share's other guests,
-  as guests behind one address do on a relay). Each
+  8 guests per relay), and ends when the share expires or stops. One
+  invite can hold four concurrent tunnels across all relays, counting
+  handshakes from the moment the host recognizes the dial key. All
+  tunnels of one invite share a bucket of 600 requests, refilling at
+  600 per minute. A different invite has its own bucket. Each
   tunnel is one guest, as one `Mcp-Session-Id` is on the relay: it joins
   on `initialize` (refused once the share is locked), every call checks
   it was not kicked, and closing the tunnel leaves.
@@ -2266,6 +2327,192 @@ line-level proxying rather than use the SDK's connection).
   opening a session or starting a relay, reads each harness's config for a
   `duet` server and `/duet` command, and reports the source `duet mcp` would
   pick (`source::find`, the same order `duet mcp` uses).
+
+### Tailnet diagnostics
+
+`duet doctor` reports the Tailscale transport, this node, a self-whois
+check and the host ingress verdict. `duet doctor --tailnet-host 100.64.1.2`
+also checks the guest route to a remote IPv4 address. These probes open
+no share and grant no access. The CLI parses LocalAPI data in
+`crates/cli/src/tailnet`. The stable node ID and admission policy live
+in `duet_protocol::identity`.
+
+The JSON fixtures use anonymized, reduced examples based on published
+[status output](https://github.com/tailscale/tailscale/issues/18640),
+[a tagged profile](https://github.com/tailscale/tailscale/issues/4605)
+and the [whois response schema](https://github.com/tailscale/tailscale/blob/v1.106.6/tailcfg/tailcfg.go).
+The invalid cases are synthetic.
+
+- Linux uses `/var/run/tailscale/tailscaled.sock`. A
+  `DUET_TAILSCALE_SOCKET` override pins a different Linux path. Check
+  for a root-owned Unix socket before each request, refusing symlinks.
+  Use a trusted parent directory because the path can change between
+  inspection and connection. Report override errors without fallback.
+- macOS supports the macsys network extension only. Refuse the App Store
+  IPNExtension, a missing daemon or a socket override. Follow the
+  [macsys publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go)
+  to loopback. Require root ownership and mode 0755 on `/Library/Tailscale`
+  and its `ipnport` symlink, and root ownership and mode 0644 on
+  `sameuserproof-ro-<port>`. Open the directory and read-only proof
+  with O_NOFOLLOW. Recheck file identities and refuse port changes.
+  At discovery and before each authenticated request, use bounded
+  `/bin/ps` output to require one live root macsys extension under
+  `/Library/SystemExtensions/<UUID>/`. Require the link and read-only
+  proof to be at least as recent as the daemon start, allowing five
+  seconds of skew. This limits reuse of stale ports by local impostors.
+  It cannot detect every fast restart or listener change before connect.
+- Follow the [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
+  for Host and loopback Basic auth. Disable proxies and redirects.
+  If LocalAPI status fails without an override, doctor reports refusal
+  and may display `tailscale status --json` separately. CLI output
+  cannot supply admission status, preferences or whois. HTTP and command
+  output each have a 2 MiB limit and a three-second deadline per probe.
+- Run probes with an empty environment and fixed executable paths.
+  Linux uses `/usr/bin/tailscale` and
+  `/usr/sbin/ip` (or `/sbin/ip`). macOS uses
+  `/Applications/Tailscale.app/Contents/MacOS/Tailscale`,
+  `/bin/ps`, `/usr/sbin/netstat`, `/usr/sbin/sysctl`, `/sbin/route` and
+  `/sbin/ifconfig`.
+- Match stable node ID and ownership across status and whois. For users,
+  require both the numeric user ID and the raw, case-sensitive login
+  to match. Reusing a login for a new account fails closed.
+  Require the tagged-devices profile for tagged nodes. Reject shared
+  nodes by sharer or foreign DNS suffix.
+  Names are for display only. These conservative checks can refuse
+  other control servers' ID and login formats. Dual-stack status is
+  supported. Refuse IPv6 peer identities until ingress checks cover IPv6.
+- The guest route probe checks the utun's local address on macOS, or
+  the device and preferred source from `ip -j -4 route get` on Linux.
+
+#### Tailnet TCP admission
+
+Run `duet share --via tailnet -- codex` or call `share { via: "tailnet" }`.
+The private link is
+`duet+tailnet://join/<route>/<fingerprint>?tcp=<IPv4>:<port>#<secret>`.
+Use `duet join` or the MCP `join` tool. The guest checks the route to the
+parsed IPv4, then opens TCP to that same literal without DNS, HTTP, proxies
+or fallback. The port is kernel-assigned. No public relay, host page or
+reviewer link is involved.
+
+Pin the first invite with `--tailnet-node nExample` or
+`tailnet_node: "nExample"`. Each later `share_invite` can specify its
+own `tailnet_node`. The host keeps the pin locally. Whois maps an address
+to a node at lookup time. It cannot prove which peer opened the connection.
+An unpinned invite gives continuity only. Anyone holding the secret on an
+eligible node can win the first connection, including an unintended holder.
+Share the secret privately and verify the recipient out of band.
+
+Both TCP endpoints enable keepalive after 15 idle seconds, with three
+probes five seconds apart on Linux and macOS. A dead connection frees
+its invite slot without imposing an activity deadline on quiet guests.
+
+The listener allows four parallel admissions, one per source IPv4,
+and drops excess sockets before spawning. The peer has two seconds to
+send a public dial key for a live invite. A 15-second total deadline
+includes this read, peer checks, handshake and confirmation. An admitted
+tunnel no longer counts against either pending limit.
+
+Host prerequisites are checked at open, during candidate verification
+and before binding. A separate monitor checks every five seconds even
+while idle. Only the monitor and the pre-bind health check can declare
+host prerequisites lost and stop the listener and its tunnels. Peer
+errors and admission timeouts refuse only that connection. Existing
+requests do not trigger identity probes.
+
+A LAN attacker spoofing a peer's IPv4 address cannot see
+the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
+the handshake would require infeasible blind prediction of the server's
+initial sequence number. This argument applies only to TCP.
+
+If tailscaled stops, a route disappears, or an exit node or subnet
+router changes the reply path, an on-path LAN attacker (including one
+using ARP spoofing) could see the SYN-ACK and complete the handshake.
+A wildcard listener would also accept packets addressed to the LAN IP.
+Local processes, including other OS users, can connect to the host's own
+tailnet address and appear to whois as the host itself.
+
+Doctor runs the same `ingress::host` prerequisite check as admission.
+It never binds or listens. For example,
+`tailnet route: supported (IP_BOUND_IF for replies only via utun9, check_interface on, IPv4 and IPv6 forwarding off, per-connection reply-path check)`.
+The listener applies these checks in order.
+
+1. **Check the host.** Require running kernel networking. Userspace
+   networking proxies peer addresses and has no suitable tunnel device.
+   On both platforms refuse a selected exit node or accepted subnet
+   routes overlapping `100.64.0.0/10` or `fd7a:115c:a1e0::/48`.
+   [Tailscale v1.106.6](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/ipnlocal/local.go#L6099-L6110)
+   expands the peer's permitted source prefixes
+   for these routes. A router could then claim another node's source.
+   Check [Prefs](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/prefs.go)
+   (`ExitNodeID`, `ExitNodeIP`, `AutoExitNode`, `RouteAll`) and
+   [Status](https://github.com/tailscale/tailscale/blob/v1.106.6/ipn/ipnstate/ipnstate.go)
+   (`ExitNodeStatus`, peer `ExitNode`). With `RouteAll` (accept-routes),
+   inspect peer `PrimaryRoutes` and `AllowedIPs`. Exclude unselected
+   exit offers (/0) and exact `TailscaleIPs` host entries in `AllowedIPs`.
+   Require readable LocalAPI prefs and peer map.
+
+   On macOS require a unique up route for 100.64.0.0/10 via the utun
+   holding this node's IPv4. Require `net.inet.ip.check_interface=1`,
+   `net.inet.ip.forwarding=0` and `net.inet6.ip6.forwarding=0`.
+   [XNU's hybrid mode](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/netinet/ip_input.c)
+   drops packets for the utun arriving on en0 only with IPv4 forwarding
+   off. Refuse unreadable or unexpected values for any of the three.
+
+   On Linux require the local IPv4 on tailscale0.
+2. **Bind with `Host::bind_tcp`.** Use only IPv4 TCP on the verified
+   local tailnet address, never 0.0.0.0. macOS requires IP_BOUND_IF
+   using the kernel link index from `netstat -in`. This scopes outbound
+   replies only. XNU can deliver mismatched arrivals to bound sockets,
+   so IP_BOUND_IF provides no ingress guarantee. Linux requires
+   SO_BINDTODEVICE on tailscale0. Refuse every bind error, including
+   permission denial.
+3. **Look up the public dial key** before probes. Call `Host::admit`
+   with the invite snapshot's pin, current status and kernel endpoints.
+   Require AF_INET at both ends. Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or
+   4via6) without converting them to IPv4. Reject local endpoint or
+   tunnel changes, loopback, self, addresses outside 100.64.0.0/10 and the ChromeOS exception
+   100.115.92.0/23. Recheck local address ownership and require the
+   exact peer route via the same device. macOS uses `route -n get`,
+   Linux uses `ip -j -4 route get` with the local source and TCP ports.
+   Then require an exact peer /32 in `Node.Addresses`, valid ownership
+   and tailnet, and an unexpired key (`Node.Expired` false and any
+   nonzero `KeyExpiry` strictly in the future). Refuse self even if
+   ownership differs. Reject a pin mismatch before sending the host hello.
+4. **Authenticate on that stream.** Both sides reuse the Sheprd Noise
+   stream handshake, including the route prologue, host fingerprint
+   check and matching per-invite static key. The responder can answer a replay of IK message
+   one. Before binding or replacing, require byte 1 inside the fresh
+   encrypted transport. Only a peer that derived keys from this response
+   can send it. The host acknowledges with encrypted byte 1 after admission,
+   then serves the same local MCP. There is no separate challenge or bearer
+   token on the network.
+5. **Commit under the invite registry lock.** After confirmation,
+   repeat whois for the accepted address and require the same stable ID
+   before checking host health and taking the lock. Under the lock,
+   `admit_tailnet` checks the current invite, prerequisites and stable ID.
+   The first successful contender to acquire the lock stores the pin.
+   A different node loses even if it started earlier. An existing pin
+   must match exactly. Replaying a captured handshake and first encrypted
+   record cannot claim the pin or replace a guest.
+
+Ordinary invites keep four concurrent tunnels and share limits across
+reconnects. Only the pairing preset's first tailnet invite replaces an
+existing connection. Replacement invalidates the old connection under
+the local session lock, removes its guest, cancels its tunnel and reports
+replacement to the host. If the standing pairing question was still open,
+the host withdraws it and asks again when the replacement initializes.
+The invite, any existing grant and its budget survive. Private supervisor join notes
+and in-process audit entries include the invite ID, eight hex digits of the
+stable ID hash and the node display name, clipped to the guest label limit.
+This label stays separate from the claimed client and is never serialized.
+Guest lists, change notifications, room posts and Sheprd turns use the
+guest's own identity. The host agent's tool replies (including `share_guests`
+and `share_audit`) can appear on the shared screen and omit the label.
+Only the full stable ID controls admission. There are no node-wide
+budgets, bans or owner/tag allow lists.
+
+Route lookups are snapshots. They cannot reconstruct the SYN-ACK path
+if routes changed during the handshake.
 
 ## Decisions
 

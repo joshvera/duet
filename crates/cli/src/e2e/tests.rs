@@ -1,6 +1,6 @@
 //! Host and guest through a real Sheprd relay on loopback.
 
-use std::{net::SocketAddr, time::Duration};
+use std::time::Duration;
 
 use anyhow::Context;
 use duet_protocol::{
@@ -10,34 +10,13 @@ use duet_protocol::{
 use serde_json::Value;
 use sheprd_relay::client;
 use sheprd_tunnel::{Initiator, Keys, stream};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
 use super::{dial, host, keys, lines::read_line, link::Secret, relays};
 
-/// A relay with QUIC and HTTP on loopback; its endpoint.
-async fn relay() -> anyhow::Result<String> {
-    let (quic, info) = sheprd_relay::bind_quic("127.0.0.1:0".parse()?, None, None)?;
-    let tcp = TcpListener::bind("127.0.0.1:0").await?;
-    let http = tcp.local_addr()?;
-    let options = sheprd_relay::Options {
-        metrics: None,
-        public_host: Some(http.to_string()),
-        ..sheprd_relay::Options::default()
-    };
-    let (router, hub) = sheprd_relay::app(&options, Some(info))?;
-    tokio::spawn(sheprd_relay::quic::run(quic, hub));
-    tokio::spawn(async move {
-        axum::serve(
-            tcp,
-            router.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-    });
-    Ok(format!("http://{http}"))
-}
+#[path = "../../tests/common/sheprd.rs"]
+mod sheprd;
+use sheprd::relay;
 
 async fn shared(text: &[u8]) -> anyhow::Result<(super::Hosted, super::Invite)> {
     let endpoint = relay().await?;
@@ -51,7 +30,13 @@ async fn shared(text: &[u8]) -> anyhow::Result<(super::Hosted, super::Invite)> {
     opened.session.output(text);
     // Nobody answers guest input in this test.
     drop(opened.from_guests);
-    host(opened.session, relays::choose(&[endpoint]).await?).await
+    host(
+        opened.session,
+        relays::choose(&[endpoint]).await?,
+        Mode::ReadOnly,
+        None,
+    )
+    .await
 }
 
 #[tokio::test]
@@ -79,7 +64,7 @@ async fn a_guest_reads_the_screen_end_to_end() -> anyhow::Result<()> {
 #[tokio::test]
 async fn a_wrong_secret_never_reaches_the_host() -> anyhow::Result<()> {
     let (_hosted, mut invite) = shared(b"x").await?;
-    invite.secret = Secret([0x55; 32]);
+    invite.secret = Secret::from([0x55; 32]);
     let error = dial(&invite)
         .await
         .err()
@@ -102,10 +87,17 @@ async fn a_wrong_fingerprint_is_refused_before_the_handshake() -> anyhow::Result
 #[tokio::test]
 async fn the_dial_key_alone_is_not_enough() -> anyhow::Result<()> {
     let (_hosted, invite) = shared(b"x").await?;
-    let endpoint = invite.relays.first().context("no relay")?;
+    let super::link::Destination::Relays(relays) = &invite.destination else {
+        anyhow::bail!("missing relay")
+    };
+    let endpoint = relays.first().context("no relay")?;
     let connection = client::reach(endpoint).await?;
-    let (send, recv) =
-        client::dial(&connection, invite.route, &keys::dial_key(&invite.secret)).await?;
+    let (send, recv) = client::dial(
+        &connection,
+        invite.route,
+        &keys::dial_key(&invite.secret.bytes()?),
+    )
+    .await?;
     let mut io = tokio::io::join(recv, send);
     let mut length = [0; 2];
     io.read_exact(&mut length).await?;
@@ -167,7 +159,13 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
             }
         }
     });
-    let (_hosted, invite) = host(session, relays::choose(&[endpoint]).await?).await?;
+    let (_hosted, invite) = host(
+        session,
+        relays::choose(&[endpoint]).await?,
+        Mode::ReadOnly,
+        None,
+    )
+    .await?;
     let dialed = dial(&super::Invite::parse(&invite.to_string())?).await?;
     let (read, mut write) = tokio::io::split(dialed.io);
     let mut reader = BufReader::new(read);
@@ -204,3 +202,36 @@ async fn a_guest_reads_code_end_to_end() -> anyhow::Result<()> {
 }
 
 mod pairing;
+
+#[tokio::test]
+async fn revoked_invite_is_offline_while_another_keeps_working() -> anyhow::Result<()> {
+    let (host, a) = shared(b"screen").await?;
+    let (id, b) = host.issue("Bob".into())?;
+    assert!(host.publication(id).await);
+    let first = dial(&a).await?;
+    let second = dial(&b).await?;
+    let mut one = BufReader::new(first.io);
+    let mut two = BufReader::new(second.io);
+    for io in [&mut one, &mut two] {
+        io.get_mut()
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n")
+            .await?;
+        assert!(read_line(io).await?.is_some());
+    }
+    let revoked = host.revoke("i1")?;
+    assert!(host.publication(revoked).await);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), read_line(&mut one))
+            .await??
+            .is_none()
+    );
+    let error = dial(&a).await.err().context("revoked invite reconnected")?;
+    assert!(format!("{error:#}").contains("not there"), "{error:#}");
+    two.get_mut()
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n")
+        .await?;
+    let response: Value =
+        serde_json::from_slice(&read_line(&mut two).await?.context("sibling disconnected")?)?;
+    assert!(response.get("result").is_some(), "{response}");
+    Ok(())
+}
