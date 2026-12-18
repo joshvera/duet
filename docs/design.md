@@ -2371,6 +2371,10 @@ An unpinned invite gives continuity only. Anyone holding the secret on an
 eligible node can win the first connection, including an unintended holder.
 Share the secret privately and verify the recipient out of band.
 
+Both TCP endpoints enable keepalive after 15 idle seconds, with three
+probes five seconds apart on Linux and macOS. A dead connection frees
+its invite slot without imposing an activity deadline on quiet guests.
+
 The listener allows four parallel admissions and drops excess sockets.
 A 15-second deadline covers peer checks, handshake and key confirmation.
 It checks host prerequisites on open, for every accepted candidate and
