@@ -10,7 +10,8 @@ use crate::{inbox::Inbox, invite, source::Kind};
 /// the share works, and what to do next.
 pub(super) fn shared(share: &Active) -> String {
     let give = match (&share.guest_block_file, &share.review_link) {
-        (Some(_), _) => {
+        (Some(_), None) => "the path to the private invite file",
+        (Some(_), Some(_)) => {
             "the reviewer block to send to a reviewer agent, and tell them the guests' block is in the file above; reviewers' notes show to the user and wait in share_reviews,"
         },
         (None, Some(_)) => {
@@ -43,6 +44,10 @@ pub(super) fn shared(share: &Active) -> String {
 /// would let them join as guests is never put in it.
 fn guest_block(share: &Active) -> String {
     match &share.guest_block_file {
+        Some(file) if share.review_link.is_none() => format!(
+            "Invite i1 is in {}. Have the user open it privately and send the link. Never read or print the file here.",
+            file.path().display()
+        ),
         Some(file) => format!(
             "\nThe guests' paste block, with their join link, is in {}: tell the user to open \
              that file themselves, outside this shared terminal (in an editor or another \

@@ -193,7 +193,7 @@ pub(crate) async fn kick(events: &mpsc::Sender<Event>, query: &str) -> Result<St
         .map_err(|_| "The share ended.".to_owned())?;
     applied(events).await?;
     Ok(format!(
-        "Removed {} ({}). The link still lets new guests in; call share_lock to close it.",
+        "Removed {} ({}). Sheprd revokes the invite for all holders. On HTTP the link still lets new guests in until share_lock.",
         guest.name, guest.id
     ))
 }

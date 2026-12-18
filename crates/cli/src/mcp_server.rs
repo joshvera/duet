@@ -494,6 +494,20 @@ async fn call(
                 Err(message) => error_result(message),
             }
         },
+        "share_invite" | "share_revoke" => {
+            let Some(share) = active.as_ref() else {
+                return error_result("Not shared.".into());
+            };
+            let issue = name == "share_invite";
+            let field = if issue { "name" } else { "invite" };
+            let Some(query) = params["arguments"][field].as_str() else {
+                return error_result(format!("Missing {field}."));
+            };
+            match host::invites::control(&share.events, issue, query).await {
+                Ok(text) => ok(text),
+                Err(message) => error_result(message),
+            }
+        },
         "share_kick" => {
             let Some(share) = active.as_ref() else {
                 return ok("Not shared.".into());
@@ -724,15 +738,18 @@ async fn create(
         None => None,
     };
     let host_name = crate::person::name().await;
-    let guest_block_file = match &review_link {
-        Some(_) => Some(invite::OwnerFile::guest_block(&invite::banner(
+    // Other invite holders can see this conversation. Never publish the
+    // first credential (which may have the pairing grant) into it.
+    let guest_block_file = if review_link.is_some() || matches!(via, host::Via::Sheprd(_)) {
+        Some(invite::OwnerFile::guest_block(&invite::banner(
             &source.label,
             mode,
             ttl,
             &join_link,
             host_name.as_deref(),
-        ))?),
-        None => None,
+        ))?)
+    } else {
+        None
     };
     let audit = link.audit.clone();
     let rights = link.rights.clone();

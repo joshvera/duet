@@ -23,7 +23,7 @@ use crate::{
 pub(crate) const ERROR_CHARS: usize = 400;
 
 pub(crate) const DESCRIPTION: &str = "duet: the share's link and status; mode <mode>, guests, \
-     kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
+     invite <name>, revoke <invite>, kick <name>, lock, unlock, room [text | mute <name> | unmute <name> | close | open], stop";
 
 /// Room messages `/duet room` shows.
 const ROOM_SHOWN: usize = 20;
@@ -84,6 +84,9 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             // asked the host agent for a rule): fenced, so a client that
             // renders Markdown shows them as written, never as links.
             .map(|list| fence(&rights::tools::describe_list(&list, &rights, Some(&ledger)))),
+        ("invite" | "revoke", [_, ..]) => {
+            host::invites::control(&events, verb == "invite", &rest.join(" ")).await
+        },
         ("kick", [name]) => guests::kick(&events, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
