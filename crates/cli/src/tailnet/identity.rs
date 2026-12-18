@@ -45,8 +45,11 @@ impl Node {
     pub(super) fn display(&self) -> &str {
         &self.name.0
     }
+    pub(super) fn same_node(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
     pub(super) fn same_identity(&self, other: &Self) -> bool {
-        self.id == other.id && self.owner == other.owner
+        self.same_node(other) && self.owner == other.owner
     }
 }
 

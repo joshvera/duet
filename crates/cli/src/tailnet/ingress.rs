@@ -355,4 +355,6 @@ mod tests {
 
 // Entry points for the future listener.
 #[allow(dead_code)]
+pub(super) mod admission;
+#[allow(dead_code)]
 pub(super) mod binding;

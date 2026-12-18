@@ -1,4 +1,4 @@
-//! Read-only diagnostics. No listener or admission decisions.
+//! Read-only diagnostics and checks for a future TCP listener.
 mod client;
 mod identity;
 mod ingress;
@@ -34,7 +34,10 @@ pub(crate) async fn report(host: Option<Ipv4Addr>) {
         Ok(_) => println!("  whois failed (self identity mismatch)"),
         Err(err) => println!("  whois failed ({err})"),
     }
-    println!("  tailnet route: {}", ingress::host(&status, &transport).await);
+    println!(
+        "  tailnet route: {}",
+        ingress::host(&status, &transport).await
+    );
     if let Some(ip) = host {
         println!(
             "  guest route to {ip} {}",
