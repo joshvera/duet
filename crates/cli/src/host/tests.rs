@@ -100,6 +100,7 @@ fn sheprd_route(
         events,
         supervisor: Supervisor::new(vec![surface]),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: Ledger::new(Cap::default()),
         ended: Ended::default(),
     };
@@ -204,6 +205,7 @@ fn inbox_route(
         events,
         supervisor: Supervisor::new(surfaces),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Auto),
         ledger: Ledger::new(Cap::default()),
         ended: Ended::default(),
     };
@@ -284,6 +286,7 @@ async fn sheprd_prompts_that_look_like_injection_get_a_note() -> anyhow::Result<
         events,
         supervisor: Supervisor::new(vec![surface]),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: Ledger::new(Cap::default()),
         ended: Ended::default(),
     };
@@ -445,6 +448,7 @@ async fn the_answer_says_where_an_approved_prompt_went() {
         events,
         supervisor: Supervisor::new(vec![yes()]),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: Ledger::new(Cap::default()),
         ended: Ended::default(),
     };
@@ -826,7 +830,7 @@ async fn sheprd_conversation_keeps_tailnet_origin_private() -> anyhow::Result<()
         .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
         .await;
     let (mut route, _asked, mut reported, commands) = sheprd_route(None)?;
-    route.ended = route.ended.for_guest(&rights, Some(&alex()));
+    route.ended = route.ended.for_input(&rights, Some(&alex()));
     assert!(
         route
             .ended

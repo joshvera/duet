@@ -241,7 +241,7 @@ impl Link {
         Ok(applied)
     }
 
-    async fn guest_mode(
+    pub(super) async fn guest_mode(
         &mut self,
         grant: Grant,
         events_tx: &mpsc::Sender<Event>,
@@ -276,6 +276,9 @@ impl Link {
             .await;
             return Ok(Ok(()));
         };
+        if self.refuses_raise(mode, supervisor).await {
+            return Ok(Err(crate::handoff::RAISE_REFUSED.into()));
+        }
         let now = crate::clock::now();
         let Some(lease) = self
             .rights

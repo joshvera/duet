@@ -55,10 +55,9 @@ without answering a question for each one. He still wants to answer his
 agent's tool dialogs himself. When Alice can run the work locally, Bob
 would rather give her the changes and watch.
 
-Today the instructions after `take_handoff` suggest sending a link back
-with `send_message` (`crates/relay/src/handoff.rs`). Guest notes go into
-recordings (`crates/cli/src/host/record.rs`). A return credential needs
-its own path.
+Guest notes go into recordings (`crates/cli/src/host/record.rs`).
+The `take_handoff` instructions therefore ask the guest to deliver any
+return credential privately out of band (`crates/relay/src/handoff.rs`).
 
 ## Goals and non-goals
 
@@ -155,8 +154,8 @@ and `cli/src/mcp_server/follow.rs`. Keep wiring thin and each file under
    package. Extend `cli/src/host/handoff.rs`'s `Then::ReadOnly` path.
    A failed download or apply leaves the host read-only. Retry retrieval
    for the same take. Never rerun `cli/src/handoff/apply.rs` automatically.
-   Before (3), check the old share's mode locally and lower it manually
-   if the take notice went missing. A return offer proves no take.
+   Current hosts lower rights before sending the offer, even if the
+   take notice goes missing. A return offer proves no take.
 3. **Return.** Use (1)'s private structured `share_back` to the original
    host only. Before (3), label it unverified and require a fresh local
    choice of source and recipient. Keep one expiring offer on the live

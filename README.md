@@ -369,8 +369,9 @@ minutes; in Codex, `$duet share`), or just say *"share this with
 Alex"*: the agent calls duet's `share` tool, your harness asks you first as
 for any tool, and the agent hands you the block to send. `/duet status`,
 `/duet stop`, and `/duet inbox` do what they say; `/duet audit` shows who
-joined and every call guests made; `/duet handoff` hands the task to a guest
-(see [Hand off a task](#hand-off-a-task)); `/duet reviews` and `/duet forward <n>`
+joined and every call guests made. `/duet handoff` offers the task to a guest
+and `/duet withdraw` removes the offer (see [Hand off a task](#hand-off-a-task)).
+`/duet reviews` and `/duet forward <n>`
 read and forward reviewers' notes; `/duet cap` caps what guests cost (see
 [What guests cost you](#what-guests-cost-you)). In Codex every one of these is `$duet`
 (`$duet inbox`, ...), and duet names them that way in its dialogs and in
@@ -478,8 +479,15 @@ It checks each patch's checksum, refuses a dirty tree, starts from your
 commit (or your base, with your commits applied as one), and applies your
 uncommitted changes, unstaged, naming each file. It refuses uncommitted
 changes that touch files the clone does not track or land where it ignores
-files, since `git status` would not show them. Once taken, guests drop to read-only so you can
-follow along (`then: stop` ends the share instead).
+files, since `git status` would not show them. Approving the offer makes
+all guests read-only before the package leaves, even if the relay refuses
+it. The share stays open unless you choose `then: stop`, which ends it
+when the host receives the take notification. While an offer is outstanding,
+the host refuses to raise guest rights. Use `/duet withdraw` (or
+`share_handoff_withdraw`) to remove the package, including after a lost
+notice. Once the relay confirms removal you can raise rights again.
+Older relays ignore withdrawal. If it stays unconfirmed, stop the share
+and update the relay. Withdrawal cannot recall a copy already taken.
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/duet guests` lists who is connected, `/duet kick <name>`

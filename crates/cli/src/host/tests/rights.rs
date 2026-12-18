@@ -7,7 +7,9 @@ use super::*;
 
 mod lease;
 mod listed;
+mod offers;
 mod pairing;
+mod pending;
 mod reconnect;
 mod slept;
 mod withheld;
@@ -36,6 +38,31 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         test_link(Conn::Relay(Box::new(socket)), Rights::new(mode)).await,
         sent,
     ))
+}
+
+/// Exercise relay guest IDs without opening a socket. The local session
+/// carries host messages, while rights are keyed by connection as on HTTP.
+pub(super) async fn relay_guest_link(mode: Mode) -> anyhow::Result<Link> {
+    let duet_relay::local::Opened {
+        session,
+        from_guests,
+    } = duet_relay::local::open(
+        mode,
+        Duration::from_secs(60),
+        TermSize { cols: 80, rows: 24 },
+        "test",
+        View::Screen,
+    );
+    let (hosted, _) = crate::e2e::prepare(session.clone(), &[], mode, None)?;
+    Ok(test_link(
+        Conn::Local {
+            session,
+            from_guests,
+            hosted,
+        },
+        Rights::new(mode),
+    )
+    .await)
 }
 
 async fn test_link(conn: Conn, rights: Rights) -> Link {
@@ -120,34 +147,25 @@ async fn a_yes_raises_only_the_guest_who_asked_and_bypass_ends() -> anyhow::Resu
         &Ledger::new(Cap::default()),
     )
     .await?;
-    // The yes comes back as events for the link, as in `Link::run`.
-    for _ in 0..2 {
-        let event = events.recv().await.context("no answer")?;
-        if let Event::GuestMode(
-            Grant {
-                guest,
-                mode,
-                lasting,
-                ..
-            },
-            _,
-        ) = &event
-        {
-            assert_eq!(guest, "g1");
-            assert_eq!(*mode, Some(Mode::Bypass));
-            assert_eq!(*lasting, Some(BYPASS_LEASE), "bypass must end");
-        } else if !matches!(event, Event::Done { request_id: 7, .. }) {
-            anyhow::bail!("the yes did not give the mode to the guest alone");
-        }
-        link.on_event(event, &events_tx, &sink, &supervisor).await?;
-    }
+    let event = events.recv().await.context("no answer")?;
+    link.on_event(event, &events_tx, &sink, &supervisor).await?;
     let now = Instant::now();
     assert_eq!(link.rights.mode_of(Some(&alex()), now), Mode::Bypass);
     assert_eq!(link.rights.mode_of(Some(&bo()), now), Mode::Ask);
     assert_eq!(link.rights.share_mode(), Mode::Ask);
+    assert_eq!(
+        link.rights.mode_of(Some(&alex()), now + BYPASS_LEASE / 2),
+        Mode::Bypass
+    );
     let later = now + BYPASS_LEASE + Duration::from_secs(1);
     assert_eq!(link.rights.mode_of(Some(&alex()), later), Mode::Ask);
     let messages = sent_so_far(&mut link, &mut sent, &events_tx, &supervisor).await?;
+    assert!(messages.contains(&HostMessage::Done {
+        request_id: 7,
+        outcome: Outcome::Done,
+        delivery: Delivery::Session,
+        refusal: None,
+    }));
     assert!(
         messages.contains(&HostMessage::GuestMode {
             guest: "g1".into(),
@@ -624,7 +642,9 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
     local_pair_via(false).await
 }
 
-async fn local_pair_via(tailnet: bool) -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
+pub(super) async fn local_pair_via(
+    tailnet: bool,
+) -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
     let opened = duet_relay::local::open(
         Mode::ReadOnly,
         Duration::from_secs(60),

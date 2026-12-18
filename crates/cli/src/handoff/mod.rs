@@ -47,6 +47,26 @@ pub(crate) struct Args {
     then: Option<Then>,
 }
 
+pub(crate) const RAISE_REFUSED: &str = "Guests must stay read-only while a handoff is outstanding. \
+    Withdraw it with /duet withdraw or share_handoff_withdraw before raising rights.";
+
+pub(crate) async fn withdraw(events: &mpsc::Sender<Event>) -> Result<String, String> {
+    let (reply, mut withdrawn) = oneshot::channel();
+    events
+        .send(Event::Handoff(Ask::Withdraw(reply)))
+        .await
+        .map_err(|_| "The share ended.".to_owned())?;
+    // An old relay answers the list but ignores the withdrawal.
+    guests::applied(events).await?;
+    withdrawn.try_recv().map_err(|_| {
+        "Withdrawal unconfirmed. The package may still be available. Retry /duet withdraw \
+         ($duet withdraw in Codex) \
+         or stop the share and update the relay before raising rights."
+            .to_owned()
+    })?;
+    Ok("Handoff withdrawn. Guest rights are unchanged. A guest may already have a copy.".into())
+}
+
 /// Build the handoff, ask the person, and offer it. `label` is what the
 /// share shows; the answer is for the agent.
 pub(crate) async fn offer(
@@ -137,12 +157,12 @@ pub(crate) async fn offer(
         Ok(true) => Ok(report(&package, &who, then, &summary)),
         Ok(false) => Err(
             "Not handed off: the relay or duet refused the package, as over \
-             the relay's limits or because it appears to contain an invite."
+             the relay's limits or because it appears to contain an invite. Guests remain read-only."
                 .into(),
         ),
         Err(_) => Err(
             "Not handed off: the relay did not take the offer; it predates handoffs and needs \
-             an update."
+             an update. Guests remain read-only."
                 .into(),
         ),
     }
@@ -205,11 +225,11 @@ fn summary(package: &Package, then: Then, names: bool) -> String {
     }
     let _ = write!(
         out,
-        ", conversation {}; once taken, guests {}",
+        ", conversation {}; guests become read-only before sending{}",
         size(package.conversation.len()),
         match then {
-            Then::ReadOnly => "become read-only",
-            Then::Stop => "lose the share",
+            Then::ReadOnly => "",
+            Then::Stop => ", share stops on take notification",
         }
     );
     if !package.note.is_empty() {
@@ -257,12 +277,12 @@ fn report(package: &Package, who: &str, then: Then, summary: &str) -> String {
     }
     let _ = write!(
         out,
-        "It waits at the relay until the guest calls take_handoff; guests waiting on the \
-         session are woken. Once taken, {}. Tell the user so, and that `share_audit` shows the \
-         take.",
+        "Guests are now read-only. The offer stays available until taken with `take_handoff` \
+         or withdrawn with `share_handoff_withdraw`. Guests waiting on the session are woken. \
+         {}. Tell the user so. Check `share_audit` for the take.",
         match then {
-            Then::ReadOnly => "guests drop to read-only and the share stays open to follow along",
-            Then::Stop => "the share stops",
+            Then::ReadOnly => "The share stays open to follow along",
+            Then::Stop => "The share stops when the host hears of the take",
         }
     );
     out
@@ -306,7 +326,7 @@ mod tests {
         assert_eq!(
             summary(&package(), Then::ReadOnly, true),
             "branch feat-x, 2 commits not on origin/main, 1 files 36 B (src/a.rs), 1 withheld \
-             (.env), conversation 2 KB; once taken, guests become read-only. Note: \
+             (.env), conversation 2 KB; guests become read-only before sending. Note: \
              \"finish \\u{202e}it\""
         );
         let bare = Package {
@@ -315,7 +335,8 @@ mod tests {
         };
         assert_eq!(
             summary_of(&bare),
-            "no git repository, conversation 0 B; once taken, guests lose the share"
+            "no git repository, conversation 0 B; guests become read-only before sending, \
+             share stops on take notification"
         );
     }
 
@@ -346,6 +367,24 @@ mod tests {
             "{counted}"
         );
         assert!(question(&Supervisor::default(), "x", &package, Then::ReadOnly).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_guest_list_alone_does_not_confirm_withdrawal() {
+        let (events, mut requests) = mpsc::channel(2);
+        let old_relay = async {
+            let Some(Event::Handoff(Ask::Withdraw(_pending))) = requests.recv().await else {
+                panic!("expected withdrawal");
+            };
+            let Some(Event::ListGuests(reply)) = requests.recv().await else {
+                panic!("expected guest list");
+            };
+            let _ = reply.send(Vec::new());
+        };
+        let (result, ()) = tokio::join!(withdraw(&events), old_relay);
+        assert!(result.is_err_and(|message| message.contains("unconfirmed")
+            && message.contains("Retry /duet withdraw")
+            && message.contains("$duet withdraw")));
     }
 
     #[test]

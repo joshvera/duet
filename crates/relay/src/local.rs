@@ -143,11 +143,15 @@ impl LocalInvite {
         !*self.revoked.borrow() && !*self.replaced.borrow()
     }
 
+    /// Invite-scoped work survives replacement of a single connection.
+    pub async fn wait_revoked(&self) {
+        let _ = self.revoked.subscribe().wait_for(|v| *v).await;
+    }
+
     pub async fn cancelled(&self) {
-        let mut rx = self.revoked.subscribe();
         let mut replaced = self.replaced.subscribe();
         tokio::select! {
-            _ = rx.wait_for(|v| *v) => {},
+            () = self.wait_revoked() => {},
             _ = replaced.wait_for(|v| *v) => {},
         }
     }

@@ -7,7 +7,7 @@
  * child and is its MCP client:
  *
  * - `/duet share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record]`,
- *   `/duet status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>|handoff`,
+ *   `/duet status|stop|guests|guest-mode|limits|rules|kick <guest>|lock|unlock|audit|reviews|forward <n>|handoff|withdraw`,
  *   `/duet room [text | mute <guest> | unmute <guest> | close | open]`, and the same
  *   tools for the model (`share` asks you first);
  * - guests read this session's conversation, which the extension sends to
@@ -69,7 +69,7 @@ function guestPrompt(text: string): { name: string; text: string } | undefined {
 }
 
 const MODES = ["read-only", "ask", "auto", "bypass"];
-const COMMANDS = ["share", "status", "stop", "guests", "guest-mode", "limits", "rules", "invite", "revoke", "kick", "lock", "unlock", "audit", "room", "reviews", "forward", "handoff"];
+const COMMANDS = ["share", "status", "stop", "guests", "guest-mode", "limits", "rules", "invite", "revoke", "kick", "lock", "unlock", "audit", "room", "reviews", "forward", "handoff", "withdraw"];
 
 /** Words of a `/duet` command line; "double" or 'single' quotes keep spaces. */
 function words(line: string): string[] {
@@ -485,6 +485,8 @@ export default function (pi: ExtensionAPI) {
 				return { name: "share_lock", args: { locked: true } };
 			case "unlock":
 				return { name: "share_lock", args: { locked: false } };
+			case "withdraw":
+				return { name: "share_handoff_withdraw", args: {} };
 			case "handoff": {
 				const [guest, ...note] = rest;
 				const handoff: Json = {};
@@ -512,10 +514,10 @@ export default function (pi: ExtensionAPI) {
 	}
 
 	const USAGE =
-		"/duet share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny "<pattern>"] [allow "<pattern>"] [questions-only] | invite <name> | revoke <invite> | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note]";
+		"/duet share [read-only|ask|auto|bypass] [minutes] [relay|sheprd] [code:off|code:ask] [reviewer] [--record] | status | stop | guests | guest-mode [guest] <mode> [minutes] | limits [prompts N] [chars N] [per-minute N] | rules [deny \"<pattern>\"] [allow \"<pattern>\"] [questions-only] | invite <name> | revoke <invite> | kick <guest> | lock | unlock | audit | room [text | mute <guest> | unmute <guest> | close | open] (a text of just `close` or `open` is the command) | reviews | forward <n> | handoff [guest] [note] | withdraw";
 
 	pi.registerCommand("duet", {
-		description: "Share this session with duet: share, status, stop, guests, guest-mode, limits, rules, invite, revoke, kick, lock, audit, room, reviews, handoff",
+		description: "Share this session with duet: share, status, stop, guests, guest-mode, limits, rules, invite, revoke, kick, lock, audit, room, reviews, handoff, withdraw",
 		getArgumentCompletions: (prefix: string) => {
 			const items = COMMANDS.filter((c) => c.startsWith(prefix)).map((c) => ({ value: c, label: c }));
 			return items.length ? items : null;

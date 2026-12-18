@@ -11,6 +11,8 @@ use crate::{guests, handoff::Then, surface::Supervisor};
 pub(crate) enum Ask {
     /// The conversation the share shows now.
     Snapshot(oneshot::Sender<String>),
+    /// Confirm removal only after the relay acknowledges it.
+    Withdraw(oneshot::Sender<()>),
     /// Offer the person-approved handoff, then do `then` once it is taken.
     /// `kept` hears whether the relay kept it; a relay that predates
     /// handoffs never says.
@@ -29,8 +31,16 @@ pub(crate) struct State {
     pub(super) conversation: String,
     /// What to do once the offered handoff is taken.
     pub(super) after: Option<Then>,
+    /// A stop on take must precede every queued event, even on a full queue.
+    pub(super) stopping: bool,
     /// Waits for the relay to say it kept the handoff.
-    pub(super) offered: Option<oneshot::Sender<bool>>,
+    offered: Option<oneshot::Sender<bool>>,
+    /// A take queued before the offer reply belongs to the previous offer.
+    previous: Option<Then>,
+    /// Connection to ask again if the offer ends without a take.
+    pub(super) paused_pair: Option<Guest>,
+    withdrawal_id: u64,
+    withdrawing: Option<oneshot::Sender<()>>,
 }
 
 impl Link {
@@ -59,10 +69,41 @@ impl Link {
             })
     }
 
-    pub(super) async fn on_handoff(&mut self, ask: Ask) -> anyhow::Result<()> {
+    pub(super) async fn refuses_raise(&mut self, mode: Mode, supervisor: &Supervisor) -> bool {
+        if (!self.handoff.stopping && self.handoff.after.is_none()) || mode.allowed_during_handoff()
+        {
+            return false;
+        }
+        self.note(crate::handoff::RAISE_REFUSED, supervisor).await;
+        true
+    }
+
+    fn resume_pairing(&mut self, supervisor: &Supervisor) {
+        if self.handoff.after.is_none()
+            && let Some(guest) = self.handoff.paused_pair.take()
+        {
+            self.ask_pairing(&guest, supervisor);
+        }
+    }
+
+    pub(super) async fn on_handoff(
+        &mut self,
+        ask: Ask,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
         match ask {
             Ask::Snapshot(reply) => {
                 let _ = reply.send(self.handoff.conversation.clone());
+            },
+            Ask::Withdraw(reply) => {
+                self.handoff.withdrawal_id += 1;
+                self.handoff.withdrawing = Some(reply);
+                self.conn
+                    .send(&HostMessage::HandoffWithdraw {
+                        request_id: self.handoff.withdrawal_id,
+                    })
+                    .await?;
             },
             Ask::Offer {
                 guest,
@@ -70,12 +111,31 @@ impl Link {
                 then,
                 kept,
             } => {
+                // A guest can take the package as soon as the relay sees it.
+                // HandoffTaken is best effort, even for a stop request.
+                // Drop the old answer. Only a fresh yes can raise rights later.
+                if let Some(question) = self.pairing.take() {
+                    self.handoff.paused_pair = Some(question.guest);
+                }
+                self.apply_mode(Mode::ReadOnly, events_tx, supervisor)
+                    .await?;
                 // Reject the whole package. Editing a patch would corrupt it.
                 if self.contains_invite(&package) {
+                    self.resume_pairing(supervisor);
                     let _ = kept.send(false);
                     return Ok(());
                 }
-                self.handoff.after = Some(then);
+                // Replies to offers have no ids. Only one may be in flight.
+                if self.handoff.offered.is_some() {
+                    self.note(
+                        "Still awaiting the previous handoff reply. Withdraw it first.",
+                        supervisor,
+                    )
+                    .await;
+                    return Ok(());
+                }
+                self.handoff.withdrawing = None;
+                self.handoff.previous = self.handoff.after.replace(then);
                 self.handoff.offered = Some(kept);
                 self.conn
                     .send(&HostMessage::Handoff { guest, package })
@@ -88,6 +148,10 @@ impl Link {
     /// The relay's answer to the offer. Recorded as events only: the
     /// package (the host's patches) never goes into a recording.
     pub(super) async fn handoff_offered(&mut self, kept: bool, supervisor: &Supervisor) {
+        let Some(offered) = self.handoff.offered.take() else {
+            return;
+        };
+        self.handoff.previous = None;
         if kept {
             self.note(
                 "handoff offered; it waits for the guest to take it",
@@ -96,15 +160,29 @@ impl Link {
             .await;
         } else {
             self.handoff.after = None;
+            self.resume_pairing(supervisor);
             self.note(
                 "the relay refused the handoff as over its limits",
                 supervisor,
             )
             .await;
         }
-        if let Some(offered) = self.handoff.offered.take() {
-            let _ = offered.send(kept);
+        let _ = offered.send(kept);
+    }
+
+    pub(super) async fn withdrawn(&mut self, request_id: u64, supervisor: &Supervisor) {
+        if request_id != self.handoff.withdrawal_id {
+            return;
         }
+        let Some(reply) = self.handoff.withdrawing.take() else {
+            return;
+        };
+        self.handoff.after = None;
+        self.handoff.previous = None;
+        self.handoff.offered = None;
+        self.resume_pairing(supervisor);
+        self.note("handoff withdrawn", supervisor).await;
+        let _ = reply.send(());
     }
 
     /// `guest` took the handoff: do what the host chose.
@@ -114,17 +192,20 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        self.handoff.paused_pair = None;
         let took = format!("{} took the handoff", guests::who(Some(&guest)));
         self.note(took, supervisor).await;
-        match self.handoff.after.take() {
+        let after = if self.handoff.offered.is_some() {
+            self.handoff.previous.take()
+        } else {
+            self.handoff.after.take()
+        };
+        match after {
             Some(Then::ReadOnly) => {
-                // Every guest, those with a mode of their own too (#23),
-                // even when the share's was read-only already: the same
-                // mode takes guests' own modes back too.
                 self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
             },
             Some(Then::Stop) => {
-                let _ = events_tx.try_send(Event::Stop);
+                self.handoff.stopping = true;
             },
             None => {},
         }

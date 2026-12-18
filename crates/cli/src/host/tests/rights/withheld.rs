@@ -296,12 +296,16 @@ async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
         ] {
             package.check()?;
             let (kept, mut result) = oneshot::channel();
-            link.on_handoff(handoff::Ask::Offer {
-                guest: None,
-                package: Box::new(package),
-                then: Default::default(),
-                kept,
-            })
+            link.on_handoff(
+                handoff::Ask::Offer {
+                    guest: None,
+                    package: Box::new(package),
+                    then: Default::default(),
+                    kept,
+                },
+                &mpsc::channel(1).0,
+                &Supervisor::default(),
+            )
             .await?;
             assert_eq!(result.try_recv(), Ok(false), "unsafe offer left the host");
         }

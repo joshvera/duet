@@ -338,9 +338,31 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
 
     // The person says yes.
     host.answer = json!({ "action": "accept", "content": { "allow": true } });
+    let (first, error) = host.call("share_handoff", note.clone()).await?;
+    assert!(!error, "{first}");
+    let raise = json!({"mode": "auto"});
+    let (blocked, error) = host.call("share_guest_mode", raise.clone()).await?;
+    assert!(error && blocked.contains("withdraw"), "{blocked}");
+    let (withdrawn, error) = host.call("share_handoff_withdraw", json!({})).await?;
+    assert!(!error, "{withdrawn}");
+    assert!(
+        guest.call("take_handoff").await?.1,
+        "withdrawn offer was taken"
+    );
+    let (raised, error) = host.call("share_guest_mode", raise).await?;
+    assert!(!error, "{raised}");
+    let (info, _) = guest.call("session_info").await?;
+    assert!(info.concat().contains("\"mode\":\"auto\""), "{info:?}");
+
     let (offered, is_error) = host.call("share_handoff", note).await?;
     assert!(!is_error, "{offered}");
     assert!(offered.contains("Left out"), "{offered}");
+    assert!(offered.contains("Guests are now read-only"), "{offered}");
+    assert!(offered.contains("share_handoff_withdraw"), "{offered}");
+    // The relay must already see the reduction before any guest takes it.
+    let (info, _) = guest.call("session_info").await?;
+    let mode = info.concat();
+    assert!(mode.contains("\"mode\":\"read-only\""), "{mode}");
     let (texts, is_error) = guest.call("take_handoff").await?;
     assert!(!is_error, "{texts:?}");
     let package = texts.last().cloned().unwrap_or_default();
@@ -364,18 +386,6 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
         !package.contains("ignored"),
         "an ignored file left: {package}"
     );
-
-    // Once taken, guests are read-only: the host follows the new driver.
-    let mut mode = String::new();
-    for _ in 0..50 {
-        let (info, _) = guest.call("session_info").await?;
-        mode = info.concat();
-        if mode.contains("\"mode\":\"read-only\"") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(mode.contains("\"mode\":\"read-only\""), "{mode}");
 
     // The guest continues on a branch of its own, and never over its work.
     // Saved the way agents do: the whole result, and blank context lines
@@ -519,6 +529,14 @@ async fn a_handoff_the_relay_did_not_keep_is_reported_as_not_made() -> Result {
         let (offered, is_error) = host.call("share_handoff", json!({})).await?;
         assert_eq!(is_error, answer != Some(true), "{answer:?}: {offered}");
         assert!(offered.contains(said), "{answer:?}: {offered}");
+        if answer == Some(true) {
+            let (text, error) = host.call("share_handoff_withdraw", json!({})).await?;
+            assert!(error && text.contains("unconfirmed"), "{text}");
+            let (text, error) = host
+                .call("share_guest_mode", json!({"mode": "auto"}))
+                .await?;
+            assert!(error && text.contains("handoff"), "{text}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
     Ok(())

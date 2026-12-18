@@ -123,6 +123,12 @@ pub(crate) enum Event {
     Resize(TermSize),
     CycleMode,
     SetMode(Mode),
+    /// Apply a guest's approved request and reply in the same link turn.
+    ApprovedMode {
+        request_id: u64,
+        grant: Option<Grant>,
+        mode: Mode,
+    },
     /// The share's bypass `lease` ran out: back to the mode before it,
     /// unless that bypass already ended or was chosen again since.
     LeaseEnd {
@@ -278,7 +284,26 @@ impl Link {
             .filter(|invite| invite.id == duet_protocol::identity::InviteId(1))
     }
 
+    fn ask_pairing(&mut self, guest: &Guest, supervisor: &Supervisor) {
+        if let Some(pair) = &self.pair
+            && self.rights.share_mode() == Mode::ReadOnly
+            && !self.kicked.contains(Some(guest))
+            && self.pair_invite(guest).is_some()
+            && self
+                .pairing
+                .as_ref()
+                .is_none_or(|p| self.pair_invite(&p.guest).is_none())
+        {
+            self.pairing = pair.ask(guest.clone(), supervisor);
+            if self.handoff.after.is_some() {
+                // A yes during the offer can be refused before withdrawal.
+                self.handoff.paused_pair = Some(guest.clone());
+            }
+        }
+    }
+
     fn finish_pairing(&mut self) {
+        self.handoff.paused_pair = None;
         self.pairing = None;
         self.pair = None;
     }
@@ -360,7 +385,7 @@ impl Link {
         // next change.
         self.report_usage(ledger, supervisor).await?;
         let mut private_joins = supervisor.private_joins();
-        loop {
+        while !self.handoff.stopping {
             // Even if both join notifications were dropped, a full queue
             // wakes this loop. Retry a missing or busy display even at idle.
             let pending =
@@ -386,7 +411,7 @@ impl Link {
                             let grant = Grant::requested(guest, invite, Mode::Auto);
                             if !self.apply_grant(grant, None, events_tx, supervisor).await? {
                                 supervisor.guest_note(
-                                    "Auto was not granted. Duet will ask again if this invite reconnects.",
+                                    "Auto was not granted. Duet can ask again if this invite reconnects or a pending handoff is withdrawn or refused.",
                                 );
                             }
                         },
@@ -430,7 +455,19 @@ impl Link {
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
+        if self.refuses_raise(mode, supervisor).await {
+            return Ok(());
+        }
         self.finish_pairing();
+        self.apply_mode(mode, events_tx, supervisor).await
+    }
+
+    async fn apply_mode(
+        &mut self,
+        mode: Mode,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
         let change = self.rights.set_share_mode(mode, crate::clock::now());
         self.conn.send(&HostMessage::SetMode { mode }).await?;
         for guest in change.taken_back {
@@ -496,7 +533,7 @@ impl Link {
                     }
                 });
             },
-            Event::Handoff(ask) => self.on_handoff(ask).await?,
+            Event::Handoff(ask) => self.on_handoff(ask, events_tx, supervisor).await?,
             Event::Resize(size) => {
                 self.record(Entry::Resize(size), supervisor).await;
                 self.conn.send(&HostMessage::Resize { size }).await?;
@@ -506,6 +543,33 @@ impl Link {
                 self.set_mode(next, events_tx, supervisor).await?;
             },
             Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
+            Event::ApprovedMode {
+                request_id,
+                grant,
+                mode,
+            } => {
+                // Recheck after approval in case an offer arrived while asking.
+                let who = grant
+                    .as_ref()
+                    .map_or_else(|| guests::who(None), |g| g.who.clone());
+                let applied = if let Some(grant) = grant {
+                    self.apply_grant(grant, None, events_tx, supervisor).await?
+                } else {
+                    self.set_mode(mode, events_tx, supervisor).await?;
+                    self.rights.share_mode() == mode
+                };
+                let outcome = if applied {
+                    Outcome::Done
+                } else {
+                    self.note(
+                        format!("Refused {who}'s approved request for mode {mode}."),
+                        supervisor,
+                    )
+                    .await;
+                    Outcome::NotAllowed
+                };
+                self.done(request_id, outcome, supervisor).await?;
+            },
             Event::LeaseEnd { lease } => self.lease_end(lease, supervisor).await?,
             Event::GuestMode(grant, reply) => {
                 self.apply_grant(grant, reply, events_tx, supervisor)
@@ -651,8 +715,9 @@ impl Link {
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
+                    rights: self.rights.clone(),
                     ledger: ledger.clone(),
-                    ended: Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref()),
+                    ended: Ended::of(&self.ended).for_input(&self.rights, guest.as_ref()),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
@@ -691,7 +756,7 @@ impl Link {
                     who.push_str(&format!(" and all holders of {label}"));
                 }
                 let ended = Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref());
-                if ended.is_over() {
+                if ended.is_over() || self.refuses_raise(mode, supervisor).await {
                     return self.done(request_id, Outcome::NotAllowed, supervisor).await;
                 }
                 let answer = supervisor.ask(&Asked {
@@ -707,27 +772,11 @@ impl Link {
                     };
                     match unless_kicked(answer, &kicked, guest.as_ref()) {
                         Answer::Once => {
-                            // A yes gives the mode to the guest who asked,
-                            // not to every guest; bypass is time-boxed.
-                            let outcome = match guest {
-                                Some(guest) => {
-                                    let grant = Grant::requested(guest, ended.invite(), mode);
-                                    if grant.send(&events_tx).await.is_ok() {
-                                        Outcome::Done
-                                    } else {
-                                        Outcome::NotAllowed
-                                    }
-                                },
-                                None => {
-                                    let _ = events_tx.send(Event::SetMode(mode)).await;
-                                    Outcome::Done
-                                },
-                            };
                             let _ = events_tx
-                                .send(Event::Done {
+                                .send(Event::ApprovedMode {
                                     request_id,
-                                    outcome,
-                                    delivery: Delivery::Session,
+                                    grant: guest.map(|g| Grant::requested(g, ended.invite(), mode)),
+                                    mode,
                                 })
                                 .await;
                         },
@@ -763,17 +812,7 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    if let Some(pair) = &self.pair
-                        && self.rights.share_mode() == Mode::ReadOnly
-                        && !self.kicked.contains(Some(&guest))
-                        && self.pair_invite(&guest).is_some()
-                        && self
-                            .pairing
-                            .as_ref()
-                            .is_none_or(|p| self.pair_invite(&p.guest).is_none())
-                    {
-                        self.pairing = pair.ask(guest.clone(), supervisor);
-                    }
+                    self.ask_pairing(&guest, supervisor);
                 }
                 let mut who = guests::who(Some(&guest));
                 if let Some(label) = self.invite_label(&guest) {
@@ -830,6 +869,9 @@ impl Link {
                 }
             },
             RelayMessage::HandoffOffered { kept } => self.handoff_offered(kept, supervisor).await,
+            RelayMessage::HandoffWithdrawn { request_id } => {
+                self.withdrawn(request_id, supervisor).await
+            },
             RelayMessage::HandoffTaken { guest } => self.took(guest, events_tx, supervisor).await?,
             RelayMessage::Code {
                 request_id,
@@ -933,7 +975,7 @@ fn arm_lease(lease: u64, until: std::time::Instant, events_tx: &mpsc::Sender<Eve
 }
 
 /// What a guest joined as; a relay that predates roles has only guests.
-fn role_of(guest: Option<&Guest>) -> Role {
+pub(crate) fn role_of(guest: Option<&Guest>) -> Role {
     guest.map_or(Role::Guest, |guest| guest.role)
 }
 

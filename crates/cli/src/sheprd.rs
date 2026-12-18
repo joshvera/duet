@@ -64,6 +64,9 @@ pub(crate) enum GuestAck {
 
 type Waiting = Arc<Mutex<HashMap<CommandId, oneshot::Sender<Option<Rejection>>>>>;
 
+#[cfg(test)]
+type AfterReply = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+
 /// A connection to the chat this process serves.
 #[derive(Clone)]
 pub(crate) struct SheprdChat {
@@ -71,6 +74,12 @@ pub(crate) struct SheprdChat {
     waiting: Waiting,
     /// The chat answered `unsupported` to a guest prompt: it is too old.
     legacy: Arc<AtomicBool>,
+    /// Hold the writer task after the frame has reached the socket.
+    #[cfg(test)]
+    after_write: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Run after the chat answers, before the route processes the reply.
+    #[cfg(test)]
+    pub(crate) after_reply: Option<AfterReply>,
 }
 
 /// What connecting returns: the chat, its agent's name, and its
@@ -124,6 +133,10 @@ impl SheprdChat {
                 writer: Arc::new(Mutex::new(stream)),
                 waiting,
                 legacy: Arc::default(),
+                #[cfg(test)]
+                after_write: None,
+                #[cfg(test)]
+                after_reply: None,
             },
             agent,
             conversation,
@@ -147,7 +160,12 @@ impl SheprdChat {
             text: text.to_owned(),
             guest,
         };
-        match self.command(command, GUEST_ACK_TIMEOUT).await? {
+        let reply = self.command(command, GUEST_ACK_TIMEOUT).await?;
+        #[cfg(test)]
+        if let Some(after_reply) = &self.after_reply {
+            after_reply().await;
+        }
+        match reply {
             Some(Rejection::Unsupported) => {
                 self.legacy.store(true, Ordering::Relaxed);
                 Ok(GuestAck::Unsupported)
@@ -187,13 +205,28 @@ impl SheprdChat {
             }
         }
         let id = CommandId::random();
-        let (tx, rx) = oneshot::channel();
+        let (tx, mut rx) = oneshot::channel();
         lock(&self.waiting).insert(id, tx);
         let _forget = Forget(&self.waiting, id);
         let message = ClientMessage::Command { command, id };
         let writer = Arc::clone(&self.writer);
-        let written =
-            tokio::task::spawn_blocking(move || write_frame(&mut *lock(&writer), &message)).await;
+        #[cfg(test)]
+        let after_write = self.after_write.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let result = write_frame(&mut *lock(&writer), &message);
+            #[cfg(test)]
+            if let Some(hold) = after_write {
+                hold();
+            }
+            result
+        });
+        // The reader can have the answer before the writer task returns.
+        // A cancelling route polls once more for that answer before refunding.
+        let written = tokio::select! {
+            biased;
+            reply = &mut rx => return reply.context("the chat closed"),
+            written = written => written,
+        };
         if !matches!(written, Ok(Ok(()))) {
             bail!("could not write to the chat");
         }
@@ -212,15 +245,14 @@ impl SheprdChat {
 pub(crate) fn fake_chat(
     answer: Option<Rejection>,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
-    fake_chat_after(answer, Duration::ZERO)
+    fake_chat_after(answer, || true)
 }
 
-/// [`fake_chat`], answering each command only `after` it came: the person
-/// taking that long to decide in Sheprd's dialog.
+/// [`fake_chat`], waiting for the test to release each answer or close the chat.
 #[cfg(test)]
 pub(crate) fn fake_chat_after(
     answer: Option<Rejection>,
-    after: Duration,
+    should_ack: impl Fn() -> bool + Send + 'static,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
     let (ours, mut theirs) = UnixStream::pair()?;
     let (seen, commands) = std::sync::mpsc::channel();
@@ -236,7 +268,9 @@ pub(crate) fn fake_chat_after(
                 continue;
             };
             let _ = seen.send(command);
-            std::thread::sleep(after);
+            if !should_ack() {
+                return;
+            }
             let ack = ServerMessage::Ack {
                 id,
                 rejected: answer,
@@ -602,6 +636,36 @@ mod tests {
         assert_eq!(text, "add a test", "sent as written, not framed");
         assert_eq!(guest.label(), "Alex (g1) via duet");
         assert!(chat.takes_guests());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn guest_ack_is_visible_before_the_writer_task_returns() -> anyhow::Result<()> {
+        for (reply, expected) in [
+            (None, Outcome::Done),
+            (Some(Rejection::NotReady), Outcome::NotReady),
+        ] {
+            let (mut chat, commands) = fake_chat(reply)?;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Mutex::new(held);
+            chat.after_write = Some(Arc::new(move || {
+                let _ = lock(&held).recv();
+            }));
+            let ack = tokio::time::timeout(
+                Duration::from_secs(2),
+                chat.guest_prompt("Alex", "continue"),
+            )
+            .await;
+            drop(release);
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(Command::GuestPrompt { .. })
+            ));
+            assert_eq!(
+                ack.context("received frame but writer still blocked the ack")??,
+                GuestAck::Answered(expected)
+            );
+        }
         Ok(())
     }
 

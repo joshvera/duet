@@ -116,6 +116,32 @@ mod tests {
         Ok(Some(run(script)?))
     }
 
+    #[test]
+    fn pi_withdraw_calls_the_handoff_withdrawal_tool() -> anyhow::Result<()> {
+        let words = SOURCE.find("const MODES").context("no commands")?;
+        let end = SOURCE.find("function limits(").context("no limits")?;
+        let parse = SOURCE.find("function parse(").context("no parser")?;
+        let register = SOURCE.find("pi.registerCommand(").context("no command")?;
+        let script = format!(
+            "{}\n{}\nconsole.log(JSON.stringify([parse('withdraw'), COMMANDS.includes('withdraw'), USAGE.includes('| withdraw')]));",
+            &SOURCE[words..end],
+            &SOURCE[parse..register]
+        );
+        if let Some(output) = node_ts(&script)? {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(
+                result,
+                serde_json::json!([{"name":"share_handoff_withdraw","args":{}},true,true])
+            );
+        }
+        Ok(())
+    }
+
     /// The extension's `guestPrompt`, run under node on what
     /// `framing::block` makes: pi shows the guest's name and text, never the
     /// frame. Skipped where node cannot run TypeScript.

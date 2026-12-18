@@ -354,6 +354,13 @@ impl Session {
                 }
                 return Applied::Reply(RelayMessage::HandoffOffered { kept });
             },
+            HostMessage::HandoffWithdraw { request_id } => {
+                if self.handoff.take().is_some() {
+                    self.memory.hold_handoff(0);
+                    self.changes.bump(Change::Handoff);
+                }
+                return Applied::Reply(RelayMessage::HandoffWithdrawn { request_id });
+            },
             HostMessage::SetCode { code } => self.code = code,
             HostMessage::CodeResult { request_id, result } => {
                 self.code_waiters.resolve(request_id, result);
@@ -558,6 +565,29 @@ mod tests {
             kept(session.apply(offer("ab"))),
             "what it held is free again"
         );
+    }
+
+    #[test]
+    fn withdrawing_a_handoff_returns_its_budget_before_acknowledging() {
+        let (budget, mut session) = budget_session(screen_bytes(4, 20) + 8_000);
+        let address = IpKey::of(std::net::Ipv4Addr::LOCALHOST.into());
+        let offer = HostMessage::Handoff {
+            guest: None,
+            package: Box::default(),
+        };
+        assert_eq!(
+            session.apply(offer),
+            Applied::Reply(RelayMessage::HandoffOffered { kept: true })
+        );
+        assert!(budget.reserve(address, 8_000).is_err());
+        for request_id in [7, 8] {
+            assert_eq!(
+                session.apply(HostMessage::HandoffWithdraw { request_id }),
+                Applied::Reply(RelayMessage::HandoffWithdrawn { request_id })
+            );
+            assert!(session.handoff.is_none());
+            assert!(budget.reserve(address, 8_000).is_ok());
+        }
     }
 
     #[test]

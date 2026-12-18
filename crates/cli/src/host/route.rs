@@ -2,19 +2,21 @@
 //! and delivered (`Route::run`).
 
 use duet_protocol::{
-    Decision, Input,
+    Action, Decision, Input, Mode,
     guest::Guest,
     visibility::{self, Gate},
     wire::{Delivery, Outcome},
 };
 use std::sync::Arc;
 
-use futures_util::future::BoxFuture;
+use futures_util::{FutureExt, future::BoxFuture};
 use tokio::sync::{mpsc, watch};
 
 use super::{Answer, Event, printable};
 use crate::{
     guests::{self, Kicked},
+    rights::Rights,
+    sheprd::GuestAck,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
     usage::{self, Form, Ledger},
@@ -27,6 +29,7 @@ pub(super) struct Route {
     pub(super) events: mpsc::Sender<Event>,
     pub(super) supervisor: Supervisor,
     pub(super) kicked: Kicked,
+    pub(super) rights: Rights,
     pub(super) ledger: Ledger,
     pub(super) ended: Ended,
 }
@@ -37,7 +40,8 @@ pub(super) struct Route {
 #[derive(Clone)]
 pub(crate) struct Ended {
     over: watch::Receiver<bool>,
-    invite: Option<(duet_relay::local::LocalInvite, crate::rights::Rights)>,
+    invite: Option<duet_relay::local::LocalInvite>,
+    connection_bound: bool,
     /// Keeps a share that never ends open: forwards and tests outside a
     /// link.
     _open: Option<Arc<watch::Sender<bool>>>,
@@ -50,6 +54,7 @@ impl Default for Ended {
         Self {
             over,
             invite: None,
+            connection_bound: true,
             _open: Some(Arc::new(open)),
         }
     }
@@ -61,18 +66,13 @@ impl Ended {
         Self {
             over: link.subscribe(),
             invite: None,
+            connection_bound: true,
             _open: None,
         }
     }
 
-    pub(super) fn for_guest(
-        mut self,
-        rights: &crate::rights::Rights,
-        guest: Option<&Guest>,
-    ) -> Self {
-        self.invite = guest
-            .and_then(|g| rights.invite(&g.id))
-            .map(|i| (i, rights.clone()));
+    pub(super) fn for_guest(mut self, rights: &Rights, guest: Option<&Guest>) -> Self {
+        self.invite = guest.and_then(|g| rights.invite(&g.id));
         // A disconnect can race the lookup after the initial mode check.
         if self.invite.is_none()
             && rights
@@ -84,13 +84,24 @@ impl Ended {
         self
     }
 
+    /// Admitted input follows the invite account across pairing redials.
+    pub(super) fn for_input(mut self, rights: &Rights, guest: Option<&Guest>) -> Self {
+        self.connection_bound = false;
+        self.for_guest(rights, guest)
+    }
+
     pub(super) fn invite(&self) -> Option<duet_relay::local::LocalInvite> {
-        self.invite.as_ref().map(|(invite, _)| invite.clone())
+        self.invite.clone()
     }
 
     pub(crate) fn is_over(&self) -> bool {
-        self.invite.as_ref().is_some_and(|(i, _)| !i.live())
-            || *self.over.borrow()
+        self.invite.as_ref().is_some_and(|i| {
+            if self.connection_bound {
+                !i.live()
+            } else {
+                i.revoked()
+            }
+        }) || *self.over.borrow()
             || self.over.has_changed().is_err()
     }
 
@@ -98,8 +109,12 @@ impl Ended {
     pub(crate) async fn over(&self) {
         let mut over = self.over.clone();
         let wait = over.wait_for(|over| *over);
-        if let Some((invite, _)) = &self.invite {
-            tokio::select! { _ = wait => {}, () = invite.cancelled() => {} }
+        if let Some(invite) = &self.invite {
+            if self.connection_bound {
+                tokio::select! { _ = wait => {}, () = invite.cancelled() => {} }
+            } else {
+                tokio::select! { _ = wait => {}, () = invite.wait_revoked() => {} }
+            }
         } else {
             let _ = wait.await;
         }
@@ -153,6 +168,7 @@ pub(crate) fn take_input(
         events,
         supervisor,
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: Ledger::new(duet_protocol::usage::Cap::default()),
         ended: Ended::default(),
     };
@@ -188,6 +204,37 @@ pub(super) async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Se
 }
 
 impl Route {
+    /// Recheck the live guest mode without charging the input budget twice.
+    fn input_decision(mode: Mode, guest: Option<&Guest>, input: &Input) -> Decision {
+        let action = Action::SendInput {
+            input: input.clone(),
+        };
+        mode.decide_as(super::role_of(guest), &action)
+    }
+
+    /// A successful show alone cannot satisfy a newly required approval.
+    /// Sheprd supplies its own approval gate before delivery.
+    fn still_allowed(
+        &self,
+        account: Option<&Guest>,
+        guest: Option<&Guest>,
+        input: &Input,
+        has_approval_gate: bool,
+    ) -> bool {
+        let mode = self.rights.account_mode(account, crate::clock::now());
+        match Self::input_decision(mode, guest, input) {
+            Decision::Allow => true,
+            Decision::AskSupervisor if has_approval_gate => true,
+            Decision::Deny | Decision::AskSupervisor => {
+                self.supervisor.note(format!(
+                    "not delivered for {}: guest rights changed while input was pending",
+                    guests::who(guest)
+                ));
+                false
+            },
+        }
+    }
+
     /// Decide where a guest's input goes, show it or wait for whoever
     /// approves it, and deliver it. `decision` is the host's, already not
     /// `Deny`.
@@ -204,7 +251,7 @@ impl Route {
         // Keep the connection id for delivery and named turn attribution.
         // The account follows the authenticated invite across redials.
         let mut account = guest.clone();
-        if let (Some(account), Some((invite, _))) = (&mut account, &self.ended.invite) {
+        if let (Some(account), Some(invite)) = (&mut account, &self.ended.invite) {
             account.id = invite.id.to_string();
         }
         // Past its cap, nobody is asked: the guest is refused.
@@ -215,7 +262,7 @@ impl Route {
         // every guest prompt: its approval stands in for duet's supervisor.
         // An older chat answers `unsupported`, and duet's own approval runs.
         let mut who = guests::who(guest.as_ref());
-        if let Some((invite, _)) = &self.ended.invite {
+        if let Some(invite) = &self.ended.invite {
             who = format!("invite {}, {who}", invite.id);
         }
         let asked = Asked {
@@ -228,7 +275,10 @@ impl Route {
             // Sheprd asks and delivers itself, and its protocol (revision
             // 6) has no way to withdraw a guest prompt: a share already
             // over sends nothing.
-            if self.ended.is_over() {
+            let revoked = self.rights.input_revoked(account.as_ref(), &input);
+            if self.ended.is_over()
+                || !self.still_allowed(account.as_ref(), guest.as_ref(), &input, true)
+            {
                 return self.done(request_id, Outcome::Denied).await;
             }
             // Sheprd's dialog is its own, so a flagged prompt is marked in
@@ -249,25 +299,74 @@ impl Route {
             ) {
                 return self.refuse_for_cap(request_id, account, usage, note).await;
             }
-            // The share may end while the person decides. Sheprd keeps
-            // the prompt in its dialog, and a yes there still sends it to
-            // the agent: duet stops waiting, counts and tells the guest
-            // nothing more, and tells the person to deny it there.
-            let outcome = tokio::select! {
+            let mut delivery =
+                std::pin::pin!(guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked));
+            let mut started = false;
+            let result = tokio::select! {
                 biased;
-                () = self.ended.over() => {
-                    self.supervisor.note(format!(
-                        "the share ended; {}'s prompt still waits in Sheprd: deny it there, \
-                         as allowing it still sends it to the agent",
-                        asked.who
-                    ));
-                    Some(Outcome::Denied)
-                },
-                outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => outcome,
+                () = self.ended.over() => Err("the share ended"),
+                () = revoked => Err("guest rights changed"),
+                outcome = async {
+                    started = true;
+                    delivery.as_mut().await
+                } => Ok(outcome),
             };
-            if outcome != Some(Outcome::Done) {
-                self.ledger.withdraw(account.as_ref(), &input, text);
+            // Never start a send after cancellation. Only a pending
+            // send can still need the person's decision in Sheprd.
+            let (reply, cancelled) = match result {
+                Ok(reply) => (Some(reply), None),
+                Err(reason) if !started => (None, Some(reason)),
+                Err(reason) => {
+                    let reply = delivery.now_or_never();
+                    if reply.is_none() {
+                        self.supervisor.note(format!(
+                            "{reason}; {}'s prompt still waits in Sheprd: deny it there, \
+                             as allowing it still sends it to the agent",
+                            asked.who
+                        ));
+                    }
+                    (reply, Some(reason))
+                },
+            };
+            // Confirmed delivery keeps its charge even after cancellation.
+            if matches!(reply, Some(Ok(GuestAck::Answered(Outcome::Done)))) {
+                return self.done(request_id, Outcome::Done).await;
             }
+            // A lease can expire before the link handles its timer.
+            let expired = cancelled.is_none()
+                && Self::input_decision(
+                    self.rights
+                        .account_mode(account.as_ref(), crate::clock::now()),
+                    guest.as_ref(),
+                    &input,
+                ) == Decision::Deny;
+            let outcome = match reply {
+                None => Some(Outcome::Denied),
+                Some(Err(_)) => {
+                    if let Some(reason) = cancelled.or(expired.then_some("guest rights changed")) {
+                        self.supervisor.note(format!(
+                            "{reason}; could not confirm delivery of {}'s prompt. \
+                             Check Sheprd for a pending request",
+                            asked.who
+                        ));
+                    }
+                    Some(Outcome::Failed)
+                },
+                Some(Ok(ack)) => {
+                    if expired {
+                        self.supervisor.note(format!(
+                            "guest rights changed; {}'s prompt was not delivered",
+                            asked.who
+                        ));
+                    }
+                    match ack {
+                        GuestAck::Answered(outcome) => Some(outcome),
+                        GuestAck::Unsupported if cancelled.is_none() && !expired => None,
+                        GuestAck::Unsupported => Some(Outcome::Denied),
+                    }
+                },
+            };
+            self.ledger.withdraw(account.as_ref(), &input, text);
             if let Some(outcome) = outcome {
                 return self.done(request_id, outcome).await;
             }
@@ -312,19 +411,11 @@ impl Route {
         }
         // The share may have ended, or the guest been kicked, while the
         // question waited: a yes then delivers nothing.
-        if self.ended.is_over() || self.kicked.contains(guest.as_ref()) {
+        if self.ended.is_over()
+            || self.kicked.contains(guest.as_ref())
+            || !self.still_allowed(account.as_ref(), guest.as_ref(), &input, ask)
+        {
             return self.done(request_id, Outcome::Denied).await;
-        }
-        if let Some((_, rights)) = &self.ended.invite {
-            let current = rights.mode_of(guest.as_ref(), crate::clock::now());
-            let action = duet_protocol::Action::SendInput {
-                input: input.clone(),
-            };
-            match current.decide_as(super::role_of(guest.as_ref()), &action) {
-                Decision::Allow => {},
-                Decision::AskSupervisor if ask => {},
-                _ => return self.done(request_id, Outcome::Denied).await,
-            }
         }
         // Checked again now, the approval may have taken a while, and
         // recorded in the same step, as the words the agent will read, so

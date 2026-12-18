@@ -288,7 +288,8 @@ Hosts: `duet share -- <cmd>` wraps any CLI agent. Sharing a session that is
    `share_wait`, `share_post`, `share_audit`, the guest tools
    (`share_guests`, `share_kick`, `share_lock`, `share_guest_mode`,
    `share_limits`, `share_rules`, `share_cap`), the room's `share_room_*`
-   tools (see [Room](#room)), `share_handoff` (see [Handoff](#handoff)),
+   tools (see [Room](#room)), `share_handoff` and
+   `share_handoff_withdraw` (see [Handoff](#handoff)),
    `specialists`, and `ask_specialist` (see [Specialists](#specialists)),
    plus a `/duet` slash command per harness.
 2. The agent calls `share` when asked (or on `/duet share`) ("share this with Alex") or
@@ -944,7 +945,7 @@ nothing is read from anywhere but the host's own disk, by the host.
 Each relay session keeps a change sequence (`crates/relay/src/changes.rs`,
 a `tokio::sync::watch`), bumped on every screen output, resize,
 conversation update, mode change, guest note, room message or room
-opening and closing (`room`), handoff offer, and when the session ends.
+opening and closing (`room`), handoff offer or withdrawal, and when the session ends.
 `read_screen` and `read_conversation` report it as `seq`.
 `wait_for_change { since?, timeout_secs? }` answers at once if the sequence
 differs from `since` (omitted: wait for the next change), else when it
@@ -1058,7 +1059,7 @@ client's dialog can ask one (in the shared session, like a mode request).
   dishonest one could answer yes itself and receive patches it never sees
   otherwise (`Page::can_ask`, as for bypass). The summary: branch, commit
   count, files by name when they fit the surface (else counted), sizes,
-  withheld files, what happens once taken, and the note, escaped. With no
+  withheld files, when guest rights change, and the note, escaped. With no
   surface that can show it whole, nothing is sent. A yes sends
   `HostMessage::Handoff { guest, package }`. The relay answers
   `RelayMessage::HandoffOffered { kept }`; the agent hears success only
@@ -1085,15 +1086,33 @@ client's dialog can ask one (in the shared session, like a mode request).
   `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
   in the audit log like any call, and the relay logs the offer. Relays and
   hosts that predate these messages ignore them.
-- **After** (the link's side: `crates/cli/src/host/handoff.rs`): once
-  taken, the host notes it, and with `then: read-only` (the
-  default) drops guests to read-only, every one of them: the share's mode,
-  and each guest's own mode (`Rights::cap`, #23), even when the share's
-  was read-only already, keeping the share open to follow the
-  new driver; `then: stop` ends the share. A recorded share (`--record`)
-  keeps the offer, a refusal, and the take as events in its audit trail,
-  never the package: the host's patches stay out of recordings. The instructions ask the new
-  driver to say so with `send_message` and to share its own session back.
+- **After** (the link's side: `crates/cli/src/host/handoff.rs`): before
+  sending either offer, the host sets the share to read-only and takes
+  back higher guest modes (`Rights::cap`, #23), even on a read-only share.
+  Refusal leaves these limits in place. While an offer is outstanding,
+  the host refuses raises for the share and individual guests, including
+  pairing approvals (`Mode::allowed_during_handoff`). After refusal or
+  confirmed withdrawal, a still-connected pairing guest gets a fresh
+  local question if the offer interrupted one. A take queued before
+  a replacement offer's reply belongs to the previous offer.
+  On `HandoffTaken`, the host notes the take and reapplies read-only
+  (default) or ends the share (`then: stop`).
+  Once the host receives a stop-on-take notice it refuses raises and exits
+  before processing another event, even if its event queue is full.
+  The relay can still lose the notice, leaving the share open and raises blocked.
+- **Withdrawal** (`share_handoff_withdraw`, `/duet withdraw`) sends
+  `HandoffWithdraw { request_id }`. Under the session lock the relay drops
+  the package (including any copy retained for retries), returns its memory
+  budget and answers `HandoffWithdrawn { request_id }` even if already empty.
+  Withdrawal cannot recall a copy already delivered. Only a matching reply
+  for the current offer lifts the restriction. Rights stay read-only until
+  explicitly raised. An older relay ignores the request and may keep the
+  package, so a guest list alone never confirms withdrawal.
+- **Recording** A recorded share (`--record`)
+  keeps the offer, a refusal, withdrawal and the take as events in its audit trail,
+  never the package: the host's patches stay out of recordings. Guest
+  messages can be recorded, so the instructions tell the new driver to
+  deliver any return link or credential privately out of band.
 - **Text block** (`GitState::render` and `parse`): a `duet handoff 1` line,
   header fields, each patch after a `patch <name> <sha256>` line, and `end`.
   Patch lines never look like those markers (checked on both sides), so no
@@ -1261,7 +1280,9 @@ asked, only noted to the person):
 1. **Rate**: requests a minute (input, mode requests, reviewer notes, and
    code reads the host handles), per guest. A code read past it is
    refused before it is admitted, asked, or run. A flood gets one note a minute, not one per request.
-2. **Mode**: `Mode::decide` with the guest's mode, as before.
+2. **Mode**: the host checks the guest's current mode again after showing
+   or asking about input. If the mode now forbids it or requires approval
+   nobody gave, the host denies delivery and tells the person.
 3. **Rules**, then **budgets**, on input the mode does not deny.
 
 In `duet acp` sessions (see ACP sessions), the host agent's grants are
@@ -1313,12 +1334,12 @@ A ceiling alone grants nothing.
   sixty at most. `default` puts the guest back on the share's mode now.
 - Without a guest, sets the share's mode (bypass for ten minutes, as the
   key does). Setting the share's mode to the same or a lower one, by this
-  tool, the key, the host page, or a taken handoff, also ends every
-  guest's own mode above the new one: it takes rights back from everyone
-  at once. During a bypass, a raise is compared with the mode the share
-  returns to, not with bypass, so a mode set then cannot outlast the
-  bypass unasked; choosing bypass again is asked too, since it starts
-  its ten minutes again.
+  tool, the key, the host page, a handoff offer, or a taken handoff,
+  also ends every guest's own mode above the new one. This takes rights
+  back from everyone at once. During a bypass, a raise is compared with
+  the mode the share returns to. A mode set during bypass cannot outlast
+  it unasked. Choosing bypass again also requires approval because it
+  restarts the ten minutes.
 - The bypass running out is not a choice of mode: it returns to the mode
   before it and takes no guest's own mode back ("bypass ended: guests are
   now in mode ..."). So a guest's own mode given during a share bypass is
@@ -1650,7 +1671,17 @@ and tabs), invisible, or direction-changing characters. Sheprd's answers map
 to guest outcomes: `denied`, `not_ready`, `hidden_text`, `invalid_guest`
 (`InvalidName`), `queue_full` (`Busy`); `guest_only` and unknown ones are
 `Failed`. The guest's call returns after two minutes; the prompt keeps
-waiting in Sheprd until the person decides.
+waiting in Sheprd until the person decides. If a handoff offer or other
+mode change takes away the guest's right to send the pending prompt, duet
+stops waiting, denies the request, removes the charge and tells the person
+to deny it in Sheprd. Allowing it there still sends it to the agent.
+Duet only gives that warning for a send still awaiting a reply. If Sheprd
+has already refused, the guest gets the specific refusal even if rights
+changed. Lost rights also prevent fallback after `unsupported`. If the
+connection fails without a reply during cancellation or lease expiry,
+duet reports `Failed` and tells the person delivery is unconfirmed.
+Once duet receives confirmation that Sheprd delivered the prompt, it
+reports `Done` and keeps the charge even if the guest has since lost access.
 
 Only when the chat answers `unsupported` (Sheprd before revision 6) does
 duet fall back to a plain prompt framed as a guest's, and then only through
@@ -2472,7 +2503,9 @@ existing connection. Replacement invalidates the old connection under
 the local session lock, removes its guest, cancels its tunnel and reports
 replacement to the host. If the standing pairing question was still open,
 the host withdraws it and asks again when the replacement initializes.
-The invite, any existing grant and its budget survive.
+The invite, any existing grant and its budget survive. Input already awaiting
+approval also survives replacement. Delivery still requires the invite to be
+valid and its current rights to allow the input.
 
 At admission the local session keeps the last 64 tailnet joins, including
 guests who have since left or been replaced. Each record pairs the guest
