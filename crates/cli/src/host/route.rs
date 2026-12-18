@@ -241,18 +241,21 @@ impl Route {
                 } => Ok(outcome),
             };
             let outcome = match result {
-                // Cancellation can win the same poll as a delivery ack.
-                // Never start a new send just to check for that ack.
-                Err(_) if started && delivery.now_or_never() == Some(Some(Outcome::Done)) => {
-                    return self.done(request_id, Outcome::Done).await;
-                },
-                Err(reason) => {
-                    self.supervisor.note(format!(
-                        "{reason}; {}'s prompt still waits in Sheprd: deny it there, \
-                         as allowing it still sends it to the agent",
-                        asked.who
-                    ));
-                    Some(Outcome::Denied)
+                // Never start a send after cancellation. Only a pending
+                // send can still need the person's decision in Sheprd.
+                Err(_) if !started => Some(Outcome::Denied),
+                Err(reason) => match delivery.now_or_never() {
+                    Some(Some(Outcome::Done)) => return self.done(request_id, Outcome::Done).await,
+                    // Unsupported cannot fall back to duet after cancellation.
+                    Some(reply) => Some(reply.unwrap_or(Outcome::Denied)),
+                    None => {
+                        self.supervisor.note(format!(
+                            "{reason}; {}'s prompt still waits in Sheprd: deny it there, \
+                             as allowing it still sends it to the agent",
+                            asked.who
+                        ));
+                        Some(Outcome::Denied)
+                    },
                 },
                 // Sheprd already delivered it. Later rights changes cannot
                 // undo delivery or release the guest's charge.

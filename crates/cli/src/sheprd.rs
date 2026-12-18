@@ -65,7 +65,7 @@ pub(crate) enum GuestAck {
 type Waiting = Arc<Mutex<HashMap<CommandId, oneshot::Sender<Option<Rejection>>>>>;
 
 #[cfg(test)]
-type AfterDelivery = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
+type AfterReply = Arc<dyn Fn() -> futures_util::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// A connection to the chat this process serves.
 #[derive(Clone)]
@@ -74,9 +74,9 @@ pub(crate) struct SheprdChat {
     waiting: Waiting,
     /// The chat answered `unsupported` to a guest prompt: it is too old.
     legacy: Arc<AtomicBool>,
-    /// Run after delivery is confirmed, before the route processes the reply.
+    /// Run after the chat answers, before the route processes the reply.
     #[cfg(test)]
-    pub(crate) after_delivery: Option<AfterDelivery>,
+    pub(crate) after_reply: Option<AfterReply>,
 }
 
 /// What connecting returns: the chat, its agent's name, and its
@@ -131,7 +131,7 @@ impl SheprdChat {
                 waiting,
                 legacy: Arc::default(),
                 #[cfg(test)]
-                after_delivery: None,
+                after_reply: None,
             },
             agent,
             conversation,
@@ -155,21 +155,17 @@ impl SheprdChat {
             text: text.to_owned(),
             guest,
         };
-        match self.command(command, GUEST_ACK_TIMEOUT).await? {
+        let reply = self.command(command, GUEST_ACK_TIMEOUT).await?;
+        #[cfg(test)]
+        if let Some(after_reply) = &self.after_reply {
+            after_reply().await;
+        }
+        match reply {
             Some(Rejection::Unsupported) => {
                 self.legacy.store(true, Ordering::Relaxed);
                 Ok(GuestAck::Unsupported)
             },
-            rejection => {
-                let answer = outcome(rejection);
-                #[cfg(test)]
-                if answer == Outcome::Done
-                    && let Some(after_delivery) = &self.after_delivery
-                {
-                    after_delivery().await;
-                }
-                Ok(GuestAck::Answered(answer))
-            },
+            rejection => Ok(GuestAck::Answered(outcome(rejection))),
         }
     }
 
