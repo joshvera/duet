@@ -2238,6 +2238,50 @@ line-level proxying rather than use the SDK's connection).
   `duet` server and `/duet` command, and reports the source `duet mcp` would
   pick (`source::find`, the same order `duet mcp` uses).
 
+### Tailnet diagnostics
+
+`duet doctor` reports the Tailscale transport, this node, a self-whois
+check and the host ingress verdict. `duet doctor --tailnet-host 100.64.1.2`
+also checks the guest route to a remote IPv4 address. These probes open
+no share and grant no access. The parsed types live in `crates/cli/src/tailnet`
+until the invite identity work lands.
+
+The JSON fixtures use anonymized, reduced examples based on published
+[status output](https://github.com/tailscale/tailscale/issues/18640),
+[a tagged profile](https://github.com/tailscale/tailscale/issues/4605)
+and the [whois response schema](https://github.com/tailscale/tailscale/blob/v1.106.6/tailcfg/tailcfg.go).
+The invalid cases are synthetic.
+
+- `DUET_TAILSCALE_SOCKET` pins a Unix socket. Otherwise try the
+  [daemon socket](https://github.com/tailscale/tailscale/blob/v1.106.6/paths/paths.go)
+  and on macOS the GUI's
+  [sameuserproof publication](https://github.com/tailscale/tailscale/blob/v1.106.6/safesocket/safesocket_darwin.go).
+  Prefer the read-only proof for the port named by
+  `/Library/Tailscale/ipnport`. For App Store builds, check the current
+  user's IPNExtension open files. Follow the
+  [LocalAPI client](https://github.com/tailscale/tailscale/blob/v1.106.6/client/local/local.go)
+  for loopback, Host and Basic auth. Disable proxies and redirects.
+  Only missing discovery selects the CLI. A failed request or invalid
+  answer stays failed. HTTP and command output each have a 2 MiB limit
+  and a three-second deadline per probe.
+- Match stable node ID and ownership across status and whois. Preserve
+  email-shaped logins exactly. Require the tagged-devices profile for
+  tagged nodes. Reject shared nodes by sharer or foreign DNS suffix.
+  Names are for display only. These conservative checks can refuse
+  other control servers' ID and login formats.
+- Linux requires kernel networking, LocalAPI prefs with netfilter on,
+  and visible iptables rules with a first INPUT jump to ts-input and
+  a reachable [CGNAT drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
+  Exclude the ChromeOS exception (100.115.92.0/23) from usable addresses.
+  Unreadable rules and native nftables-only setups fail closed.
+- macOS refuses host ingress. On the GUI 1.106.6 machine,
+  `netstat -rn -f inet` showed 100.64/10 via utun9. This describes
+  outbound selection and cannot exclude spoofed input on another
+  interface. The guest checks the selected utun's local address with
+  `ifconfig`. Linux checks the device and preferred source from
+  `ip -j -4 route get`. These are snapshots. A future connection needs
+  a fresh check.
+
 ## Decisions
 
 - Approvals show in the host terminal.
