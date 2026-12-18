@@ -31,14 +31,18 @@ fn start(
         display: "same-name.example.".into(),
     };
     let share = host.share.clone();
-    let permit = Arc::new(Semaphore::new(1)).try_acquire_owned()?;
+    let permit = Arc::new("100.64.1.3:1234".parse()?);
     host.listeners.spawn(async move {
+        let id = peer.id.clone();
         let _ = direct_guest(
             server,
             &share,
-            peer,
             permit,
-            tokio::time::Instant::now() + HANDSHAKE,
+            async move |_, expected| {
+                anyhow::ensure!(expected.is_none_or(|pin| pin == &peer.id), "wrong node");
+                Ok(peer)
+            },
+            std::future::ready(Ok(id)),
             healthy,
         )
         .await;
@@ -181,9 +185,10 @@ async fn saturated_listener_drops_excess_and_stops_on_prerequisite_loss() -> any
     let listener = tokio::spawn(run_listener(
         move || {
             let next = streams.pop();
+            let ip = [100, 64, 1, streams.len() as u8 + 1];
             async move {
                 match next {
-                    Some(stream) => Ok(stream),
+                    Some(stream) => Ok((stream, (ip, 1234).into())),
                     None => std::future::pending().await,
                 }
             }
@@ -222,7 +227,7 @@ async fn aborted_accept_does_not_stop_the_listener() -> anyhow::Result<()> {
                 if first {
                     Err(std::io::ErrorKind::ConnectionAborted.into())
                 } else {
-                    Ok(())
+                    Ok(((), ([100, 64, 1, 3], 1234).into()))
                 }
             }
         },
@@ -253,33 +258,227 @@ async fn aborted_accept_does_not_stop_the_listener() -> anyhow::Result<()> {
 async fn silent_handshake_expires_and_releases_admission() -> anyhow::Result<()> {
     let (host, _) = fixture(false, None)?;
     let (mut client, server) = duplex(65536);
-    let pending = Arc::new(Semaphore::new(1));
-    let peer = Peer {
-        id: "nA".parse().map_err(anyhow::Error::msg)?,
-        display: "laptop".into(),
-    };
-    let deadline = tokio::time::Instant::now() + HANDSHAKE;
+    let permit = Arc::new("100.64.1.3:1234".parse()?);
+    let pending = Arc::downgrade(&permit);
+    let now = tokio::time::Instant::now();
     let error = direct_guest(
         server,
         &host.share,
-        peer,
-        pending.clone().try_acquire_owned()?,
-        deadline,
-        std::future::ready(true),
+        permit,
+        async |_, _| panic!("probed before dial key"),
+        std::future::pending(),
+        std::future::pending(),
     )
     .await
     .err()
     .context("admitted a silent client")?;
     assert!(error.is::<tokio::time::error::Elapsed>());
     assert!(client.read_u8().await.is_err());
-    assert_eq!(pending.available_permits(), 1);
+    assert!(pending.upgrade().is_none());
+    assert!(now.elapsed() <= Duration::from_secs(2));
+    Ok(())
+}
+
+// Drive the listener with in-memory accepts and substitute only the LocalAPI
+// results. The dial key, Noise, confirmation, registry and MCP are real.
+#[derive(Clone, Copy)]
+enum Probe {
+    Error,
+    Timeout,
+    Changed,
+    HostLost,
+    Healthy,
+}
+
+struct Listener {
+    incoming: mpsc::Sender<(DuplexStream, SocketAddr, Probe)>,
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+}
+
+impl Listener {
+    fn start(host: &Hosted) -> Self {
+        let (incoming, rx) = mpsc::channel::<(DuplexStream, SocketAddr, Probe)>(8);
+        let share = host.share.clone();
+        let rx = tokio::sync::Mutex::new(rx);
+        let task = tokio::spawn(async move {
+            run_listener(
+                || async {
+                    let (io, address, probe) = rx
+                        .lock()
+                        .await
+                        .recv()
+                        .await
+                        .ok_or(std::io::ErrorKind::BrokenPipe)?;
+                    Ok(((io, probe), address))
+                },
+                std::future::pending(),
+                share.session.expires_at(),
+                |(io, probe), permit| {
+                    let share = share.clone();
+                    async move {
+                        direct_guest(
+                            io,
+                            &share,
+                            permit,
+                            async move |_, _| match probe {
+                                Probe::Error => bail!("status unavailable"),
+                                Probe::Timeout => std::future::pending().await,
+                                _ => Ok(Peer {
+                                    id: "nA".parse().map_err(anyhow::Error::msg)?,
+                                    display: "laptop".into(),
+                                }),
+                            },
+                            async move {
+                                let node = if matches!(probe, Probe::Changed) {
+                                    "nB"
+                                } else {
+                                    "nA"
+                                };
+                                node.parse().map_err(anyhow::Error::msg)
+                            },
+                            std::future::ready(!matches!(probe, Probe::HostLost)),
+                        )
+                        .await
+                    }
+                },
+            )
+            .await
+        });
+        Self { incoming, task }
+    }
+
+    async fn open(&self, port: u16, probe: Probe) -> anyhow::Result<DuplexStream> {
+        let (client, server) = duplex(65536);
+        self.incoming
+            .send((server, ([100, 64, 1, 3], port).into(), probe))
+            .await
+            .context("listener stopped")?;
+        Ok(client)
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn prerequisite_loss_after_noise_prevents_first_use() -> anyhow::Result<()> {
+    let (mut host, invite) = fixture(false, None)?;
+    let listener = Listener::start(&host);
+    let client = listener.open(1, Probe::HostLost).await?;
+    assert!(dial::direct(client, &invite).await.is_err());
+    assert!(
+        listener
+            .task
+            .await?
+            .err()
+            .context("expected host loss")?
+            .is::<HostLost>()
+    );
+    initialize(&mut connect(&mut host, &invite, "nB").await?).await
+}
+
+#[tokio::test(start_paused = true)]
+async fn peer_errors_and_timeouts_refuse_before_noise_and_allow_retry() -> anyhow::Result<()> {
+    let (host, invite) = fixture(false, None)?;
+    let listener = Listener::start(&host);
+    let key = client::public(&keys::dial_key(&invite.secret.bytes()?));
+    for probe in [Probe::Error, Probe::Timeout] {
+        let mut client = listener.open(1, probe).await?;
+        client.write_all(&key).await?;
+        assert!(
+            client.read_u8().await.is_err(),
+            "received hello after peer failure"
+        );
+    }
+    let mut guest = dial::direct(listener.open(2, Probe::Healthy).await?, &invite).await?;
+    initialize(&mut guest).await?;
+    listener.task.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn same_source_is_limited_only_while_pending() -> anyhow::Result<()> {
+    let (host, invite) = fixture(false, None)?;
+    let listener = Listener::start(&host);
+    let mut silent = listener.open(1, Probe::Healthy).await?;
+    let mut excess = listener.open(2, Probe::Healthy).await?;
+    let now = tokio::time::Instant::now();
+    assert!(excess.read_u8().await.is_err());
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(silent.read_u8().await.is_err());
+    let mut first = dial::direct(listener.open(3, Probe::Healthy).await?, &invite).await?;
+    let mut second = dial::direct(listener.open(4, Probe::Healthy).await?, &invite).await?;
+    initialize(&mut first).await?;
+    initialize(&mut second).await?;
+    listener.task.abort();
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn changed_whois_after_confirmation_cannot_claim_invite() -> anyhow::Result<()> {
+    let (mut host, invite) = fixture(false, None)?;
+    let listener = Listener::start(&host);
+    let client = listener.open(1, Probe::Changed).await?;
+    let error = dial::direct(client, &invite)
+        .await
+        .err()
+        .context("changed peer bound")?;
+    assert!(error.to_string().contains("admission refused"), "{error}");
+    initialize(&mut connect(&mut host, &invite, "nB").await?).await?;
+    listener.task.abort();
     Ok(())
 }
 
 #[tokio::test]
-async fn prerequisite_loss_after_noise_prevents_first_use() -> anyhow::Result<()> {
+async fn unknown_key_is_refused_without_probes() -> anyhow::Result<()> {
+    let (host, _) = fixture(false, None)?;
+    let (mut client, server) = duplex(64);
+    client.write_all(&[0; sheprd_relay::wire::KEY_LEN]).await?;
+    let result = direct_guest(
+        server,
+        &host.share,
+        Arc::new("100.64.1.3:1234".parse()?),
+        async |_, _| panic!("probed an unknown key"),
+        std::future::pending(),
+        std::future::pending(),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(client.read_u8().await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn pin_mismatch_closes_before_hello() -> anyhow::Result<()> {
+    let (mut host, invite) = fixture(false, Some("nA".parse().map_err(anyhow::Error::msg)?))?;
+    let mut client = start(&mut host, "nB", std::future::ready(true))?;
+    let key = client::public(&keys::dial_key(&invite.secret.bytes()?));
+    client.write_all(&key).await?;
+    assert!(
+        client.read_u8().await.is_err(),
+        "received host hello despite wrong pin"
+    );
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_transport_releases_an_ordinary_invite_slot() -> anyhow::Result<()> {
     let (mut host, invite) = fixture(false, None)?;
-    let client = start(&mut host, "nA", std::future::ready(false))?;
-    assert!(dial::direct(client, &invite).await.is_err());
-    initialize(&mut connect(&mut host, &invite, "nB").await?).await
+    let mut live = Vec::new();
+    for _ in 0..4 {
+        live.push(connect(&mut host, &invite, "nA").await?);
+    }
+    assert!(connect(&mut host, &invite, "nA").await.is_err());
+    host.listeners
+        .join_next()
+        .await
+        .context("missing refusal")??;
+
+    drop(live.pop());
+    timeout(Duration::from_secs(1), host.listeners.join_next())
+        .await
+        .context("disconnected tunnel held its slot")?
+        .context("missing tunnel")??;
+    initialize(&mut connect(&mut host, &invite, "nA").await?).await?;
+    for guest in &mut live {
+        initialize(guest).await?;
+    }
+    Ok(())
 }

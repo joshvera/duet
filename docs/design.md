@@ -2375,14 +2375,18 @@ Both TCP endpoints enable keepalive after 15 idle seconds, with three
 probes five seconds apart on Linux and macOS. A dead connection frees
 its invite slot without imposing an activity deadline on quiet guests.
 
-The listener allows four parallel admissions and drops excess sockets.
-A 15-second deadline covers peer checks, handshake and key confirmation.
-It checks host prerequisites on open, for every accepted candidate and
-again before binding. A separate monitor checks after each five-second
-interval even while idle. Losing the verified address, host identity,
-tunnel or required protection ends the listener and its tunnels. A failed
-peer check refuses that connection. Whois runs once on each connection,
-including reconnects. Existing requests do not trigger identity probes.
+The listener allows four parallel admissions, one per source IPv4,
+and drops excess sockets before spawning. The peer has two seconds to
+send a public dial key for a live invite. A 15-second total deadline
+includes this read, peer checks, handshake and confirmation. An admitted
+tunnel no longer counts against either pending limit.
+
+Host prerequisites are checked at open, during candidate verification
+and before binding. A separate monitor checks every five seconds even
+while idle. Only the monitor and the pre-bind health check can declare
+host prerequisites lost and stop the listener and its tunnels. Peer
+errors and admission timeouts refuse only that connection. Existing
+requests do not trigger identity probes.
 
 A LAN attacker spoofing a peer's IPv4 address cannot see
 the TCP SYN-ACK when Tailscale encrypts it to the real peer. Completing
@@ -2431,9 +2435,9 @@ The listener applies these checks in order.
    so IP_BOUND_IF provides no ingress guarantee. Linux requires
    SO_BINDTODEVICE on tailscale0. Refuse every bind error, including
    permission denial.
-3. **Call `Host::admit` on every accept** with current status and
-   kernel endpoints. Refresh host checks. Require AF_INET at both ends.
-   Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or
+3. **Look up the public dial key** before probes. Call `Host::admit`
+   with the invite snapshot's pin, current status and kernel endpoints.
+   Require AF_INET at both ends. Reject IPv6, IPv4-mapped IPv6 and translated identities (NAT64 or
    4via6) without converting them to IPv4. Reject local endpoint or
    tunnel changes, loopback, self, addresses outside 100.64.0.0/10 and the ChromeOS exception
    100.115.92.0/23. Recheck local address ownership and require the
@@ -2442,17 +2446,18 @@ The listener applies these checks in order.
    Then require an exact peer /32 in `Node.Addresses`, valid ownership
    and tailnet, and an unexpired key (`Node.Expired` false and any
    nonzero `KeyExpiry` strictly in the future). Refuse self even if
-   ownership differs. Keep the validated stable ID for the final decision.
-4. **Authenticate on that stream.** The guest sends the public dial key
-   as a lookup hint. Both sides reuse the Sheprd Noise stream handshake,
-   including the route prologue, host fingerprint check and matching
-   per-invite static key. The responder can answer a replay of IK message
+   ownership differs. Reject a pin mismatch before sending the host hello.
+4. **Authenticate on that stream.** Both sides reuse the Sheprd Noise
+   stream handshake, including the route prologue, host fingerprint
+   check and matching per-invite static key. The responder can answer a replay of IK message
    one. Before binding or replacing, require byte 1 inside the fresh
    encrypted transport. Only a peer that derived keys from this response
    can send it. The host acknowledges with encrypted byte 1 after admission,
    then serves the same local MCP. There is no separate challenge or bearer
    token on the network.
 5. **Commit under the invite registry lock.** After confirmation,
+   repeat whois for the accepted address and require the same stable ID
+   before checking host health and taking the lock. Under the lock,
    `admit_tailnet` checks the current invite, prerequisites and stable ID.
    The first successful contender to acquire the lock stores the pin.
    A different node loses even if it started earlier. An existing pin

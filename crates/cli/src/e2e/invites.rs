@@ -30,7 +30,7 @@ pub(super) struct Record {
     limit: Ceiling,
     pub(super) dial: Key,
     tunnel: [u8; 32],
-    pin: Option<StableNodeId>,
+    pub(super) pin: Option<StableNodeId>,
     pairing: bool,
     paired: Option<LocalInvite>,
 }
@@ -124,6 +124,15 @@ impl Registry {
                 secret,
             },
         ))
+    }
+
+    pub(super) fn lookup(&self, dial: &Key) -> anyhow::Result<Record> {
+        self.records
+            .borrow()
+            .iter()
+            .find(|r| r.accepts_dial(dial))
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("unknown invite"))
     }
 
     /// The write lock serializes all contenders. Never use the pre-handshake

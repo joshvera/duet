@@ -3,13 +3,14 @@
 use super::*;
 use crate::tailnet::tcp::{self, Peer};
 use duet_protocol::identity::{Prerequisites, TailnetDecision};
-use tokio::{
-    io::AsyncReadExt,
-    net::TcpListener,
-    sync::{OwnedSemaphorePermit, Semaphore},
+use std::{
+    net::{SocketAddr, SocketAddrV4},
+    sync::Weak,
 };
+use tokio::{io::AsyncReadExt, net::TcpListener};
 
 const ADMISSIONS: usize = 4;
+const DIAL_TIMEOUT: Duration = Duration::from_secs(2);
 const REFRESH: Duration = Duration::from_secs(5);
 
 pub(crate) async fn tailnet(
@@ -44,26 +45,23 @@ async fn listen_tcp(
         }
     };
     run_listener(
-        || async { Ok(listener.accept().await?.0) },
+        || listener.accept(),
         monitor,
         share.session.expires_at(),
         |io, permit| {
             let checks = checks.clone();
             let share = share.clone();
             async move {
-                let deadline = tokio::time::Instant::now() + HANDSHAKE;
-                let Some(peer) = tokio::time::timeout_at(deadline, checks.peer(&io)).await?? else {
-                    return Ok(());
-                };
-                if let Err(error) =
-                    direct_guest(io, &share, peer, permit, deadline, checks.healthy()).await
-                {
-                    if error.is::<HostLost>() {
-                        return Err(error);
-                    }
-                    debug!("tailnet guest refused: {error}");
-                }
-                Ok(())
+                let address = *permit;
+                direct_guest(
+                    io,
+                    &share,
+                    permit,
+                    async |io, expected| checks.peer(io, expected).await,
+                    checks.recheck(address),
+                    checks.healthy(),
+                )
+                .await
             }
         },
     )
@@ -72,29 +70,45 @@ async fn listen_tcp(
 
 async fn run_listener<
     S,
-    A: Future<Output = std::io::Result<S>>,
+    A: Future<Output = std::io::Result<(S, SocketAddr)>>,
     F: Future<Output = anyhow::Result<()>> + Send + 'static,
 >(
     mut accept: impl FnMut() -> A,
     monitor: impl Future<Output = ()>,
     expiry: tokio::time::Instant,
-    guest: impl Fn(S, OwnedSemaphorePermit) -> F,
+    guest: impl Fn(S, Arc<SocketAddrV4>) -> F,
 ) -> anyhow::Result<()> {
-    let pending = Arc::new(Semaphore::new(ADMISSIONS));
-    let mut guests = JoinSet::new();
+    // Each admission owns the only strong reference until refusal or bind.
+    // At most four weak entries, even under churn from distinct addresses.
+    let mut pending: Vec<Weak<SocketAddrV4>> = Vec::with_capacity(ADMISSIONS);
+    let mut guests = JoinSet::<anyhow::Result<()>>::new();
     tokio::pin!(monitor);
     loop {
         tokio::select! {
             biased;
             () = &mut monitor => bail!("host prerequisites lost"),
             () = tokio::time::sleep_until(expiry) => return Ok(()),
-            Some(result) = guests.join_next() => result??,
+            Some(result) = guests.join_next() => {
+                if let Err(error) = result? {
+                    if error.is::<HostLost>() {
+                        return Err(error);
+                    }
+                    debug!("tailnet guest refused: {error}");
+                }
+            },
             accepted = accept() => {
-                let io = match accepted {
+                let (io, address) = match accepted {
                     Err(error) if matches!(error.kind(), std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::Interrupted) => continue,
                     result => result?,
                 };
-                let Ok(permit) = pending.clone().try_acquire_owned() else {continue};
+                let SocketAddr::V4(peer) = address else { continue };
+                pending.retain(|slot| slot.strong_count() != 0);
+                if pending.len() >= ADMISSIONS || pending.iter().filter_map(Weak::upgrade)
+                    .any(|other| other.ip() == peer.ip()) {
+                    continue;
+                }
+                let permit = Arc::new(peer);
+                pending.push(Arc::downgrade(&permit));
                 guests.spawn(guest(io,permit));
             }
         }
@@ -108,16 +122,19 @@ struct HostLost;
 async fn direct_guest<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut io: S,
     share: &Share,
-    peer: Peer,
-    permit: OwnedSemaphorePermit,
-    deadline: tokio::time::Instant,
+    permit: Arc<SocketAddrV4>,
+    check: impl AsyncFnOnce(&S, Option<&StableNodeId>) -> anyhow::Result<Peer>,
+    recheck: impl Future<Output = anyhow::Result<StableNodeId>>,
     healthy: impl Future<Output = bool>,
 ) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + HANDSHAKE;
     let (io, _pump, invite, _invite_slot) = tokio::time::timeout_at(deadline, async {
         // Public lookup key only. The static Noise key must match that record.
         let mut dial = [0; sheprd_relay::wire::KEY_LEN];
-        io.read_exact(&mut dial).await?;
-        let (tunnel, invite, invite_slot) = handshake(io, dial, share).await?;
+        timeout(DIAL_TIMEOUT, io.read_exact(&mut dial)).await??;
+        let record = share.registry.lookup(&dial)?;
+        let peer = check(&io, record.pin.as_ref()).await?;
+        let (tunnel, invite, invite_slot) = handshake(io, dial, record, share).await?;
         let pump = AbortOnDrop(tunnel.task);
         let mut pipe = tunnel.io;
         // IK message one can be replayed. Only a holder of the fresh
@@ -126,6 +143,7 @@ async fn direct_guest<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             () = invite.cancelled() => bail!("revoked"),
             byte = pipe.read_u8() => anyhow::ensure!(byte? == 1,"invalid confirmation"),
         }
+        anyhow::ensure!(recheck.await? == peer.id, "peer identity changed");
         let prerequisites = if healthy.await {
             Prerequisites::Verified
         } else {

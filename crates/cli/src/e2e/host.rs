@@ -27,7 +27,7 @@ use tracing::debug;
 
 use super::{
     AbortOnDrop,
-    invites::{Registry, dial_keys},
+    invites::{Record, Registry, dial_keys},
     keys::relay_key,
     link::{Destination, Invite},
     relays::Relay,
@@ -390,8 +390,11 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<()> {
     let _relay_slot = slots.try_acquire().context("relay full")?;
-    let (tunnel, invite, _invite_slot) =
-        tokio::time::timeout_at(deadline, handshake(io, dial, share)).await??;
+    let (tunnel, invite, _invite_slot) = tokio::time::timeout_at(
+        deadline,
+        handshake(io, dial, share.registry.lookup(&dial)?, share),
+    )
+    .await??;
     let _pump = AbortOnDrop(tunnel.task);
     serve_invite(share, tunnel.io, invite).await;
     Ok(())
@@ -400,21 +403,13 @@ async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
 async fn handshake<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut io: S,
     dial: sheprd_relay::wire::Key,
+    record: Record,
     share: &Share,
 ) -> anyhow::Result<(
     stream::Tunnel,
     duet_relay::local::LocalInvite,
     tokio::sync::OwnedSemaphorePermit,
 )> {
-    let record = share
-        .registry
-        .records
-        .borrow()
-        .iter()
-        .find(|r| r.accepts_dial(&dial))
-        .cloned()
-        .context("unknown invite")?;
-
     let invite_slot = record
         .slots
         .clone()

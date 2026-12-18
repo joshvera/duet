@@ -1,7 +1,7 @@
 //! The transport boundary. Only kernel endpoints go to whois.
 use super::{
     client::Transport,
-    ingress::{self, Host, Verdict, admission::Refusal},
+    ingress::{self, Host, Verdict},
 };
 use anyhow::{Context, ensure};
 use duet_protocol::identity::StableNodeId;
@@ -51,36 +51,35 @@ impl Checks {
             && matches!(ingress::host(&status,&self.transport).await, Verdict::Supported(now) if now == self.host)
     }
 
-    /// Err means the listener itself must stop. A bad peer rejects only this stream.
-    pub(crate) async fn peer(&self, stream: &TcpStream) -> anyhow::Result<Option<Peer>> {
-        if let Err(error) = keepalive(&socket2::SockRef::from(stream)) {
-            tracing::debug!("tailnet keepalive failed: {error}");
-            return Ok(None);
-        }
-        let (Ok(local), Ok(peer)) = (stream.local_addr(), stream.peer_addr()) else {
-            return Ok(None);
-        };
+    pub(crate) async fn peer(
+        &self,
+        stream: &TcpStream,
+        expected: Option<&StableNodeId>,
+    ) -> anyhow::Result<Peer> {
+        keepalive(&socket2::SockRef::from(stream))?;
+        let local = stream.local_addr()?;
+        let peer = stream.peer_addr()?;
         let status = self.transport.status().await?;
         ensure!(
             status.local.stable_id() == &self.local,
             "local node changed"
         );
-        // The pin is checked atomically against the current registry after Noise.
-        match self
+        let node = self
             .host
-            .admit(&status, &self.transport, local, peer, None)
+            .admit(&status, &self.transport, local, peer, expected)
             .await
-        {
-            Ok(node) => Ok(Some(Peer {
-                id: node.stable_id().clone(),
-                display: node.display().to_owned(),
-            })),
-            Err(Refusal::HostChanged) => anyhow::bail!("tailnet host changed"),
-            Err(reason) => {
-                tracing::debug!(?reason, "tailnet peer refused");
-                Ok(None)
-            },
-        }
+            .map_err(|reason| anyhow::anyhow!("peer refused: {reason:?}"))?;
+        Ok(Peer {
+            id: node.stable_id().clone(),
+            display: node.display().to_owned(),
+        })
+    }
+
+    pub(crate) async fn recheck(&self, address: SocketAddrV4) -> anyhow::Result<StableNodeId> {
+        let status = self.transport.status().await?;
+        let node = self.transport.whois(&status, address.into()).await?;
+        ensure!(!status.local.same_node(&node), "self connection");
+        Ok(node.stable_id().clone())
     }
 }
 
