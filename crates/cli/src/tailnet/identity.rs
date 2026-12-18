@@ -59,9 +59,13 @@ pub(super) struct Status {
 }
 
 #[derive(Deserialize)]
-struct RawStatus {
+struct Backend {
     #[serde(rename = "BackendState")]
     state: String,
+}
+
+#[derive(Deserialize)]
+struct RawStatus {
     #[serde(rename = "MagicDNSSuffix")]
     suffix: String,
     #[serde(rename = "TUN")]
@@ -227,10 +231,11 @@ pub(super) fn tail_ip(ip: Ipv4Addr) -> bool {
 
 impl Status {
     pub(super) fn parse(bytes: &[u8]) -> Result<Self, Invalid> {
-        let raw: RawStatus = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
-        if raw.state != "Running" {
+        let backend: Backend = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
+        if backend.state != "Running" {
             return Err(Invalid::Stopped);
         }
+        let raw: RawStatus = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
         if raw.ips != raw.local.ips {
             return Err(Invalid::Address);
         }
@@ -361,6 +366,20 @@ mod tests {
             assert_eq!(lookup("100.64.1.2:80", json).err(), Some(error));
         }
         assert_eq!(lookup("100.64.1.3:80", WHO).err(), Some(Invalid::Address));
+    }
+
+    #[test]
+    fn logged_out_status_with_null_fields_is_stopped() {
+        let status = include_str!("fixtures/logged-out.json");
+        assert_eq!(
+            Status::parse(status.as_bytes()).unwrap_err(),
+            Invalid::Stopped
+        );
+        let invalid = status.replace("NeedsLogin", "Running");
+        assert_eq!(
+            Status::parse(invalid.as_bytes()).unwrap_err(),
+            Invalid::Response
+        );
     }
 
     #[test]
