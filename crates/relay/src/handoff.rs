@@ -167,8 +167,8 @@ fn instructions(package: &Package) -> String {
         );
     }
     steps.push(
-        "Tell the host you took over with send_message. To let them follow you, share your \
-         own session read-only with duet and send them its link the same way."
+        "Deliver any return link or credential to the host privately out of band. \
+         Guest messages can be recorded."
             .into(),
     );
     steps.join("\n\n")
@@ -274,6 +274,11 @@ mod tests {
         assert!(
             !instructions.contains("feat-x"),
             "host text in: {instructions}"
+        );
+        assert!(!instructions.contains("send_message"), "{instructions}");
+        assert!(
+            instructions.contains("privately out of band"),
+            "{instructions}"
         );
         let context = text(&taken, 1);
         assert!(

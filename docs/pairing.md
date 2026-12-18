@@ -32,10 +32,9 @@ without answering a question for each one. He still wants to answer his
 agent's tool dialogs himself. When Alice can run the work locally, Bob
 would rather give her the changes and watch.
 
-Today the instructions after `take_handoff` suggest sending a link back
-with `send_message` (`crates/relay/src/handoff.rs`). Guest notes go into
-recordings (`crates/cli/src/host/record.rs`). A return credential needs
-its own path.
+Guest notes go into recordings (`crates/cli/src/host/record.rs`).
+The `take_handoff` instructions therefore ask the guest to deliver any
+return credential privately out of band (`crates/relay/src/handoff.rs`).
 
 ## Goals and non-goals
 

@@ -1086,8 +1086,9 @@ client's dialog can ask one (in the shared session, like a mode request).
   the take and reapplies read-only (default) or ends the share (`then: stop`).
   A full queue can lose that notice, leaving the share open. A recorded share (`--record`)
   keeps the offer, a refusal, and the take as events in its audit trail,
-  never the package: the host's patches stay out of recordings. The instructions ask the new
-  driver to say so with `send_message` and to share its own session back.
+  never the package: the host's patches stay out of recordings. Guest
+  messages can be recorded, so the instructions tell the new driver to
+  deliver any return link or credential privately out of band.
 - **Text block** (`GitState::render` and `parse`): a `duet handoff 1` line,
   header fields, each patch after a `patch <name> <sha256>` line, and `end`.
   Patch lines never look like those markers (checked on both sides), so no
