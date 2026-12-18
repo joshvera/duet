@@ -911,3 +911,50 @@ async fn an_unapplied_grant_reports_failure_and_keeps_serving() -> anyhow::Resul
     }
     Ok(())
 }
+
+#[tokio::test(start_paused = true)]
+async fn pairing_replacement_before_approval_grants_the_live_connection() -> anyhow::Result<()> {
+    let (link, _first) = local_pair().await?;
+    let rights = link.rights.clone();
+    let old = rights.invite("g1").context("unbound guest")?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local session")
+    };
+    let session = session.clone();
+    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::new(vec![local]),
+        Ledger::new(Cap::default()),
+    ));
+    let mut original = questions.recv().await.context("missing initial question")?;
+    session.replace_connection(&old);
+    let next = session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
+    next.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
+    original.reply.closed().await;
+    let approval = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+        .await
+        .context("replacement lost the pairing question")?
+        .context("share ended")?;
+    assert_eq!(
+        rights.mode_of(Some(&bo()), crate::clock::now()),
+        Mode::ReadOnly
+    );
+    assert!(approval.reply.send(Answer::Once).is_ok());
+    while !notes
+        .recv()
+        .await
+        .context("no grant")?
+        .text
+        .contains("now has mode auto")
+    {}
+    assert_eq!(rights.mode_of(Some(&bo()), crate::clock::now()), Mode::Auto);
+    assert!(!old.live());
+    tx.send(Event::Stop).await?;
+    task.await??;
+    Ok(())
+}

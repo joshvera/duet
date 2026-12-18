@@ -139,6 +139,7 @@ impl Pair {
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
         Some(Pending {
+            pair: self,
             guest,
             answer,
             invite: None,
@@ -149,6 +150,7 @@ impl Pair {
 /// Owned by the link so leaving, kicking or reducing rights withdraws
 /// the question, including a yes that hasn't been applied yet.
 pub(crate) struct Pending {
+    pub(crate) pair: Pair,
     pub(crate) guest: Guest,
     pub(crate) invite: Option<duet_relay::local::LocalInvite>,
     answer: BoxFuture<'static, Answer>,

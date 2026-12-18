@@ -756,12 +756,11 @@ impl Link {
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if matches!(change, GuestChange::Left | GuestChange::Replaced) {
-                    if self
-                        .pairing
-                        .as_ref()
-                        .is_some_and(|p| p.guest.id == guest.id)
+                    if let Some(pending) = self.pairing.take_if(|p| p.guest.id == guest.id)
+                        && change == GuestChange::Replaced
                     {
-                        self.pairing = None;
+                        // Withdraw the stale dialog and ask again when i1 initializes.
+                        self.pair = Some(pending.pair);
                     }
                     self.rights.forget(&guest.id);
                 }
