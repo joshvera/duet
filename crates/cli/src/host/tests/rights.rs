@@ -623,7 +623,7 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
         "test",
         View::Screen,
     );
-    let (hosted, _) = crate::e2e::prepare(
+    let (hosted, first_link) = crate::e2e::prepare(
         opened.session.clone(),
         &[],
         Mode::ReadOnly,
@@ -645,6 +645,7 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
         rights,
     )
     .await;
+    link.join_link = first_link.to_string();
     link.pair = Some(crate::pair::Pair::new("Alice".into())?);
     Ok((link, connection))
 }

@@ -112,6 +112,14 @@ impl Link {
     /// Record `entry` when recording. A recording that stops says so to
     /// the supervisor; the share goes on.
     pub(super) async fn record(&mut self, entry: Entry<'_>, supervisor: &Supervisor) {
+        let masked;
+        let entry = match entry {
+            Entry::Event(text) if self.recorder.is_some() && self.mask_links() => {
+                masked = self.mask_text(text.to_owned());
+                Entry::Event(&masked)
+            },
+            other => other,
+        };
         let Some(recorder) = self.recorder.as_mut() else {
             return;
         };

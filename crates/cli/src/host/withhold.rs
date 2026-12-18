@@ -1,4 +1,4 @@
-//! Keeping the guests' join link out of what reviewers read. On a share
+//! Keep invite secrets from other guests and reviewers. On a share
 //! with reviewers, the guest link is a credential the reviewers must not
 //! hold, yet the agent or the person may still put it in what the share
 //! shows: in the conversation, or on the screen. So every run of
@@ -9,7 +9,46 @@
 //! than [`RUN`] characters at the start of a run cut across two chunks of
 //! output: too little of a 128-bit token to guess the rest.
 
+use super::{Conn, Link};
+use secrecy::{ExposeSecret, SecretString};
 use std::collections::VecDeque;
+
+/// Each token needs its own streaming matcher. Keep revoked credentials
+/// here too, independently of the lifetime of the private file.
+#[derive(Default)]
+pub(super) struct Links {
+    first: Screen,
+    others: Vec<(SecretString, Screen)>,
+}
+
+impl Links {
+    pub(super) fn add(&mut self, link: SecretString) {
+        self.others.push((link, Screen::default()));
+    }
+
+    pub(super) fn withhold(&mut self, first: &str, bytes: &mut [u8]) {
+        self.first.withhold(first, bytes);
+        for (link, screen) in &mut self.others {
+            screen.withhold(link.expose_secret(), bytes);
+        }
+    }
+}
+
+impl Link {
+    pub(super) fn mask_links(&self) -> bool {
+        self.review_link.is_some() || matches!(self.conn, Conn::Local { .. })
+    }
+
+    pub(super) fn mask_text(&self, mut text: String) -> String {
+        if self.mask_links() {
+            text = conversation(text, &self.join_link);
+            for (link, _) in &self.screen.others {
+                text = conversation(text, link.expose_secret());
+            }
+        }
+        text
+    }
+}
 
 /// Fewest characters of the token in a row that are withheld. A shorter
 /// run says too little of the token to matter, and a longer one is almost
@@ -28,7 +67,7 @@ const MASK: u8 = b'*';
 /// one (`/j/<session>/<token>`).
 fn token(join_link: &str) -> Option<&str> {
     join_link
-        .rsplit('/')
+        .rsplit(['/', '#'])
         .next()
         .filter(|token| token.len() >= 16)
 }

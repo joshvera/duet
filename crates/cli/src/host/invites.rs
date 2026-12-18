@@ -122,6 +122,7 @@ impl Link {
                          Never read or print this file here.",
                         file.path().display()
                     );
+                    self.screen.add(secret);
                     hosted.files.insert(id, file);
                     Ok(text)
                 });

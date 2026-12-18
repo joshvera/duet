@@ -216,9 +216,7 @@ pub(crate) struct Link {
     /// The reviewer link, when asked for: reviewers read and post reviews,
     /// never type.
     pub(crate) review_link: Option<String>,
-    /// The screen's output with the guests' link withheld, on a share
-    /// with reviewers.
-    screen: withhold::Screen,
+    screen: withhold::Links,
     /// What reviewers said.
     pub(crate) reviews: ReviewLog,
     /// The private host page's link, from relays that serve one. A secret
@@ -436,21 +434,14 @@ impl Link {
     ) -> anyhow::Result<bool> {
         match event {
             Event::Output(mut bytes) => {
-                // Reviewers read the screen: the guests' link there (the
-                // person showing it, say) would let them join as guests.
-                if self.review_link.is_some() {
+                if self.mask_links() {
                     self.screen.withhold(&self.join_link, &mut bytes);
                 }
                 self.record(Entry::Output(&bytes), supervisor).await;
                 self.conn.output(bytes).await?;
             },
             Event::Conversation { text, idle } => {
-                // Reviewers read the conversation too: the guests' link
-                // there would let them join as guests.
-                let text = match self.review_link {
-                    Some(_) => withhold::conversation(text, &self.join_link),
-                    None => text,
-                };
+                let text = self.mask_text(text);
                 self.handoff.conversation.clone_from(&text);
                 self.record(Entry::Conversation(&text), supervisor).await;
                 self.conn.send(&HostMessage::Conversation { text }).await?;

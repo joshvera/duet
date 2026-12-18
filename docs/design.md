@@ -2161,6 +2161,9 @@ sequenceDiagram
   the exact unique host handle for management. The escaped display label
   and guest-supplied names never authenticate a connection. A share
   issues at most 16 invites, counting revoked ones. Ids are reserved.
+  The host masks every issued fragment, including revoked ones, in
+  screen output, conversation snapshots and recordings. The same
+  eight-character threshold and chunk limits apply as for reviewers.
 - **Revocation** with `/duet revoke NAME` or `share_revoke { invite }`
   accepts the host handle or invite id. The host invalidates admission
   under the session lock, removes all matching guests, cancels their

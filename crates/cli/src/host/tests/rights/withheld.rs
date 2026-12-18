@@ -144,3 +144,52 @@ async fn reviewers_never_read_part_of_the_guest_link() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    let supervisor = Supervisor::default();
+    let (tx, _rx) = mpsc::channel(8);
+    let (reply, result) = oneshot::channel();
+    link.invite_control(
+        invites::Control::Issue("Bob".into(), Mode::ReadOnly, reply),
+        &tx,
+        &supervisor,
+    );
+    result.await?.map_err(anyhow::Error::msg)?;
+    let Conn::Local { hosted, .. } = &link.conn else {
+        bail!("expected local")
+    };
+    let second = std::fs::read_to_string(hosted.files.values().next().context("file")?.path())?;
+    link.revoke_invite("i2")?;
+    let size = TermSize { cols: 80, rows: 24 };
+    let dir = std::env::temp_dir().join(format!("duet-mask-{}", std::process::id()));
+    let recorder = Recorder::create(&Store::at(dir.clone()), "test", View::Screen, size).await?;
+    let path = recorder.path().to_owned();
+    link.recorder = Some(recorder);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    for invite in [link.join_link.clone(), second] {
+        let secret = invite.split_once('#').context("fragment")?.1;
+        let text = format!("visible {invite} {}\n{}", &secret[..16], &secret[16..]);
+        for chunk in text.as_bytes().chunks(5) {
+            link.on_event(Event::Output(chunk.to_vec()), &tx, &sink, &supervisor)
+                .await?;
+        }
+        link.on_event(Event::Recorded(invite), &tx, &sink, &supervisor)
+            .await?;
+        link.on_event(
+            Event::Conversation { text, idle: None },
+            &tx,
+            &sink,
+            &supervisor,
+        )
+        .await?;
+        assert!(link.handoff.conversation == "visible [guest link withheld] [guest link withheld]");
+    }
+    link.finish_recording(None, &supervisor).await;
+    let recorded = std::fs::read_to_string(path)?;
+    std::fs::remove_dir_all(dir)?;
+    assert!(!recorded.contains("duet+sheprd://"));
+    assert!(recorded.contains("*****"));
+    Ok(())
+}
