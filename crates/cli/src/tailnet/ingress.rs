@@ -57,7 +57,7 @@ fn linux(ip: Ipv4Addr, prefs: &[u8], rules: Option<&str>) -> Verdict {
         _ => return Refused("unknown netfilter mode"),
     }
     let Some(rules) = rules else {
-        return Refused("cannot inspect iptables");
+        return Refused("cannot inspect iptables, run as root to verify ingress");
     };
     if rules.lines().find(|line| line.starts_with("-A INPUT ")) != Some("-A INPUT -j ts-input") {
         return Refused("missing first INPUT jump to ts-input");
@@ -146,10 +146,7 @@ fn owns(info: &str, ip: Ipv4Addr) -> bool {
 mod tests {
     use super::*;
 
-    const RULES: &str = "-A INPUT -j ts-input
--A ts-input -s 100.64.1.2/32 -i lo -j ACCEPT
--A ts-input -s 100.115.92.0/23 ! -i tailscale0 -j RETURN
--A ts-input -s 100.64.0.0/10 ! -i tailscale0 -j DROP";
+    const RULES: &str = include_str!("fixtures/iptables.txt");
     const ON: &[u8] = br#"{"NetfilterMode":2}"#;
     const LOCAL: Ipv4Addr = Ipv4Addr::new(100, 64, 1, 2);
 
@@ -164,6 +161,10 @@ mod tests {
             assert!(matches!(linux(LOCAL, prefs, Some(RULES)), Refused(_)))
         }
         for rules in [
+            RULES.replace(
+                "-A ts-input -s 100.64.0.0",
+                "-A ts-input -p udp -m udp --dport 41641 -j ACCEPT\n-A ts-input -s 100.64.0.0",
+            ),
             RULES.replace("DROP", "RETURN"),
             RULES.replace("INPUT", "FORWARD"),
             format!("-A INPUT -j ACCEPT\n{RULES}"),
@@ -171,7 +172,15 @@ mod tests {
         ] {
             assert!(matches!(linux(LOCAL, ON, Some(&rules)), Refused(_)))
         }
-        assert!(matches!(linux(LOCAL, ON, None), Refused(_)))
+    }
+
+    #[test]
+    fn unreadable_rules_explain_required_privileges() {
+        assert!(
+            linux(LOCAL, ON, None)
+                .to_string()
+                .contains("run as root to verify ingress")
+        )
     }
 
     #[tokio::test]

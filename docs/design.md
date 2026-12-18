@@ -2275,6 +2275,7 @@ The invalid cases are synthetic.
   and visible iptables rules with a first INPUT jump to ts-input and
   a reachable [CGNAT drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).
   Exclude the ChromeOS exception (100.115.92.0/23) from usable addresses.
+  On Linux, run as root to verify ingress with `iptables -S`.
   Unreadable rules and native nftables-only setups fail closed.
 - macOS refuses host ingress. On the GUI 1.106.6 machine,
   `netstat -rn -f inet` showed 100.64/10 via utun9. This describes
