@@ -144,3 +144,6 @@ async fn direct_guest<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     serve_invite(share, io, invite).await;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;
