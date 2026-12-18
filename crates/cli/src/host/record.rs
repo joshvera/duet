@@ -20,6 +20,11 @@ use crate::{
 pub(crate) struct Closer(oneshot::Sender<Instant>);
 
 impl Closer {
+    #[cfg(test)]
+    pub(crate) fn disconnected() -> Self {
+        Self(oneshot::channel().0)
+    }
+
     /// Give the link until `within` from now: it stops sending then,
     /// [`FINISH`] before `within` runs out, records the end, and
     /// finishes its recording.

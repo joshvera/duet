@@ -9,9 +9,6 @@ use crate::{inbox::Inbox, invite, source::Kind};
 /// The `share` reply: the paste blocks (or where the guests' is), how
 /// the share works, and what to do next.
 pub(super) fn shared(share: &Active) -> String {
-    if share.link.is_none() {
-        return guest_block(share);
-    }
     let give = match (&share.guest_block_file, &share.review_link) {
         (Some(_), _) => {
             "the reviewer block to send to a reviewer agent, and tell them the guests' block is in the file above; reviewers' notes show to the user and wait in share_reviews,"
@@ -30,8 +27,13 @@ pub(super) fn shared(share: &Active) -> String {
         },
         _ => "",
     };
+    let instruction = if share.link.is_some() {
+        format!("\nGive the user {give} to send.")
+    } else {
+        String::new()
+    };
     format!(
-        "{}{}\nShared: {}.\n{}{}\nGive the user {give} to send.{next}{}",
+        "{}{}\nShared: {}.\n{}{}{instruction}{next}{}",
         guest_block(share),
         reviewer_block(share),
         share.about,
@@ -185,4 +187,54 @@ pub(super) fn ok(text: String) -> Value {
 
 pub(super) fn error_result(text: String) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": true })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{host, usage::Ledger};
+    use duet_protocol::code::CodeAccess;
+
+    #[tokio::test]
+    async fn sheprd_reply_keeps_instructions_without_private_invite_details() {
+        let share = Active {
+            label: "agent".into(),
+            kind: Kind::Inbox,
+            about: "posted summaries".into(),
+            approvals: "approval pane",
+            inbox: Some(Inbox::default()),
+            posts: String::new(),
+            code: CodeAccess::Ask,
+            ttl: std::time::Duration::from_secs(60),
+            link: None,
+            host_name: None,
+            recording: Some("record.jsonl".into()),
+            review_link: None,
+            reviews: Default::default(),
+            host_link_file: None,
+            guest_block_file: None,
+            audit: Default::default(),
+            ledger: Ledger::new(Default::default()),
+            rights: Default::default(),
+            supervisor: Default::default(),
+            room: Default::default(),
+            events: tokio::sync::mpsc::channel(1).0,
+            closer: host::Closer::disconnected(),
+            task: tokio::spawn(async { Ok(()) }),
+        };
+        let text = shared(&share);
+        for expected in [
+            "Invite i1",
+            "posted summaries",
+            "approval pane",
+            "record.jsonl",
+            "share_post",
+        ] {
+            assert!(text.contains(expected), "missing {expected} in {text}");
+        }
+        for absent in ["duet+sheprd://", "guest-link.txt", "Give the user"] {
+            assert!(!text.contains(absent));
+        }
+        share.task.await.unwrap().unwrap();
+    }
 }
