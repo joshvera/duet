@@ -1091,7 +1091,9 @@ client's dialog can ask one (in the shared session, like a mode request).
   back higher guest modes (`Rights::cap`, #23), even on a read-only share.
   Refusal leaves these limits in place. While an offer is outstanding,
   the host refuses raises for the share and individual guests, including
-  pairing approvals (`Mode::allowed_during_handoff`). A take queued before
+  pairing approvals (`Mode::allowed_during_handoff`). After refusal or
+  confirmed withdrawal, a still-connected pairing guest gets a fresh
+  local question if the offer interrupted one. A take queued before
   a replacement offer's reply belongs to the previous offer.
   On `HandoffTaken`, the host notes the take and reapplies read-only
   (default) or ends the share (`then: stop`).

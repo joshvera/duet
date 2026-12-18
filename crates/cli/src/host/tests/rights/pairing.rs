@@ -187,3 +187,61 @@ async fn missing_leave(answer_first: bool) -> anyhow::Result<()> {
     tx.send(Event::Stop).await?;
     task.await?
 }
+
+#[tokio::test]
+async fn withdrawal_reasks_pairing_without_a_reconnect() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), resume_pairing(true)).await?
+}
+
+#[tokio::test]
+async fn refused_offer_reasks_pairing_without_a_reconnect() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), resume_pairing(false)).await?
+}
+
+async fn resume_pairing(withdraw: bool) -> anyhow::Result<()> {
+    let (link, _connection) = local_pair().await?;
+    let rights = link.rights.clone();
+    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(Default::default()),
+        Supervisor::new(vec![local]),
+        Ledger::new(Cap::default()),
+    ));
+    let original = questions.recv().await.context("missing initial question")?;
+    let (kept, result) = oneshot::channel();
+    let mut package = Box::<duet_protocol::handoff::Package>::default();
+    if !withdraw {
+        package.note = "n".repeat(10_000);
+    }
+    tx.send(Event::Handoff(handoff::Ask::Offer {
+        guest: None,
+        package,
+        then: Default::default(),
+        kept,
+    }))
+    .await?;
+    assert_eq!(result.await?, withdraw);
+    assert!(original.reply.is_closed());
+    if withdraw {
+        assert!(questions.try_recv().is_err());
+        let (reply, withdrawn) = oneshot::channel();
+        tx.send(Event::Handoff(handoff::Ask::Withdraw(reply)))
+            .await?;
+        withdrawn.await?;
+    }
+    assert_eq!(
+        rights.mode_of(Some(&alex()), Instant::now()),
+        Mode::ReadOnly
+    );
+    let fresh = questions
+        .try_recv()
+        .context("offer ended without reasking pairing")?;
+    assert!(fresh.reply.send(Answer::Once).is_ok());
+    wait_for_note(&mut notes, "now has mode auto").await?;
+    assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
+    tx.send(Event::Stop).await?;
+    task.await?
+}

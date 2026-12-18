@@ -281,6 +281,24 @@ impl Link {
             .filter(|invite| invite.id == duet_protocol::identity::InviteId(1))
     }
 
+    fn ask_pairing(&mut self, guest: &Guest, supervisor: &Supervisor) {
+        if let Some(pair) = &self.pair
+            && self.rights.share_mode() == Mode::ReadOnly
+            && !self.kicked.contains(Some(guest))
+            && self.pair_invite(guest).is_some()
+            && self
+                .pairing
+                .as_ref()
+                .is_none_or(|p| self.pair_invite(&p.guest).is_none())
+        {
+            self.pairing = pair.ask(guest.clone(), supervisor);
+            if self.handoff.after.is_some() {
+                // A yes during the offer can be refused before withdrawal.
+                self.handoff.paused_pair = Some(guest.clone());
+            }
+        }
+    }
+
     fn finish_pairing(&mut self) {
         self.pairing = None;
         self.pair = None;
@@ -794,17 +812,7 @@ impl Link {
                             escaped(origin)
                         ));
                     }
-                    if let Some(pair) = &self.pair
-                        && self.rights.share_mode() == Mode::ReadOnly
-                        && !self.kicked.contains(Some(&guest))
-                        && self.pair_invite(&guest).is_some()
-                        && self
-                            .pairing
-                            .as_ref()
-                            .is_none_or(|p| self.pair_invite(&p.guest).is_none())
-                    {
-                        self.pairing = pair.ask(guest.clone(), supervisor);
-                    }
+                    self.ask_pairing(&guest, supervisor);
                 }
                 let mut who = guests::who(Some(&guest));
                 if let Some(label) = self.invite_label(&guest) {

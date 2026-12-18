@@ -37,6 +37,8 @@ pub(crate) struct State {
     offered: Option<oneshot::Sender<bool>>,
     /// A take queued before the offer reply belongs to the previous offer.
     previous: Option<Then>,
+    /// Connection to ask again if the offer ends without a take.
+    pub(super) paused_pair: Option<Guest>,
     withdrawal_id: u64,
     withdrawing: Option<oneshot::Sender<()>>,
 }
@@ -76,6 +78,14 @@ impl Link {
         true
     }
 
+    fn resume_pairing(&mut self, supervisor: &Supervisor) {
+        if self.handoff.after.is_none()
+            && let Some(guest) = self.handoff.paused_pair.take()
+        {
+            self.ask_pairing(&guest, supervisor);
+        }
+    }
+
     pub(super) async fn on_handoff(
         &mut self,
         ask: Ask,
@@ -103,12 +113,15 @@ impl Link {
             } => {
                 // A guest can take the package as soon as the relay sees it.
                 // HandoffTaken is best effort, even for a stop request.
-                // Withdraw a stale question, but keep pairing armed for the next join.
-                self.pairing = None;
+                // Drop the old answer. Only a fresh yes can raise rights later.
+                if let Some(question) = self.pairing.take() {
+                    self.handoff.paused_pair = Some(question.guest);
+                }
                 self.apply_mode(Mode::ReadOnly, events_tx, supervisor)
                     .await?;
                 // Reject the whole package. Editing a patch would corrupt it.
                 if self.contains_invite(&package) {
+                    self.resume_pairing(supervisor);
                     let _ = kept.send(false);
                     return Ok(());
                 }
@@ -147,6 +160,7 @@ impl Link {
             .await;
         } else {
             self.handoff.after = None;
+            self.resume_pairing(supervisor);
             self.note(
                 "the relay refused the handoff as over its limits",
                 supervisor,
@@ -166,6 +180,7 @@ impl Link {
         self.handoff.after = None;
         self.handoff.previous = None;
         self.handoff.offered = None;
+        self.resume_pairing(supervisor);
         self.note("handoff withdrawn", supervisor).await;
         let _ = reply.send(());
     }
