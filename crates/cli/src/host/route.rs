@@ -41,6 +41,7 @@ pub(super) struct Route {
 pub(crate) struct Ended {
     over: watch::Receiver<bool>,
     invite: Option<duet_relay::local::LocalInvite>,
+    connection_bound: bool,
     /// Keeps a share that never ends open: forwards and tests outside a
     /// link.
     _open: Option<Arc<watch::Sender<bool>>>,
@@ -53,6 +54,7 @@ impl Default for Ended {
         Self {
             over,
             invite: None,
+            connection_bound: true,
             _open: Some(Arc::new(open)),
         }
     }
@@ -64,6 +66,7 @@ impl Ended {
         Self {
             over: link.subscribe(),
             invite: None,
+            connection_bound: true,
             _open: None,
         }
     }
@@ -81,13 +84,24 @@ impl Ended {
         self
     }
 
+    /// Admitted input follows the invite account across pairing redials.
+    pub(super) fn for_input(mut self, rights: &Rights, guest: Option<&Guest>) -> Self {
+        self.connection_bound = false;
+        self.for_guest(rights, guest)
+    }
+
     pub(super) fn invite(&self) -> Option<duet_relay::local::LocalInvite> {
         self.invite.clone()
     }
 
     pub(crate) fn is_over(&self) -> bool {
-        self.invite.as_ref().is_some_and(|i| !i.live())
-            || *self.over.borrow()
+        self.invite.as_ref().is_some_and(|i| {
+            if self.connection_bound {
+                !i.live()
+            } else {
+                i.revoked()
+            }
+        }) || *self.over.borrow()
             || self.over.has_changed().is_err()
     }
 
@@ -96,7 +110,11 @@ impl Ended {
         let mut over = self.over.clone();
         let wait = over.wait_for(|over| *over);
         if let Some(invite) = &self.invite {
-            tokio::select! { _ = wait => {}, () = invite.cancelled() => {} }
+            if self.connection_bound {
+                tokio::select! { _ = wait => {}, () = invite.cancelled() => {} }
+            } else {
+                tokio::select! { _ = wait => {}, () = invite.wait_revoked() => {} }
+            }
         } else {
             let _ = wait.await;
         }

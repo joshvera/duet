@@ -2503,7 +2503,9 @@ existing connection. Replacement invalidates the old connection under
 the local session lock, removes its guest, cancels its tunnel and reports
 replacement to the host. If the standing pairing question was still open,
 the host withdraws it and asks again when the replacement initializes.
-The invite, any existing grant and its budget survive. Private supervisor join notes
+The invite, any existing grant and its budget survive. Input already awaiting
+approval also survives replacement. Delivery still requires the invite to be
+valid and its current rights to allow the input. Private supervisor join notes
 and in-process audit entries include the invite ID, eight hex digits of the
 stable ID hash and the node display name, clipped to the guest label limit.
 This label stays separate from the claimed client and is never serialized.

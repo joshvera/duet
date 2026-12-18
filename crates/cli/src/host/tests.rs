@@ -830,7 +830,7 @@ async fn sheprd_conversation_keeps_tailnet_origin_private() -> anyhow::Result<()
         .mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
         .await;
     let (mut route, _asked, mut reported, commands) = sheprd_route(None)?;
-    route.ended = route.ended.for_guest(&rights, Some(&alex()));
+    route.ended = route.ended.for_input(&rights, Some(&alex()));
     assert!(
         route
             .ended

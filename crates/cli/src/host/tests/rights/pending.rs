@@ -203,3 +203,52 @@ async fn approval_survives_disconnect_only_while_the_invite_allows_it() -> anyho
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pairing_redial_preserves_pending_input_approval() -> anyhow::Result<()> {
+    let (mut link, _initial) = local_pair_via(true).await?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local session");
+    };
+    let session = session.clone();
+    let invite = link.rights.invite("g1").context("missing invite")?;
+    let node = "nA".parse().map_err(anyhow::Error::msg)?;
+    let connect = || session.invited(invite.on_node(&node, "laptop"));
+    const INIT: &[u8] = br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#;
+    session.replace_connection(&invite);
+    let original = connect();
+    original.mcp(INIT).await;
+    let old = link.rights.invite("g2").context("missing first dial")?;
+    link.rights
+        .grant("g2", Mode::Ask, None, Instant::now())
+        .context("grant")?;
+    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let (tx, mut rx) = mpsc::channel(8);
+    let inbox = crate::inbox::Inbox::default();
+    link.on_relay(
+        RelayMessage::Input {
+            request_id: 1,
+            input: prompt("continue"),
+            guest: Some(bo()),
+        },
+        &tx,
+        &Sink::Inbox(inbox.clone()),
+        &Supervisor::new(vec![local]),
+        &Ledger::new(Cap::default()),
+    )
+    .await?;
+    let question = tokio::time::timeout(Duration::from_secs(2), questions.recv())
+        .await?
+        .context("missing question")?;
+    session.replace_connection(&old);
+    let replacement = connect();
+    replacement.mcp(INIT).await;
+    assert_eq!(
+        link.rights.invite("g3").context("missing redial")?.id,
+        old.id
+    );
+    assert!(question.reply.send(Answer::Once).is_ok());
+    assert_eq!(outcome(&mut rx).await, Some(Outcome::Done));
+    assert_eq!(inbox.len(), 1);
+    Ok(())
+}

@@ -254,7 +254,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
         kicked: Kicked::default(),
         rights: link.rights.clone(),
         ledger: ledger.clone(),
-        ended: Ended::of(&link.ended).for_guest(&link.rights, Some(&alex())),
+        ended: Ended::of(&link.ended).for_input(&link.rights, Some(&alex())),
     };
     let running = tokio::spawn(route.clone().run(
         1,
@@ -391,7 +391,7 @@ async fn revoking_an_invite_withdraws_a_pending_input_question() -> anyhow::Resu
         supervisor: Supervisor::new(vec![surface]),
         ledger: Ledger::new(Cap::default()),
         kicked: Kicked::default(),
-        ended: Ended::default().for_guest(&rights, Some(&alex())),
+        ended: Ended::default().for_input(&rights, Some(&alex())),
         rights,
     };
     route.spawn(3, Decision::AskSupervisor, Some(alex()), prompt("pending"));

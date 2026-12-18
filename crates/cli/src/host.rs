@@ -707,7 +707,7 @@ impl Link {
                     kicked: self.kicked.clone(),
                     rights: self.rights.clone(),
                     ledger: ledger.clone(),
-                    ended: Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref()),
+                    ended: Ended::of(&self.ended).for_input(&self.rights, guest.as_ref()),
                 };
                 route.spawn(request_id, decision, guest, input);
             },
