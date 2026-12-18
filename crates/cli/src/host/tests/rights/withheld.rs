@@ -228,7 +228,7 @@ async fn room_refuses_invite_before_queueing_a_post() -> anyhow::Result<()> {
         let args = serde_json::json!({"text":text});
         let post = crate::room::tool("share_room_post", &tx, &link.room, &args);
         tokio::select! {
-            result = post => assert!(result.unwrap_err().contains("invite")),
+            result = post => assert!(result.is_err_and(|reason| reason.contains("invite"))),
             _ = rx.recv() => panic!("credential queued for room"),
         }
         assert!(rx.try_recv().is_err());
@@ -241,6 +241,14 @@ async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
     use duet_protocol::handoff::{GitState, Package};
     let (mut link, _guest) = local_pair().await?;
     for package in [
+        // The handoff renderer hex-encodes a patch line ending in '<'.
+        Package {
+            git: Some(GitState {
+                committed: format!("+{} <\n", link.join_link),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
         Package {
             note: link.join_link.clone(),
             ..Default::default()
@@ -253,6 +261,7 @@ async fn handoff_refuses_invite_in_note_or_patch() -> anyhow::Result<()> {
             ..Default::default()
         },
     ] {
+        package.check()?;
         let (kept, mut result) = oneshot::channel();
         link.on_handoff(handoff::Ask::Offer {
             guest: None,
@@ -320,7 +329,7 @@ async fn issuance_checks_display_before_approval() -> anyhow::Result<()> {
     let (reply, result) = oneshot::channel();
     link.invite_control(invites::Control::Ask("Bob".into(), reply), &tx, &supervisor);
     tokio::select! {
-        answer = result => assert!(answer?.unwrap_err().contains("display")),
+        answer = result => assert!(answer?.is_err_and(|reason| reason.contains("display"))),
         _ = questions.recv() => panic!("asked without a private display"),
     }
     let Conn::Local { hosted, .. } = &link.conn else {

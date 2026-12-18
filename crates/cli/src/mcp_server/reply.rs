@@ -196,7 +196,8 @@ mod tests {
     use duet_protocol::code::CodeAccess;
 
     #[tokio::test]
-    async fn sheprd_reply_keeps_instructions_without_private_invite_details() {
+    async fn sheprd_reply_keeps_instructions_without_private_invite_details() -> anyhow::Result<()>
+    {
         let share = Active {
             label: "agent".into(),
             kind: Kind::Inbox,
@@ -235,6 +236,7 @@ mod tests {
         for absent in ["duet+sheprd://", "guest-link.txt", "Give the user"] {
             assert!(!text.contains(absent));
         }
-        share.task.await.unwrap().unwrap();
+        share.task.await??;
+        Ok(())
     }
 }
