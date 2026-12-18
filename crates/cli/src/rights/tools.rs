@@ -284,12 +284,14 @@ pub(crate) fn describe_list(
         .iter()
         .map(|status| {
             let id = &status.guest.id;
+            let account = rights.identity(id);
             let rights = match status.guest.role {
                 Role::Reviewer => rights.describe_reviewer(id, now),
                 Role::Guest => rights.describe_guest(id, now),
             };
             let usage = ledger
-                .map(|ledger| guests::usage_note(ledger, id))
+                .zip(account)
+                .map(|(ledger, key)| guests::usage_note(ledger, &key))
                 .unwrap_or_default();
             format!("{}; {rights}{usage}", guests::row(status))
         })

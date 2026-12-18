@@ -16,6 +16,7 @@ use duet_protocol::{
     Mode,
     guest::{Guest, Role},
     identity::InviteId,
+    usage::GuestUsage,
     wire::{HostMessage, RelayMessage, TermSize, View},
 };
 use serde_json::Value;
@@ -94,6 +95,7 @@ pub fn open(mode: Mode, ttl: Duration, size: TermSize, label: &str, view: View) 
 pub struct LocalInvite {
     pub id: InviteId,
     calls: Arc<Mutex<Bucket>>,
+    usage: Arc<watch::Sender<Option<GuestUsage>>>,
     revoked: Arc<watch::Sender<bool>>,
     mode: Arc<dyn Fn() -> Mode + Send + Sync>,
 }
@@ -103,9 +105,19 @@ impl LocalInvite {
         Self {
             id,
             calls: Arc::new(Mutex::new(Bucket::full(CALLS_BURST, StdInstant::now()))),
+            usage: Arc::new(watch::Sender::new(None)),
             revoked: Arc::new(watch::Sender::new(false)),
             mode: Arc::new(mode),
         }
+    }
+
+    #[must_use]
+    pub fn usage(&self) -> Option<GuestUsage> {
+        *self.usage.borrow()
+    }
+
+    pub fn set_usage(&self, usage: GuestUsage) {
+        self.usage.send_replace(Some(usage));
     }
 
     #[must_use]

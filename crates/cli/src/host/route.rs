@@ -201,9 +201,15 @@ impl Route {
         if self.ended.is_over() {
             return self.done(request_id, Outcome::Denied).await;
         }
+        // Keep the connection id for delivery and named turn attribution.
+        // The account follows the authenticated invite across redials.
+        let mut account = guest.clone();
+        if let (Some(account), Some((invite, _))) = (&mut account, &self.ended.invite) {
+            account.id = invite.id.to_string();
+        }
         // Past its cap, nobody is asked: the guest is refused.
-        if let Some((usage, note)) = usage::refusal(&input, guest.as_ref(), &self.ledger) {
-            return self.refuse_for_cap(request_id, guest, usage, note).await;
+        if let Some((usage, note)) = usage::refusal(&input, account.as_ref(), &self.ledger) {
+            return self.refuse_for_cap(request_id, account, usage, note).await;
         }
         // A Sheprd chat asks the person itself, on desktop and phone, for
         // every guest prompt: its approval stands in for duet's supervisor.
@@ -235,9 +241,13 @@ impl Route {
             }
             // Checked and recorded at once, as below; the chat names the
             // guest on the turn, which counts it as seen.
-            if let Err((usage, note)) = self.ledger.admit(guest.as_ref(), &input, Form::Named, text)
-            {
-                return self.refuse_for_cap(request_id, guest, usage, note).await;
+            if let Err((usage, note)) = self.ledger.admit(
+                account.as_ref(),
+                &input,
+                Form::Named(guest.as_ref().map(|g| g.id.clone()).unwrap_or_default()),
+                text,
+            ) {
+                return self.refuse_for_cap(request_id, account, usage, note).await;
             }
             // The share may end while the person decides. Sheprd keeps
             // the prompt in its dialog, and a yes there still sends it to
@@ -256,7 +266,7 @@ impl Route {
                 outcome = guests::to_sheprd(chat, guest.as_ref(), text, &self.kicked) => outcome,
             };
             if outcome != Some(Outcome::Done) {
-                self.ledger.withdraw(guest.as_ref(), &input, text);
+                self.ledger.withdraw(account.as_ref(), &input, text);
             }
             if let Some(outcome) = outcome {
                 return self.done(request_id, outcome).await;
@@ -323,12 +333,12 @@ impl Route {
         let written = self.sink.written(&input, &asked.who);
         if let Err((usage, note)) =
             self.ledger
-                .admit(guest.as_ref(), &input, self.sink.form(), &written)
+                .admit(account.as_ref(), &input, self.sink.form(), &written)
         {
-            return self.refuse_for_cap(request_id, guest, usage, note).await;
+            return self.refuse_for_cap(request_id, account, usage, note).await;
         }
         if let Err(error) = self.sink.deliver(&input, &asked.who).await {
-            self.ledger.withdraw(guest.as_ref(), &input, &written);
+            self.ledger.withdraw(account.as_ref(), &input, &written);
             // Every surface's record says so, not just the guest's answer.
             let why = printable(&format!("{error:#}"), 200);
             self.supervisor

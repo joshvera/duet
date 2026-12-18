@@ -35,7 +35,15 @@ impl Conn {
                     .send(Message::Text(serde_json::to_string(message)?.into()))
                     .await?;
             },
-            Self::Local { session, .. } => {
+            Self::Local {
+                session, hosted, ..
+            } => {
+                if let HostMessage::Usage { guest, usage } = message
+                    && let Some(invite) = hosted.by_identity(guest)
+                {
+                    invite.set_usage(*usage);
+                    return Ok(());
+                }
                 if !session.apply(message.clone()) {
                     anyhow::bail!("the session refused the message");
                 }

@@ -750,6 +750,7 @@ impl Link {
                 let what = match change {
                     GuestChange::Joined => "joined".to_owned(),
                     GuestChange::Renamed => "renamed itself".to_owned(),
+                    GuestChange::Left if matches!(self.conn, Conn::Local { .. }) => "left".into(),
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if change == GuestChange::Left {

@@ -110,6 +110,16 @@ impl Hosted {
             .map(|r| r.invite.clone())
     }
 
+    pub(crate) fn by_identity(&self, identity: &str) -> Option<duet_relay::local::LocalInvite> {
+        self.share
+            .registry
+            .records
+            .borrow()
+            .iter()
+            .find(|r| r.invite.id.to_string() == identity)
+            .map(|r| r.invite.clone())
+    }
+
     pub(crate) fn label(&self, id: InviteId) -> Option<String> {
         self.share
             .registry

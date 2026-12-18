@@ -1241,7 +1241,7 @@ looser share cap) is asked of the person first, like every grant of
 for it. With nobody to ask, or a no, nothing changes. Lowering a cap
 asks nobody, and every change is noted on every surface. Caps are
 tokens and cost; the budgets of [Guest rights](#guest-rights) count
-prompts, characters, and requests a minute, and both apply. A guest that rejoins gets a new id and a new
+prompts, characters, and requests a minute, and both apply. On HTTP a guest that rejoins gets a new id and a new
 account: when one leaves at its cap, the note says so; lock the share to
 stop that.
 
@@ -1341,7 +1341,9 @@ still holds.
 Sheprd counts host request and prompt budgets by invite. Siblings and
 reconnects share those counters and the separate transport rate limit.
 The host retains them for the share lifetime, including after a leave.
-Model cost accounting and room limits still use connection ids.
+Model usage and caps also follow the authenticated invite. A named
+Sheprd turn still identifies its connection, which the pending delivery
+maps to the invite account. Room limits still use connection ids.
 The following connection-based budget behavior applies to the HTTP relay.
 
 `share_limits { max_prompts?, max_prompt_chars?, requests_per_minute? }`

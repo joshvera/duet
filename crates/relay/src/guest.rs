@@ -256,7 +256,13 @@ impl Guests {
         self.entries
             .iter()
             .find(|entry| entry.id == id)
-            .and_then(|entry| entry.usage)
+            .and_then(|entry| {
+                entry
+                    .invite
+                    .as_ref()
+                    .and_then(crate::local::LocalInvite::usage)
+                    .or(entry.usage)
+            })
     }
 
     /// Give a guest a mode of its own, or follow the share's with `None`.
