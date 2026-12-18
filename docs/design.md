@@ -2266,10 +2266,11 @@ The invalid cases are synthetic.
   and a three-second deadline per probe.
 - Match stable node ID and ownership across status and whois. For users,
   require both the numeric user ID and the raw, case-sensitive login
-  to match. Reusing a login for a new account fails closed. Require the tagged-devices profile for
-  tagged nodes. Reject shared nodes by sharer or foreign DNS suffix.
+  to match. Reusing a login for a new account fails closed.
+  Require the tagged-devices profile for tagged nodes. Reject shared nodes by sharer or foreign DNS suffix.
   Names are for display only. These conservative checks can refuse
-  other control servers' ID and login formats.
+  other control servers' ID and login formats. Dual-stack status is
+  supported. Refuse IPv6 peer identities until ingress checks cover IPv6.
 - Linux requires kernel networking, LocalAPI prefs with netfilter on,
   and visible iptables rules with a first INPUT jump to ts-input and
   a reachable [CGNAT drop](https://github.com/tailscale/tailscale/blob/v1.106.6/util/linuxfw/iptables_runner.go).

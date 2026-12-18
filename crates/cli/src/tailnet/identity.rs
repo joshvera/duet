@@ -277,13 +277,11 @@ impl Status {
     }
 
     pub(super) fn whois(&self, addr: SocketAddr, bytes: &[u8]) -> Result<Node, Invalid> {
-        if let IpAddr::V4(ip) = addr.ip()
-            && !tail_ip(ip)
-        {
+        if !matches!(addr.ip(), IpAddr::V4(ip) if tail_ip(ip)) {
             return Err(Invalid::Address);
         }
         let answer: Whois = serde_json::from_slice(bytes).map_err(|_| Invalid::Response)?;
-        let expected = format!("{}/{}", addr.ip(), if addr.is_ipv4() { 32 } else { 128 });
+        let expected = format!("{}/32", addr.ip());
         if !answer.node.addresses.contains(&expected) {
             return Err(Invalid::Address);
         }
@@ -329,6 +327,14 @@ mod tests {
             assert!(!local.same_identity(&node), "{node:?}");
         }
         Ok(())
+    }
+
+    #[test]
+    fn even_a_matching_ipv6_address_cannot_establish_identity() {
+        assert_eq!(
+            lookup("[fd7a:115c:a1e0::1]:80", WHO).unwrap_err(),
+            Invalid::Address
+        );
     }
 
     #[test]
