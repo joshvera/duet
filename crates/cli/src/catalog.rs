@@ -66,7 +66,7 @@ pub(crate) fn instructions(command: DuetCommand) -> String {
          watch or help, or get a link to this session, call the `share` tool and give the user \
          the paste blocks it returns, word for word, except one it says is in a file: never read \
          or print that file. Default to read-only unless they ask for \
-         more. When the user pastes someone else's duet invite or link (duet+sheprd://… or a \
+         more. When the user pastes someone else's duet invite or link (duet+tailnet://…, duet+sheprd://… or a \
          duet relay's …/j/… link), or asks to join, watch, or help a shared session, call \
          `join` with it: that session's guest tools then appear here; `leave` leaves it. When \
          the user wants a guest to take over or continue this task, call \
@@ -126,7 +126,7 @@ fn share_tools() -> Value {
                 "properties": {
                     "pair": {
                         "type": "string",
-                        "description": "Name to confirm out of band. Ask locally before recording. Sheprd, 120 minutes, one reusable invite, read-only until local approval for auto. Keys still ask.",
+                        "description": "Name to confirm out of band. Ask locally before recording. Sheprd by default or tailnet, 120 minutes, one reusable invite, read-only until local approval for auto. Keys still ask.",
                     },
                     "mode": {
                         "type": "string",
@@ -141,13 +141,14 @@ fn share_tools() -> Value {
                         "maximum": MAX_TTL_MINUTES,
                         "description": "How long the link works, default 30.",
                     },
+                    "tailnet_node": {"type":"string","description":"Optional stable Tailscale node ID for this invite. Otherwise the first authenticated node binds it."},
                     "via": {
                         "type": "string",
-                        "enum": ["relay", "sheprd"],
+                        "enum": ["relay", "sheprd", "tailnet"],
                         "description": "relay (default unless configured) shares through the duet \
                             relay, which sees the session; sheprd shares end to end encrypted \
                             through Sheprd's relays, and guests join with `duet join`. Use sheprd \
-                            when the user asks for encryption or privacy.",
+                            when the user asks for encryption or privacy. Tailnet uses direct encrypted TCP over Tailscale.",
                     },
                     "code": {
                         "type": "string",
@@ -212,18 +213,18 @@ fn share_tools() -> Value {
         },
         {
             "name": "share_invite",
-            "description": "Issue a separate reusable Sheprd link after local approval. Duet tells the person locally where to open the private file.",
-            "inputSchema": {"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},
+            "description": "Issue a separate reusable Sheprd or tailnet link after local approval. Duet tells the person locally where to open the private file.",
+            "inputSchema": {"type":"object","properties":{"name":{"type":"string"},"tailnet_node":{"type":"string"}},"required":["name"],"additionalProperties":false},
         },
         {
             "name": "share_revoke",
-            "description": "Revoke a Sheprd invite by host handle or invite id (i1 for the original). Closes all its tunnels.",
+            "description": "Revoke a Sheprd or tailnet invite by host handle or invite id (i1 for the original). Closes all its tunnels.",
             "inputSchema": {"type":"object","properties":{"invite":{"type":"string"}},"required":["invite"],"additionalProperties":false},
         },
         {
             "name": "share_kick",
             "description": "Remove one guest from this share (the user says kick, remove, or \
-                throw out <name>). On Sheprd this revokes the invite for all holders. On HTTP the link still lets new \
+                throw out <name>). On Sheprd and tailnet this revokes the invite for all holders. On HTTP the link still lets new \
                 guests in until share_lock.",
             "inputSchema": {
                 "type": "object",
@@ -539,11 +540,11 @@ pub(crate) fn prompts() -> Value {
         { "name": "inbox", "description": "Read what guests sent." },
         { "name": "guests", "description": "Who is connected to this share." },
         {
-            "name":"invite", "description":"Issue a Sheprd invite.",
+            "name":"invite", "description":"Issue a Sheprd or tailnet invite.",
             "arguments":[{"name":"name","description":"Invite handle","required":true}],
         },
         {
-            "name":"revoke", "description":"Revoke a Sheprd invite.",
+            "name":"revoke", "description":"Revoke a Sheprd or tailnet invite.",
             "arguments":[{"name":"invite","description":"Invite handle or id","required":true}],
         },
         {

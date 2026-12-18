@@ -153,7 +153,7 @@ async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Res
     let (tx, mut rx) = mpsc::channel(8);
     let (reply, result) = oneshot::channel();
     link.invite_control(
-        invites::Control::Issue("Bob".into(), Mode::ReadOnly, reply),
+        invites::Control::Issue("Bob".into(), None, Mode::ReadOnly, reply),
         &tx,
         &supervisor,
     );
@@ -290,7 +290,7 @@ async fn issuance_timeout_removes_file_without_notifying() -> anyhow::Result<()>
     hosted.add_listener(state);
     let (reply, mut result) = oneshot::channel();
     link.invite_control(
-        invites::Control::Issue("Bob".into(), Mode::ReadOnly, reply),
+        invites::Control::Issue("Bob".into(), None, Mode::ReadOnly, reply),
         &tx,
         &supervisor,
     );
@@ -329,7 +329,11 @@ async fn issuance_checks_display_before_approval() -> anyhow::Result<()> {
     let supervisor = Supervisor::new(vec![local]);
     let (tx, _rx) = mpsc::channel(8);
     let (reply, result) = oneshot::channel();
-    link.invite_control(invites::Control::Ask("Bob".into(), reply), &tx, &supervisor);
+    link.invite_control(
+        invites::Control::Ask("Bob".into(), None, reply),
+        &tx,
+        &supervisor,
+    );
     tokio::select! {
         answer = result => assert!(answer?.is_err_and(|reason| reason.contains("display"))),
         _ = questions.recv() => panic!("asked without a private display"),
@@ -412,7 +416,7 @@ async fn dialog_invite_survives_decline_or_timeout_and_skips_companion() -> anyh
         let (tx, mut rx) = mpsc::channel(8);
         let (reply, mut result) = oneshot::channel();
         link.invite_control(
-            invites::Control::Issue(name.into(), Mode::ReadOnly, reply),
+            invites::Control::Issue(name.into(), None, Mode::ReadOnly, reply),
             &tx,
             &supervisor,
         );

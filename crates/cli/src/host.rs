@@ -201,6 +201,7 @@ pub(crate) enum Via {
     /// Sheprd's relays, end to end encrypted: these endpoints, or Sheprd's
     /// own list when there are none.
     Sheprd(Vec<String>),
+    Tailnet(Option<duet_protocol::identity::StableNodeId>),
 }
 
 pub(crate) struct Link {

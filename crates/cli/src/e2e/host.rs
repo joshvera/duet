@@ -139,6 +139,7 @@ impl Hosted {
         self.share.registry.rights.clone()
     }
 
+    #[cfg(test)]
     pub(crate) fn issue(&self, handle: String) -> anyhow::Result<(InviteId, Invite)> {
         self.issue_pinned(handle, None)
     }

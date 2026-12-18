@@ -67,6 +67,8 @@ pub(crate) enum Transport {
     Relay,
     /// Sheprd's relays, end-to-end encrypted; guests run `duet join`.
     Sheprd,
+    /// Direct encrypted TCP on this node's Tailscale IPv4.
+    Tailnet,
 }
 
 /// Where shares go, for `duet share` and `duet mcp`.
@@ -80,6 +82,9 @@ pub(crate) struct Route {
     /// How guests reach the share.
     #[arg(long, env = "DUET_VIA", value_enum, default_value_t)]
     via: Transport,
+    /// Restrict the first tailnet invite to this stable node ID.
+    #[arg(long)]
+    tailnet_node: Option<duet_protocol::identity::StableNodeId>,
     /// A Sheprd relay to listen on with `--via sheprd`, instead of Sheprd's
     /// own list (repeatable, or comma-separated in the variable).
     #[arg(
@@ -97,7 +102,12 @@ pub(crate) struct Route {
 
 impl Route {
     pub(crate) fn via(&self, transport: Transport) -> anyhow::Result<host::Via> {
+        anyhow::ensure!(
+            self.tailnet_node.is_none() || transport == Transport::Tailnet,
+            "--tailnet-node requires --via tailnet"
+        );
         Ok(match transport {
+            Transport::Tailnet => host::Via::Tailnet(self.tailnet_node.clone()),
             Transport::Relay => {
                 let (url, default) = config::relay_choice(self.relay.clone())?;
                 host::Via::Relay {
@@ -154,7 +164,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Share a recorded terminal via Sheprd for two hours, with one reusable invite capped at auto.
+    /// Share a recorded terminal via Sheprd or tailnet for two hours, with one reusable invite capped at auto.
     Pair(pair::Args),
     /// Run an agent in a shared terminal and print a join link for it.
     Share {
@@ -222,7 +232,7 @@ enum Command {
         /// `claude mcp add duet -- duet join --mcp <link>`.
         #[arg(long)]
         mcp: bool,
-        /// A join link: `duet+sheprd://…` or `http(s)://…/j/…`. From
+        /// A join link: `duet+tailnet://…`, `duet+sheprd://…` or `http(s)://…/j/…`. From
         /// `DUET_JOIN_LINK` when left out, so it stays off the command line.
         #[arg(env = "DUET_JOIN_LINK", hide_env_values = true)]
         link: String,
@@ -382,6 +392,28 @@ async fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tailnet_routes_carry_the_expected_node() -> anyhow::Result<()> {
+        let pin = "nExample".parse().map_err(anyhow::Error::msg)?;
+        for command in ["share", "pair"] {
+            let mut args = vec!["duet", command];
+            if command == "pair" {
+                args.push("alice");
+            }
+            args.extend(["--via", "tailnet", "--tailnet-node", "nExample", "--", "sh"]);
+            let via = match Cli::try_parse_from(args)?.command {
+                Command::Share { route, .. } => route.via(route.transport())?,
+                Command::Pair(pair) => pair.share()?.via,
+                _ => anyhow::bail!("wrong command"),
+            };
+            assert!(matches!(via,host::Via::Tailnet(Some(id)) if id == pin));
+        }
+        assert!(
+            Cli::try_parse_from(["duet", "pair", "alice", "--via", "relay", "--", "sh"]).is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn no_host_page_turns_the_page_off() -> anyhow::Result<()> {

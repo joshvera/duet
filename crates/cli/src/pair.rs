@@ -16,9 +16,20 @@ use crate::{
 const WARNING: &str = "Recording on. Saves what guests see and do, including private work.";
 const NOTICE: &str = "Reusable invite: auto covers every holder.";
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PairVia {
+    Sheprd,
+    Tailnet,
+}
+
 #[derive(clap::Args)]
 pub(crate) struct Args {
     name: String,
+    #[arg(long, value_enum, default_value = "sheprd")]
+    via: PairVia,
+    /// Pin the pairing invite to this stable Tailscale node ID.
+    #[arg(long)]
+    tailnet_node: Option<duet_protocol::identity::StableNodeId>,
     #[arg(
         long = "sheprd-relay",
         env = "DUET_SHEPRD_RELAYS",
@@ -31,9 +42,17 @@ pub(crate) struct Args {
 
 impl Args {
     pub(crate) fn share(self) -> anyhow::Result<ShareArgs> {
-        let pair = Pair::new(self.name)?;
+        let mut pair = Pair::new(self.name)?;
+        pair.via = self.via;
+        ensure!(
+            self.tailnet_node.is_none() || matches!(self.via, PairVia::Tailnet),
+            "--tailnet-node requires --via tailnet"
+        );
         Ok(ShareArgs {
-            via: Via::Sheprd(self.relays),
+            via: match self.via {
+                PairVia::Tailnet => Via::Tailnet(self.tailnet_node),
+                PairVia::Sheprd => Via::Sheprd(self.relays),
+            },
             mode: Pair::MODE,
             ttl: Pair::TTL,
             offer: pair.offer(CodeAccess::Ask),
@@ -46,7 +65,10 @@ impl Args {
 }
 
 /// The name is escaped for display only. Never match a guest on it.
-pub(crate) struct Pair(String);
+pub(crate) struct Pair {
+    name: String,
+    via: PairVia,
+}
 
 impl Pair {
     pub(crate) const MODE: Mode = Mode::ReadOnly;
@@ -56,28 +78,42 @@ impl Pair {
     pub(crate) const VIA: Transport = Transport::Sheprd;
 
     pub(crate) fn new(name: String) -> anyhow::Result<Self> {
-        Ok(Self(
-            crate::host::invites::handle(&name).map_err(anyhow::Error::msg)?,
-        ))
+        Ok(Self {
+            name: crate::host::invites::handle(&name).map_err(anyhow::Error::msg)?,
+            via: PairVia::Sheprd,
+        })
+    }
+
+    pub(crate) fn via(mut self, via: Transport) -> anyhow::Result<Self> {
+        self.via = match via {
+            Transport::Relay => anyhow::bail!("pair requires sheprd or tailnet"),
+            Transport::Sheprd => PairVia::Sheprd,
+            Transport::Tailnet => PairVia::Tailnet,
+        };
+        Ok(self)
     }
 
     pub(crate) fn offer(&self, code: CodeAccess) -> Offer {
         Offer {
             code,
-            pair: Some(self.0.clone()),
+            pair: Some(self.name.clone()),
             ..Offer::default()
         }
     }
 
     pub(crate) fn label(&self) -> String {
-        escaped(&self.0)
+        escaped(&self.name)
     }
 
     pub(crate) fn warning(&self, label: &str) -> String {
         format!(
-            "share {} read-only with {} via Sheprd for 2h. {WARNING} {NOTICE}",
+            "share {} read-only with {} via {} for 2h. {WARNING} {NOTICE}",
             escaped(label),
-            self.label()
+            self.label(),
+            match self.via {
+                PairVia::Tailnet => "tailnet",
+                PairVia::Sheprd => "Sheprd",
+            }
         )
     }
 
@@ -99,7 +135,7 @@ impl Pair {
         let change = format!(
             "give {} and all holders of this invite auto until share end, reconnects included. Confirm with {} out of band. Keys and critical input still ask. Recording on.",
             guests::who(Some(&guest)),
-            self.label()
+            self.label(),
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
         Some(Pending {

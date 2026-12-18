@@ -681,7 +681,8 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
                 assert!(q.reply.send(decision).is_ok());
                 anyhow::Ok(())
             };
-            let (result, approved) = tokio::join!(invites::control(&tx, true, "Bob"), approve);
+            let (result, approved) =
+                tokio::join!(invites::control(&tx, true, "Bob", None), approve);
             approved?;
             if decision == Answer::Deny {
                 assert!(result.is_err());
@@ -704,14 +705,14 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
                     .and_then(|s| s.split(" privately").next())
                     .context("no private file")?;
                 assert!(std::fs::read_to_string(path)?.starts_with("duet+sheprd://"));
-                invites::control(&tx, false, "Bob")
+                invites::control(&tx, false, "Bob", None)
                     .await
                     .map_err(anyhow::Error::msg)?;
                 assert!(!std::path::Path::new(path).exists());
             }
         }
         assert!(!pairing.reply.is_closed());
-        invites::control(&tx, false, "Alice")
+        invites::control(&tx, false, "Alice", None)
             .await
             .map_err(anyhow::Error::msg)?;
         pairing.reply.closed().await;

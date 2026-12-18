@@ -147,10 +147,14 @@ impl Drop for OwnerFile {
 /// An end-to-end encrypted share: no relay can serve its MCP or a page to
 /// fetch, so the block says how to get duet, whose tools join it.
 fn encrypted(whose: &str, label: &str, mode: &str, minutes: u64, link: &str) -> String {
+    let route = if link.starts_with("duet+tailnet:") {
+        "over Tailscale. One node per invite."
+    } else {
+        "through Sheprd's relays. Anyone with the link can join."
+    };
     format!(
         "
-duet: sharing `{label}` ({mode}, {minutes} min), end-to-end encrypted through
-Sheprd's relays. Anyone with the link can join.
+duet: sharing `{label}` ({mode}, {minutes} min), end-to-end encrypted {route}
 
 Paste this in Slack, or straight into an agent:
 ------------------------------------------------------------------------

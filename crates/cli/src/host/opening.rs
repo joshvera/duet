@@ -195,14 +195,20 @@ pub(super) async fn open_session(
             };
             (relay, *host_page, key)
         },
-        Via::Sheprd(_) if offer.reviewers => {
+        _ if offer.reviewers => {
             bail!("reviewer links need a duet relay for now")
         },
-        Via::Sheprd(endpoints) => {
-            let relays = e2e::choose_relays(endpoints).await?;
+        local => {
             let pair = offer.pair.clone();
             let opened = local_session(mode, ttl, size, label, view, offer, record);
-            let (hosted, invite) = e2e::host(opened.session.clone(), relays, mode, pair).await?;
+            let session = opened.session.clone();
+            let (hosted, invite) = match local {
+                Via::Sheprd(endpoints) => {
+                    e2e::host(session, e2e::choose_relays(endpoints).await?, mode, pair).await?
+                },
+                Via::Tailnet(pin) => e2e::tailnet(session, mode, pair, pin.clone()).await?,
+                Via::Relay { .. } => bail!("expected an encrypted route"),
+            };
             let conn = Conn::Local {
                 session: opened.session,
                 from_guests: opened.from_guests,
