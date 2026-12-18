@@ -30,8 +30,12 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         }
     });
     let (socket, _) = tokio_tungstenite::connect_async(format!("ws://{address}/host")).await?;
-    let link = Link {
-        conn: Conn::Relay(Box::new(socket)),
+    Ok((test_link(mode, Conn::Relay(Box::new(socket))).await, sent))
+}
+
+async fn test_link(mode: Mode, conn: Conn) -> Link {
+    Link {
+        conn,
         join_link: String::new(),
         review_link: None,
         screen: Default::default(),
@@ -57,8 +61,7 @@ async fn fake_link(mode: Mode) -> anyhow::Result<(Link, mpsc::UnboundedReceiver<
         expires_at: crate::clock::now() + Duration::from_secs(24 * 60 * 60),
         ended: watch::Sender::new(false),
         handoff: handoff::State::default(),
-    };
-    Ok((link, sent))
+    }
 }
 
 fn bo() -> Guest {
@@ -451,6 +454,67 @@ async fn a_recorded_share_records_refusals_by_rule() -> anyhow::Result<()> {
         assert!(recorded.contains(line), "missing {line:?} in {recorded}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn handoff_lowers_rights_before_take_even_without_notifications() -> anyhow::Result<()> {
+    use crate::handoff::Then;
+
+    for (mode, then) in [(Mode::Auto, Then::ReadOnly), (Mode::ReadOnly, Then::Stop)] {
+        let duet_relay::local::Opened {
+            session,
+            mut from_guests,
+        } = duet_relay::local::open(
+            mode,
+            Duration::from_secs(60),
+            TermSize { cols: 80, rows: 24 },
+            "claude",
+            View::Screen,
+        );
+        let guest = session.guest();
+        guest.mcp(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"clientInfo":{"name":"codex"}}}"#).await;
+        // The relay cannot deliver HandoffTaken, even if the guest retries.
+        from_guests.close();
+        let mut link = test_link(
+            mode,
+            Conn::Local {
+                session,
+                from_guests,
+                _hosted: Default::default(),
+            },
+        )
+        .await;
+        let now = Instant::now();
+        link.rights.grant("g1", Mode::Bypass, None, now);
+        let (events, _rx) = mpsc::channel(1);
+        let (kept, _reply) = oneshot::channel();
+        let offer = Event::Handoff(handoff::Ask::Offer {
+            guest: None,
+            package: Box::default(),
+            then,
+            kept,
+        });
+        link.on_event(
+            offer,
+            &events,
+            &Sink::Inbox(Default::default()),
+            &Supervisor::default(),
+        )
+        .await?;
+        let before_take = (
+            link.rights.mode_of(Some(&alex()), now),
+            link.rights.mode_of(Some(&bo()), now),
+        );
+        let reply = guest.mcp(br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"take_handoff","arguments":{}}}"#).await.context("missing take result")?;
+        let taken: serde_json::Value = serde_json::from_str(&reply)?;
+        assert_eq!(taken["result"]["isError"], false, "{taken}");
+        assert_eq!(
+            before_take,
+            (Mode::ReadOnly, Mode::ReadOnly),
+            "package released with elevated rights for {then:?}"
+        );
+    }
     Ok(())
 }
 

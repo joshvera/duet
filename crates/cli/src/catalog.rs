@@ -346,8 +346,8 @@ fn share_tools() -> Value {
                     "then": {
                         "type": "string",
                         "enum": ["read-only", "stop"],
-                        "description": "Once taken: read-only (default) keeps the share open \
-                            for the user to follow along, with guests read-only; stop ends it.",
+                        "description": "Offering makes all guests read-only. read-only (default) \
+                            keeps the share open. stop ends it when the host hears of the take.",
                     },
                 },
                 "additionalProperties": false,

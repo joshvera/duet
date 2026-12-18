@@ -341,6 +341,10 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
     let (offered, is_error) = host.call("share_handoff", note).await?;
     assert!(!is_error, "{offered}");
     assert!(offered.contains("Left out"), "{offered}");
+    // The relay must already see the reduction before any guest takes it.
+    let (info, _) = guest.call("session_info").await?;
+    let mode = info.concat();
+    assert!(mode.contains("\"mode\":\"read-only\""), "{mode}");
     let (texts, is_error) = guest.call("take_handoff").await?;
     assert!(!is_error, "{texts:?}");
     let package = texts.last().cloned().unwrap_or_default();
@@ -364,18 +368,6 @@ async fn a_guest_takes_the_wheel_and_continues_on_a_branch() -> Result {
         !package.contains("ignored"),
         "an ignored file left: {package}"
     );
-
-    // Once taken, guests are read-only: the host follows the new driver.
-    let mut mode = String::new();
-    for _ in 0..50 {
-        let (info, _) = guest.call("session_info").await?;
-        mode = info.concat();
-        if mode.contains("\"mode\":\"read-only\"") {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(mode.contains("\"mode\":\"read-only\""), "{mode}");
 
     // The guest continues on a branch of its own, and never over its work.
     // Saved the way agents do: the whole result, and blank context lines

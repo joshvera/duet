@@ -136,11 +136,11 @@ pub(crate) async fn offer(
     match offered.try_recv() {
         Ok(true) => Ok(report(&package, &who, then, &summary)),
         Ok(false) => {
-            Err("Not handed off: the relay refused the package as over its limits.".into())
+            Err("Not handed off: the relay refused the package as over its limits. Guests remain read-only.".into())
         },
         Err(_) => Err(
             "Not handed off: the relay did not take the offer; it predates handoffs and needs \
-             an update."
+             an update. Guests remain read-only."
                 .into(),
         ),
     }
@@ -203,11 +203,11 @@ fn summary(package: &Package, then: Then, names: bool) -> String {
     }
     let _ = write!(
         out,
-        ", conversation {}; once taken, guests {}",
+        ", conversation {}; guests become read-only before sending{}",
         size(package.conversation.len()),
         match then {
-            Then::ReadOnly => "become read-only",
-            Then::Stop => "lose the share",
+            Then::ReadOnly => "",
+            Then::Stop => ", share stops on take notification",
         }
     );
     if !package.note.is_empty() {
@@ -256,11 +256,10 @@ fn report(package: &Package, who: &str, then: Then, summary: &str) -> String {
     let _ = write!(
         out,
         "It waits at the relay until the guest calls take_handoff; guests waiting on the \
-         session are woken. Once taken, {}. Tell the user so, and that `share_audit` shows the \
-         take.",
+         session are woken. {}. Tell the user so. Check `share_audit` for the take.",
         match then {
-            Then::ReadOnly => "guests drop to read-only and the share stays open to follow along",
-            Then::Stop => "the share stops",
+            Then::ReadOnly => "The share stays open to follow along",
+            Then::Stop => "The share stops when the host hears of the take",
         }
     );
     out
@@ -304,7 +303,7 @@ mod tests {
         assert_eq!(
             summary(&package(), Then::ReadOnly, true),
             "branch feat-x, 2 commits not on origin/main, 1 files 36 B (src/a.rs), 1 withheld \
-             (.env), conversation 2 KB; once taken, guests become read-only. Note: \
+             (.env), conversation 2 KB; guests become read-only before sending. Note: \
              \"finish \\u{202e}it\""
         );
         let bare = Package {
@@ -313,7 +312,8 @@ mod tests {
         };
         assert_eq!(
             summary_of(&bare),
-            "no git repository, conversation 0 B; once taken, guests lose the share"
+            "no git repository, conversation 0 B; guests become read-only before sending, \
+             share stops on take notification"
         );
     }
 

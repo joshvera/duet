@@ -49,6 +49,7 @@ struct Share {
 
 /// Listening for a share's guests. Dropping it stops listening and ends
 /// every guest's tunnel.
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct Hosted {
     _listeners: JoinSet<()>,
 }

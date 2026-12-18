@@ -1052,7 +1052,7 @@ client's dialog can ask one (in the shared session, like a mode request).
   dishonest one could answer yes itself and receive patches it never sees
   otherwise (`Page::can_ask`, as for bypass). The summary: branch, commit
   count, files by name when they fit the surface (else counted), sizes,
-  withheld files, what happens once taken, and the note, escaped. With no
+  withheld files, when guest rights change, and the note, escaped. With no
   surface that can show it whole, nothing is sent. A yes sends
   `HostMessage::Handoff { guest, package }`. The relay answers
   `RelayMessage::HandoffOffered { kept }`; the agent hears success only
@@ -1079,12 +1079,12 @@ client's dialog can ask one (in the shared session, like a mode request).
   `apply` prints them. The first take sends `RelayMessage::HandoffTaken`; the take is
   in the audit log like any call, and the relay logs the offer. Relays and
   hosts that predate these messages ignore them.
-- **After** (the link's side: `crates/cli/src/host/handoff.rs`): once
-  taken, the host notes it, and with `then: read-only` (the
-  default) drops guests to read-only, every one of them: the share's mode,
-  and each guest's own mode (`Rights::cap`, #23), even when the share's
-  was read-only already, keeping the share open to follow the
-  new driver; `then: stop` ends the share. A recorded share (`--record`)
+- **After** (the link's side: `crates/cli/src/host/handoff.rs`): before
+  sending either offer, the host sets the share to read-only and takes
+  back higher guest modes (`Rights::cap`, #23), even on a read-only share.
+  Refusal leaves these limits in place. On `HandoffTaken`, the host notes
+  the take and reapplies read-only (default) or ends the share (`then: stop`).
+  A full queue can lose that notice, leaving the share open. A recorded share (`--record`)
   keeps the offer, a refusal, and the take as events in its audit trail,
   never the package: the host's patches stay out of recordings. The instructions ask the new
   driver to say so with `send_message` and to share its own session back.
@@ -1297,7 +1297,7 @@ and say "not allowed".
   sixty at most. `default` puts the guest back on the share's mode now.
 - Without a guest, sets the share's mode (bypass for ten minutes, as the
   key does). Setting the share's mode to the same or a lower one, by this
-  tool, the key, the host page, or a taken handoff, also ends every
+  tool, the key, the host page, or a handoff offer, also ends every
   guest's own mode above the new one: it takes rights back from everyone
   at once. During a bypass, a raise is compared with the mode the share
   returns to, not with bypass, so a mode set then cannot outlast the

@@ -476,7 +476,7 @@ impl Link {
                     }
                 });
             },
-            Event::Handoff(ask) => self.on_handoff(ask).await?,
+            Event::Handoff(ask) => self.on_handoff(ask, events_tx, supervisor).await?,
             Event::Resize(size) => {
                 self.record(Entry::Resize(size), supervisor).await;
                 self.conn.send(&HostMessage::Resize { size }).await?;

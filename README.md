@@ -478,8 +478,10 @@ It checks each patch's checksum, refuses a dirty tree, starts from your
 commit (or your base, with your commits applied as one), and applies your
 uncommitted changes, unstaged, naming each file. It refuses uncommitted
 changes that touch files the clone does not track or land where it ignores
-files, since `git status` would not show them. Once taken, guests drop to read-only so you can
-follow along (`then: stop` ends the share instead).
+files, since `git status` would not show them. Approving the offer makes
+all guests read-only before the package leaves, even if the relay refuses
+it. The share stays open unless you choose `then: stop`, which ends it
+when the host receives the take notification.
 
 Every guest has a name (its MCP client's, or one it sets), shown on each
 approval and note. `/duet guests` lists who is connected, `/duet kick <name>`

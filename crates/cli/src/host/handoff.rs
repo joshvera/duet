@@ -34,7 +34,12 @@ pub(crate) struct State {
 }
 
 impl Link {
-    pub(super) async fn on_handoff(&mut self, ask: Ask) -> anyhow::Result<()> {
+    pub(super) async fn on_handoff(
+        &mut self,
+        ask: Ask,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<()> {
         match ask {
             Ask::Snapshot(reply) => {
                 let _ = reply.send(self.handoff.conversation.clone());
@@ -45,6 +50,9 @@ impl Link {
                 then,
                 kept,
             } => {
+                // A guest can take the package as soon as the relay sees it.
+                // HandoffTaken is best effort, even for a stop request.
+                self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
                 self.handoff.after = Some(then);
                 self.handoff.offered = Some(kept);
                 self.conn
@@ -88,9 +96,7 @@ impl Link {
         self.note(took, supervisor).await;
         match self.handoff.after.take() {
             Some(Then::ReadOnly) => {
-                // Every guest, those with a mode of their own too (#23),
-                // even when the share's was read-only already: the same
-                // mode takes guests' own modes back too.
+                // Take back any new grants made since the offer.
                 self.set_mode(Mode::ReadOnly, events_tx, supervisor).await?;
             },
             Some(Then::Stop) => {
