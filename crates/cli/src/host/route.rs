@@ -2,7 +2,7 @@
 //! and delivered (`Route::run`).
 
 use duet_protocol::{
-    Decision, Input,
+    Action, Decision, Input,
     guest::Guest,
     visibility::{self, Gate},
     wire::{Delivery, Outcome},
@@ -15,6 +15,7 @@ use tokio::sync::{mpsc, watch};
 use super::{Answer, Event, printable};
 use crate::{
     guests::{self, Kicked},
+    rights::Rights,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
     usage::{self, Form, Ledger},
@@ -27,6 +28,7 @@ pub(super) struct Route {
     pub(super) events: mpsc::Sender<Event>,
     pub(super) supervisor: Supervisor,
     pub(super) kicked: Kicked,
+    pub(super) rights: Rights,
     pub(super) ledger: Ledger,
     pub(super) ended: Ended,
 }
@@ -120,6 +122,7 @@ pub(crate) fn take_input(
         events,
         supervisor,
         kicked: Kicked::default(),
+        rights: Rights::new(duet_protocol::Mode::Ask),
         ledger: Ledger::new(duet_protocol::usage::Cap::default()),
         ended: Ended::default(),
     };
@@ -155,6 +158,27 @@ pub(super) async fn finish(request_id: u64, answer: Answer, events_tx: &mpsc::Se
 }
 
 impl Route {
+    /// Recheck the live guest mode without charging the input budget twice.
+    /// A successful show alone cannot satisfy a newly required approval.
+    /// Sheprd supplies its own approval gate before delivery.
+    fn still_allowed(&self, guest: Option<&Guest>, input: &Input, has_approval_gate: bool) -> bool {
+        let action = Action::SendInput {
+            input: input.clone(),
+        };
+        let mode = self.rights.mode_of(guest, crate::clock::now());
+        match mode.decide_as(super::role_of(guest), &action) {
+            Decision::Allow => true,
+            Decision::AskSupervisor if has_approval_gate => true,
+            Decision::Deny | Decision::AskSupervisor => {
+                self.supervisor.note(format!(
+                    "not delivered for {}: guest rights changed while input was pending",
+                    guests::who(guest)
+                ));
+                false
+            },
+        }
+    }
+
     /// Decide where a guest's input goes, show it or wait for whoever
     /// approves it, and deliver it. `decision` is the host's, already not
     /// `Deny`.
@@ -182,7 +206,7 @@ impl Route {
             // Sheprd asks and delivers itself, and its protocol (revision
             // 6) has no way to withdraw a guest prompt: a share already
             // over sends nothing.
-            if self.ended.is_over() {
+            if self.ended.is_over() || !self.still_allowed(guest.as_ref(), &input, true) {
                 return self.done(request_id, Outcome::Denied).await;
             }
             // Sheprd's dialog is its own, so a flagged prompt is marked in
@@ -262,7 +286,10 @@ impl Route {
         }
         // The share may have ended, or the guest been kicked, while the
         // question waited: a yes then delivers nothing.
-        if self.ended.is_over() || self.kicked.contains(guest.as_ref()) {
+        if self.ended.is_over()
+            || self.kicked.contains(guest.as_ref())
+            || !self.still_allowed(guest.as_ref(), &input, ask)
+        {
             return self.done(request_id, Outcome::Denied).await;
         }
         // Checked again now, the approval may have taken a while, and

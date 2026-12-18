@@ -1272,7 +1272,9 @@ asked, only noted to the person):
 1. **Rate**: requests a minute (input, mode requests, reviewer notes, and
    code reads the host handles), per guest. A code read past it is
    refused before it is admitted, asked, or run. A flood gets one note a minute, not one per request.
-2. **Mode**: `Mode::decide` with the guest's mode, as before.
+2. **Mode**: the host checks the guest's current mode again after showing
+   or asking about input. If the mode now forbids it or requires approval
+   nobody gave, the host denies delivery and tells the person.
 3. **Rules**, then **budgets**, on input the mode does not deny.
 
 In `duet acp` sessions (see ACP sessions), the host agent's grants are

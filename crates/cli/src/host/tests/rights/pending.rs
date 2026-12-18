@@ -61,3 +61,55 @@ async fn stop_on_take(queue_stop: bool) -> anyhow::Result<()> {
     assert!(matches!(rx.try_recv(), Ok(Event::SetMode(Mode::Auto))));
     Ok(())
 }
+
+#[tokio::test]
+async fn an_offer_blocks_relay_input_still_waiting_for_approval() -> anyhow::Result<()> {
+    pending_input(true).await
+}
+
+#[tokio::test]
+async fn read_only_blocks_relay_input_still_waiting_for_approval() -> anyhow::Result<()> {
+    pending_input(false).await
+}
+
+async fn pending_input(offer: bool) -> anyhow::Result<()> {
+    let mut link = local_link(Mode::Ask).await;
+    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, mut rx) = mpsc::channel(8);
+    let inbox = crate::inbox::Inbox::default();
+    let sink = Sink::Inbox(inbox.clone());
+    let input = RelayMessage::Input {
+        request_id: 3,
+        input: prompt("continue"),
+        guest: Some(alex()),
+    };
+    link.on_relay(input, &tx, &sink, &supervisor, &Ledger::new(Cap::default()))
+        .await?;
+    let question = questions.recv().await.context("missing input question")?;
+    if offer {
+        let (kept, _reply) = oneshot::channel();
+        link.on_handoff(
+            handoff::Ask::Offer {
+                guest: None,
+                package: Box::default(),
+                then: Default::default(),
+                kept,
+            },
+            &tx,
+            &supervisor,
+        )
+        .await?;
+    } else {
+        link.on_event(Event::SetMode(Mode::ReadOnly), &tx, &sink, &supervisor)
+            .await?;
+    }
+    assert!(question.reply.send(Answer::Once).is_ok());
+    assert_eq!(outcome(&mut rx).await, Some(Outcome::Denied));
+    assert!(inbox.take().is_empty());
+    assert!(
+        std::iter::from_fn(|| notes.try_recv().ok())
+            .any(|note| note.text.contains("guest rights changed"))
+    );
+    Ok(())
+}

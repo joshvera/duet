@@ -160,6 +160,7 @@ async fn a_prompt_in_sheprds_dialog_is_given_up_when_the_share_ends() -> anyhow:
         events,
         supervisor: Supervisor::new(vec![surface]),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: Ledger::new(Cap::default()),
         ended: Ended::of(&link),
     };

@@ -661,6 +661,7 @@ impl Link {
                     events: events_tx.clone(),
                     supervisor: supervisor.clone(),
                     kicked: self.kicked.clone(),
+                    rights: self.rights.clone(),
                     ledger: ledger.clone(),
                     ended: Ended::of(&self.ended),
                 };

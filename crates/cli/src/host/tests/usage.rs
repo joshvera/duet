@@ -240,6 +240,7 @@ async fn a_typed_prompt_is_counted_by_its_framed_line() -> anyhow::Result<()> {
         events,
         supervisor: Supervisor::new(vec![yes]),
         kicked: Kicked::default(),
+        rights: Rights::new(Mode::Ask),
         ledger: ledger.clone(),
         ended: Ended::default(),
     };
