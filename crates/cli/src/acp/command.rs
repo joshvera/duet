@@ -85,7 +85,14 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
             // renders Markdown shows them as written, never as links.
             .map(|list| fence(&rights::tools::describe_list(&list, &rights, Some(&ledger)))),
         ("invite" | "revoke", [_, ..]) => {
-            host::invites::control(&events, verb == "invite", &rest.join(" ")).await
+            host::invites::control(&events, verb == "invite", &rest.join(" "))
+                .await
+                .map(|mut reply| {
+                    if verb == "invite" {
+                        reply.push_str(" See /duet status for the private file.");
+                    }
+                    reply
+                })
         },
         ("kick", [name]) => guests::kick(&events, name).await,
         ("lock", []) => guests::lock(&events, true)

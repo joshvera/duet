@@ -1418,8 +1418,9 @@ visibility rule still holds for everything they let through.
 ### Who may give more
 
 Issuing a Sheprd invite requires a local yes. Revocation needs no
-approval. The host agent receives a path to a private file for each
-Sheprd invite so the bearer link stays out of the shared conversation.
+approval. Only a local display receives the private file path for a
+Sheprd invite. MCP replies omit both the link and its path. ACP users
+can read the local note with `/duet status`.
 
 The host's agent calls these tools, and a guest's prompt may have asked
 it to. So anything that gives guests more is asked of the person first,

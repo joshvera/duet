@@ -48,6 +48,19 @@ pub(crate) async fn control(
 }
 
 impl Link {
+    pub(crate) fn first_file(
+        &mut self,
+        supervisor: &Supervisor,
+        file: Option<OwnerFile>,
+    ) -> anyhow::Result<Option<OwnerFile>> {
+        if matches!(self.conn, Conn::Local { .. })
+            && let Some(file) = &file
+        {
+            notify(supervisor, InviteId(1), file)?;
+        }
+        Ok(file)
+    }
+
     pub(super) fn invite_control(
         &mut self,
         command: Control,
@@ -117,11 +130,13 @@ impl Link {
                             return Err(error);
                         },
                     };
-                    let text = format!(
-                        "Invite {id}. Have the user open {} privately and send the link. \
-                         Never read or print this file here.",
-                        file.path().display()
-                    );
+                    let text = match notify(supervisor, id, &file) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            hosted.revoke(&id.to_string())?;
+                            return Err(error);
+                        },
+                    };
                     self.screen.add(secret);
                     hosted.files.insert(id, file);
                     Ok(text)
@@ -167,4 +182,15 @@ impl Link {
         let id = self.rights.invite(&guest.id)?.id;
         Some(format!("invite {} ({id})", hosted.label(id)?))
     }
+}
+
+fn notify(supervisor: &Supervisor, id: InviteId, file: &OwnerFile) -> anyhow::Result<String> {
+    anyhow::ensure!(
+        supervisor.private_note(&format!(
+            "Invite {id}: open {} privately and send the link.",
+            file.path().display()
+        )),
+        "No local display for the invite. Open a duet approval pane and try again."
+    );
+    Ok(format!("Invite {id} issued. The person was told locally."))
 }

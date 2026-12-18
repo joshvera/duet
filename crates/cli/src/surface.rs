@@ -195,6 +195,10 @@ pub(crate) trait Surface: Send + Sync {
     /// Show a note, safe to print, without waiting: mode changes, the
     /// share ending.
     fn show(&self, text: &str);
+    /// Only local displays may opt in. Ordinary notes can reach MCP logs.
+    fn private_note(&self, _text: &str) -> bool {
+        false
+    }
     /// Show a note guests or the relay caused: joins, room posts, audit
     /// lines. A surface that would replace one note with the next queues
     /// these behind the person's own.
@@ -258,6 +262,12 @@ impl Supervisor {
                 shows: all.shows || one.shows,
                 asks: all.asks || one.asks,
             })
+    }
+
+    pub(crate) fn private_note(&self, text: &str) -> bool {
+        self.surfaces
+            .iter()
+            .any(|surface| surface.private_note(text))
     }
 
     /// A note for every surface from the person's side or duet: mode
@@ -415,6 +425,10 @@ impl Surface for ChannelSurface {
 
     fn show(&self, text: &str) {
         let _ = self.notes.try_send(Note::plain(text.to_owned()));
+    }
+
+    fn private_note(&self, text: &str) -> bool {
+        self.reach().shows && self.notes.try_send(Note::plain(text.to_owned())).is_ok()
     }
 
     fn show_from_guest(&self, text: &str) {

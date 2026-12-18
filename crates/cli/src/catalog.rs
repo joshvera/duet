@@ -212,7 +212,7 @@ fn share_tools() -> Value {
         },
         {
             "name": "share_invite",
-            "description": "Issue a separate reusable Sheprd link after local approval. Tell the user where to open the private file. Never read it.",
+            "description": "Issue a separate reusable Sheprd link after local approval. Duet tells the person locally where to open the private file.",
             "inputSchema": {"type":"object","properties":{"name":{"type":"string"}},"required":["name"],"additionalProperties":false},
         },
         {

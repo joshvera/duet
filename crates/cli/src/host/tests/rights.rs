@@ -654,8 +654,10 @@ async fn local_pair() -> anyhow::Result<(Link, duet_relay::local::LocalGuest)> {
 async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (link, _connection) = local_pair().await?;
-        let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
-        let supervisor = Supervisor::new(vec![local]);
+        let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+        let (page, _page_questions, mut page_notes, _page_live) =
+            crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]).with_companion(Some(page));
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(link.run(
             rx,
@@ -680,7 +682,17 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
             } else {
                 let result = result.map_err(anyhow::Error::msg)?;
                 assert!(result.contains("i2") && !result.contains("duet+sheprd://"));
-                let path = result
+                assert!(!result.contains("guest-link.txt"));
+                let note = loop {
+                    let note = notes.recv().await.context("missing local note")?;
+                    if note.text.contains("guest-link.txt") {
+                        break note.text;
+                    }
+                };
+                while let Ok(note) = page_notes.try_recv() {
+                    assert!(!note.text.contains("guest-link.txt"));
+                }
+                let path = note
                     .split("open ")
                     .nth(1)
                     .and_then(|s| s.split(" privately").next())

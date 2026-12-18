@@ -148,7 +148,8 @@ async fn reviewers_never_read_part_of_the_guest_link() -> anyhow::Result<()> {
 #[tokio::test]
 async fn sheprd_masks_live_and_revoked_invites_in_shared_output() -> anyhow::Result<()> {
     let (mut link, _guest) = local_pair().await?;
-    let supervisor = Supervisor::default();
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
     let (tx, _rx) = mpsc::channel(8);
     let (reply, result) = oneshot::channel();
     link.invite_control(

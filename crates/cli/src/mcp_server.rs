@@ -692,7 +692,7 @@ async fn create(
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane = match source.takes_input {
+    let person_pane = match source.takes_input || matches!(via, host::Via::Sheprd(_)) {
         true => source::person_pane(harness::detect().as_ref()).await,
         false => None,
     };
@@ -758,7 +758,8 @@ async fn create(
     if pair.is_none()
         && let Some(found) = &person_pane
     {
-        let pane = approval_pane(found, Some(&join_link), &events_tx).await?;
+        let initial = (!matches!(via, host::Via::Sheprd(_))).then_some(join_link.as_str());
+        let pane = approval_pane(found, initial, &events_tx).await?;
         surfaces.push(pane.surface.clone());
         starting = Some(pane);
     }
@@ -766,8 +767,9 @@ async fn create(
         pane.started(&join_link);
     }
     link.pair = pair;
-    source.start_feed(events_tx.clone());
     let supervisor = supervisor(surfaces, link.page_surface(), source.takes_input);
+    let guest_block_file = link.first_file(&supervisor, guest_block_file)?;
+    source.start_feed(events_tx.clone());
     let closer = link.closer();
     let task = tokio::spawn(link.run(
         events_rx,
