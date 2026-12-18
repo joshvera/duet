@@ -41,6 +41,7 @@ mod sink;
 mod source;
 mod specialist;
 mod surface;
+mod tailnet;
 mod transcript;
 mod usage;
 
@@ -246,6 +247,9 @@ enum Command {
     /// Check the relay, the harnesses duet is installed in, and what
     /// `duet mcp` would share from this terminal.
     Doctor {
+        /// Also check the guest route to this Tailscale IPv4 address.
+        #[arg(long)]
+        tailnet_host: Option<std::net::Ipv4Addr>,
         /// Relay URL, as for `share`.
         #[arg(long, env = "DUET_RELAY")]
         relay: Option<String>,
@@ -352,9 +356,17 @@ async fn main() -> anyhow::Result<()> {
             relay,
             dry_run,
         } => install::run(&harnesses, relay.as_deref(), dry_run),
-        Command::Doctor { relay } => {
+        Command::Doctor {
+            relay,
+            tailnet_host,
+        } => {
             let (relay, default) = config::relay_choice(relay)?;
-            doctor::run(&relay, default && host::starts_on_demand(&relay)).await
+            doctor::run(
+                &relay,
+                default && host::starts_on_demand(&relay),
+                tailnet_host,
+            )
+            .await
         },
         Command::Approve { socket } => approve::client(&socket).await,
         Command::Handoff(HandoffCommand::Apply { file, branch }) => {

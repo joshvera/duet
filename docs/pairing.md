@@ -250,8 +250,48 @@ Each remaining slice maps to the identity step of the same number.
 3. **Bound follow (requires 1 and 2).** Ship both swap directions.
    Test lost replies,
    replay, replacement and simultaneous shutdown.
-4. **Tailnet.** Optional later transport. Require verified ingress.
-   No Sheprd pairing step depends on it.
+4. **Tailnet.** The future listener PR must run Sheprd's per-invite
+   Noise handshake over the tailnet TCP connection with a fresh challenge.
+   Bind whois to the invite's expected `StableNodeId` as a second factor.
+   On reconnect revalidate both. Identity changes invalidate sessions.
+   No Sheprd pairing step depends on this optional transport.
+
+## Tailnet admission and spoofing
+
+Whois identifies the current owner of an IP address. It cannot authenticate
+the TCP connection itself. A LAN packet could claim a tailnet source
+without traversing Tailscale. When the reply goes through the tunnel, the real peer gets
+the encrypted SYN-ACK. The spoofer would have to guess the TCP initial
+sequence number blindly, which is infeasible.
+
+If tailscaled is down, routes are missing, or exit-node or subnet-router
+routing diverts replies, an on-path or ARP-spoofing LAN attacker could
+complete the handshake. Check the route back to the exact peer on every
+accept before whois. A snapshot cannot rule out mid-handshake changes.
+Bind only to the host's tailnet IPv4. A wildcard bind would also accept
+spoofed packets sent to the LAN IP. Reject loopback, the host's own
+address and its stable node ID. Local processes and other OS users can
+otherwise connect to that address and pass whois as the host.
+
+Refuse selected exit nodes and accepted subnets overlapping
+`100.64.0.0/10` or `fd7a:115c:a1e0::/48`. They expand a router's permitted
+source prefixes to include other tailnet addresses. Require AF_INET at
+both ends and reject mapped or translated identities.
+
+Admission requires LocalAPI through a root-owned Linux Unix socket or
+macOS macsys loopback with the read-only proof. Only Linux supports
+`DUET_TAILSCALE_SOCKET`. Doctor can display CLI status after refusal,
+but it cannot use that status to qualify a host.
+
+Require a kernel tunnel. On macOS require `check_interface=1` and both
+IPv4 and IPv6 forwarding off. IPv4 forwarding bypasses the check that
+drops packets for the utun arriving on en0.
+Also require the owned utun, the 100.64/10 route and IP_BOUND_IF.
+IP_BOUND_IF scopes replies only. Do not rely on it for ingress filtering.
+On Linux require SO_BINDTODEVICE on tailscale0. Refuse any bind error,
+including permission denial.
+See the [host and admission checks](design.md#tailnet-tcp-admission).
+Doctor opens no listener.
 
 ## Open questions
 

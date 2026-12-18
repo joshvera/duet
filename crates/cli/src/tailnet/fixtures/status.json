@@ -1,0 +1,27 @@
+{
+  "Version": "1.106.6",
+  "AuthURL": "",
+  "Health": [],
+  "CurrentTailnet": {"Name": "example.org", "MagicDNSSuffix": "example.ts.net", "MagicDNSEnabled": true},
+  "Peer": {},
+  "BackendState": "Running",
+  "TUN": true,
+  "MagicDNSSuffix": "example.ts.net",
+  "TailscaleIPs": ["100.64.1.2", "fd7a:115c:a1e0::1"],
+  "Self": {
+    "ID": "nTestLaptopCNTRL",
+    "HostName": "laptop",
+    "OS": "linux",
+    "Online": true,
+    "AllowedIPs": ["100.64.1.2/32", "fd7a:115c:a1e0::1/128"],
+    "Addrs": null,
+    "Relay": "ord",
+    "DNSName": "laptop.example.ts.net.",
+    "UserID": 42,
+    "TailscaleIPs": ["100.64.1.2", "fd7a:115c:a1e0::1"]
+  },
+  "User": {
+    "91": {"ID": 91, "LoginName": "another@example.org", "DisplayName": "Another"},
+    "42": {"ID": 42, "LoginName": "Alice+dev@Example.org", "DisplayName": "Alice"}
+  }
+}

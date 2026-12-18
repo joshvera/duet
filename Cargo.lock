@@ -1146,6 +1146,7 @@ dependencies = [
  "sheprd-chat-protocol",
  "sheprd-relay",
  "sheprd-tunnel",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
