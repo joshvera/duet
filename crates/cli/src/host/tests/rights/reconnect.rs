@@ -159,3 +159,28 @@ async fn missing_code_identity_resolves_the_pending_read() -> anyhow::Result<()>
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn sheprd_kick_reports_invite_revocation_only() -> anyhow::Result<()> {
+    let (mut link, _guest) = local_pair().await?;
+    link.pair = None;
+    let rights = link.rights.clone();
+    let invite = rights.invite("g1").context("invite")?;
+    let (tx, rx) = mpsc::channel(8);
+    let task = tokio::spawn(link.run(
+        rx,
+        tx.clone(),
+        Sink::Inbox(crate::inbox::Inbox::default()),
+        Supervisor::default(),
+        Ledger::new(Cap::default()),
+    ));
+    let result = guests::kick(&tx, &rights, "g1")
+        .await
+        .map_err(anyhow::Error::msg)?;
+    assert!(!invite.live());
+    assert!(result.contains("all holders"));
+    assert!(!result.contains("share_lock"));
+    tx.send(Event::Stop).await?;
+    task.await??;
+    Ok(())
+}

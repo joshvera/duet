@@ -515,7 +515,7 @@ async fn call(
             let Some(query) = params["arguments"]["guest"].as_str() else {
                 return error_result("Say which guest: a name or an id from share_guests.".into());
             };
-            match guests::kick(&share.events, query).await {
+            match guests::kick(&share.events, &share.rights, query).await {
                 Ok(text) => ok(text),
                 Err(message) => error_result(message),
             }

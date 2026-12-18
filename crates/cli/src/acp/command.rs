@@ -94,7 +94,7 @@ pub(crate) async fn run(proxy: &Proxy, args: &str) -> String {
                     reply
                 })
         },
-        ("kick", [name]) => guests::kick(&events, name).await,
+        ("kick", [name]) => guests::kick(&events, &rights, name).await,
         ("lock", []) => guests::lock(&events, true)
             .await
             .map(|()| "The share is closed to new guests.".into()),
