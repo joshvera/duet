@@ -389,6 +389,9 @@ pub enum GuestChange {
     Joined,
     /// It called `set_name`; [`Guest::name`] is the new name.
     Renamed,
+    /// Local pairing only. Never sent to a remote host.
+    #[serde(skip)]
+    Replaced,
     /// It ended its MCP session.
     Left,
 }

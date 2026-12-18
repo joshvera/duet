@@ -98,6 +98,8 @@ pub struct LocalInvite {
     muted: Arc<std::sync::atomic::AtomicBool>,
     usage: Arc<watch::Sender<Option<GuestUsage>>>,
     revoked: Arc<watch::Sender<bool>>,
+    replaced: Arc<watch::Sender<bool>>,
+    pub(crate) node: Option<String>,
     mode: Arc<dyn Fn() -> Mode + Send + Sync>,
 }
 
@@ -109,6 +111,8 @@ impl LocalInvite {
             muted: Arc::default(),
             usage: Arc::new(watch::Sender::new(None)),
             revoked: Arc::new(watch::Sender::new(false)),
+            replaced: Arc::new(watch::Sender::new(false)),
+            node: None,
             mode: Arc::new(mode),
         }
     }
@@ -128,12 +132,27 @@ impl LocalInvite {
 
     #[must_use]
     pub fn live(&self) -> bool {
-        !*self.revoked.borrow()
+        !*self.revoked.borrow() && !*self.replaced.borrow()
     }
 
     pub async fn cancelled(&self) {
         let mut rx = self.revoked.subscribe();
-        let _ = rx.wait_for(|v| *v).await;
+        let mut replaced = self.replaced.subscribe();
+        tokio::select! {
+            _ = rx.wait_for(|v| *v) => {},
+            _ = replaced.wait_for(|v| *v) => {},
+        }
+    }
+
+    /// A connection has its own lifetime but shares the invite's rights,
+    /// revocation, mute, usage and request bucket.
+    #[must_use]
+    pub fn on_node(&self, display: String) -> Self {
+        Self {
+            node: Some(format!("{} on {display}", self.id)),
+            replaced: Arc::new(watch::Sender::new(false)),
+            ..self.clone()
+        }
     }
 
     pub(crate) fn mode(&self) -> Mode {
@@ -142,6 +161,29 @@ impl LocalInvite {
 }
 
 impl LocalSession {
+    /// Invalidate the previous pairing tunnel even if it has yet to
+    /// initialize. Serialize with join so no stale token survives the swap.
+    pub fn replace_connection(&self, old: &LocalInvite) {
+        let mut session = lock(&self.session);
+        old.replaced.send_replace(true);
+        for status in session.guests.list() {
+            let guest = status.guest;
+            if session
+                .guests
+                .invite(&guest.id)
+                .is_some_and(|i| Arc::ptr_eq(&i.replaced, &old.replaced))
+            {
+                session.apply(HostMessage::Kick {
+                    guest: guest.id.clone(),
+                });
+                let _ = session.notify(RelayMessage::GuestChanged {
+                    guest,
+                    change: duet_protocol::wire::GuestChange::Replaced,
+                });
+            }
+        }
+    }
+
     /// Serialize with room posts so a list barrier drains pre-mute posts.
     pub fn mute(&self, invite: &LocalInvite, muted: bool) {
         let _session = lock(&self.session);
@@ -398,6 +440,37 @@ mod tests {
 
     fn opened(mode: Mode, ttl: Duration) -> Opened {
         open(mode, ttl, SIZE, "claude", View::Screen)
+    }
+
+    #[tokio::test]
+    async fn replacement_invalidates_only_the_old_connection_including_initialize() {
+        let Opened {
+            session,
+            mut from_guests,
+        } = opened(Mode::ReadOnly, Duration::from_secs(60));
+        let invite = LocalInvite::new(InviteId(1), || Mode::Auto);
+        let old = invite.on_node("laptop".into());
+        let guest = session.invited(old.clone());
+        assert!(call(&guest, INIT).await.get("result").is_some());
+        assert!(
+            matches!(from_guests.recv().await, Some(RelayMessage::Audit {entry})
+            if entry.guest.as_ref().is_some_and(|g| g.client == "i1 on laptop"))
+        );
+        let _ = next(&mut from_guests).await;
+        session.replace_connection(&old);
+        assert!(matches!(
+            next(&mut from_guests).await,
+            Some(RelayMessage::GuestChanged {
+                change: GuestChange::Replaced,
+                ..
+            })
+        ));
+        assert!(session.invite_of("g1").is_none());
+        assert!(guest.mcp(INIT.as_bytes()).await.is_none());
+        let new = session.invited(invite.on_node("laptop".into()));
+        assert!(call(&new, INIT).await.get("result").is_some());
+        session.revoke(&invite);
+        assert!(new.mcp(INIT.as_bytes()).await.is_none());
     }
 
     #[tokio::test]

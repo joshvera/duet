@@ -277,7 +277,12 @@ pub(crate) fn join_guest(
     params: &Value,
     invite: Option<crate::local::LocalInvite>,
 ) -> Result<Initialized, (Value, JoinError)> {
-    let client = params["clientInfo"]["name"].as_str().unwrap_or_default();
+    // Keep the authenticated origin visible even after set_name.
+    let client = invite
+        .as_ref()
+        .and_then(|i| i.node.as_deref())
+        .or_else(|| params["clientInfo"]["name"].as_str())
+        .unwrap_or_default();
     let joined = {
         let mut guard = lock(session);
         if invite.as_ref().is_some_and(|i| !i.live()) {
