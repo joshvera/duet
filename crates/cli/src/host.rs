@@ -355,11 +355,14 @@ impl Link {
                     }
                 },
                 (guest, answer) = crate::pair::answered(&mut self.pairing) => {
-                    let invite = self.pairing.take().and_then(|p| p.invite);
+                    let invite = self.pairing.as_ref().and_then(|p| p.invite.clone());
                     match answer {
                         Answer::Once => {
                             let grant = Grant::requested(guest, invite, Mode::Auto);
-                            self.apply_grant(grant, None, events_tx, supervisor).await?;
+                            if !self.apply_grant(grant, None, events_tx, supervisor).await? {
+                                // The yes can arrive before the replacement notice.
+                                self.rearm_replaced_pair();
+                            }
                         },
                         Answer::Revoke => {
                             // This loop drains the queue. Never wait for space in it.
@@ -372,6 +375,7 @@ impl Link {
                             supervisor.guest_note("Pairing not approved. The guest remains read-only.");
                         },
                     }
+                    self.pairing = None;
                 },
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
                 incoming = self.conn.recv() => match incoming {
@@ -571,6 +575,15 @@ impl Link {
         Ok(true)
     }
 
+    fn rearm_replaced_pair(&mut self) {
+        if let Some(pending) = self
+            .pairing
+            .take_if(|p| p.invite.as_ref().is_some_and(|i| !i.live() && !i.revoked()))
+        {
+            self.pair = Some(pending.pair);
+        }
+    }
+
     async fn on_relay(
         &mut self,
         message: RelayMessage,
@@ -732,6 +745,8 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
+                    // The relay can drop Replaced when its queue is full.
+                    self.rearm_replaced_pair();
                     if let Some(invite) = self.rights.invite(&guest.id)
                         && invite.id == duet_protocol::identity::InviteId(1)
                         && let Some(pair) = self.pair.take()
@@ -756,11 +771,14 @@ impl Link {
                     GuestChange::Left => costs::left(ledger, &guest.id),
                 };
                 if matches!(change, GuestChange::Left | GuestChange::Replaced) {
-                    if let Some(pending) = self.pairing.take_if(|p| p.guest.id == guest.id)
-                        && change == GuestChange::Replaced
+                    if change == GuestChange::Replaced {
+                        self.rearm_replaced_pair();
+                    } else if self
+                        .pairing
+                        .as_ref()
+                        .is_some_and(|p| p.guest.id == guest.id)
                     {
-                        // Withdraw the stale dialog and ask again when i1 initializes.
-                        self.pair = Some(pending.pair);
+                        self.pairing = None;
                     }
                     self.rights.forget(&guest.id);
                 }

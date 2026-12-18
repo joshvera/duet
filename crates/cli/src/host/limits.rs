@@ -223,15 +223,24 @@ impl Link {
         reply: Option<oneshot::Sender<Result<(), String>>>,
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
+        let first_invite = grant
+            .invite
+            .as_ref()
+            .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1));
         let result = self.guest_mode(grant, events_tx, supervisor).await?;
         if let Err(reason) = &result {
             supervisor.guest_note(reason);
         }
+        let applied = result.is_ok();
+        if applied && first_invite {
+            // A replacement may be waiting for its join notification.
+            self.pair = None;
+        }
         if let Some(reply) = reply {
             let _ = reply.send(result);
         }
-        Ok(())
+        Ok(applied)
     }
 
     async fn guest_mode(
