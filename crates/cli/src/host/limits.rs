@@ -9,7 +9,37 @@ use duet_protocol::{
     guest::Guest,
     wire::{Delivery, HostMessage, Outcome, Refusal},
 };
-use tokio::sync::mpsc;
+use duet_relay::local::LocalInvite;
+use tokio::sync::{mpsc, oneshot};
+
+pub(crate) struct Grant {
+    pub(crate) guest: String,
+    pub(crate) invite: Option<LocalInvite>,
+    pub(crate) who: String,
+    pub(crate) mode: Option<Mode>,
+    pub(crate) lasting: Option<Duration>,
+}
+
+impl Grant {
+    pub(super) fn requested(guest: Guest, invite: Option<LocalInvite>, mode: Mode) -> Self {
+        Self {
+            who: guests::who(Some(&guest)),
+            guest: guest.id,
+            invite,
+            mode: Some(mode),
+            lasting: (mode == Mode::Bypass).then_some(super::BYPASS_LEASE),
+        }
+    }
+
+    pub(crate) async fn send(self, events: &mpsc::Sender<Event>) -> Result<(), String> {
+        let (reply, result) = oneshot::channel();
+        events
+            .send(Event::GuestMode(self, Some(reply)))
+            .await
+            .map_err(|_| "Share ended.")?;
+        result.await.map_err(|_| "Share ended.")?
+    }
+}
 
 use super::{Event, Link};
 use crate::{guests, rights, surface::Supervisor};
@@ -119,20 +149,52 @@ impl Link {
     /// Give a guest a mode of its own, or take it back, and tell the relay
     /// so it refuses early by the same mode. A time-boxed mode ends by
     /// itself, back to the share's mode.
-    pub(super) async fn guest_mode(
+    pub(super) async fn apply_grant(
         &mut self,
-        guest: String,
-        who: String,
-        mode: Option<Mode>,
-        lasting: Option<Duration>,
+        grant: Grant,
+        reply: Option<oneshot::Sender<Result<(), String>>>,
         events_tx: &mpsc::Sender<Event>,
         supervisor: &Supervisor,
     ) -> anyhow::Result<()> {
-        let Some(identity) = self.rights.identity(&guest) else {
-            return Ok(());
+        let result = self.guest_mode(grant, events_tx, supervisor).await?;
+        if let Err(reason) = &result {
+            supervisor.guest_note(reason);
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(result);
+        }
+        Ok(())
+    }
+
+    async fn guest_mode(
+        &mut self,
+        grant: Grant,
+        events_tx: &mpsc::Sender<Event>,
+        supervisor: &Supervisor,
+    ) -> anyhow::Result<Result<(), String>> {
+        let Grant {
+            guest,
+            invite,
+            who,
+            mode,
+            lasting,
+        } = grant;
+        let identity = match invite {
+            Some(invite) if invite.live() => {
+                if invite.id == duet_protocol::identity::InviteId(1) {
+                    self.pairing = None;
+                }
+                invite.id.to_string()
+            },
+            None if !matches!(self.conn, super::Conn::Local { .. }) => guest.clone(),
+            _ => {
+                return Ok(Err(format!(
+                    "Mode unchanged for {who}: invite unavailable."
+                )));
+            },
         };
         let Some(mode) = mode else {
-            self.rights.clear(&guest);
+            self.rights.clear(&identity);
             self.conn
                 .send(&HostMessage::GuestMode { guest, mode: None })
                 .await?;
@@ -142,11 +204,16 @@ impl Link {
                 supervisor,
             )
             .await;
-            return Ok(());
+            return Ok(Ok(()));
         };
         let now = crate::clock::now();
-        let Some(lease) = self.rights.grant(&guest, mode, lasting, now) else {
-            return Ok(());
+        let Some(lease) = self
+            .rights
+            .grant_identity(identity.clone(), mode, lasting, now)
+        else {
+            return Ok(Err(format!(
+                "Mode unchanged for {who}: above invite ceiling."
+            )));
         };
         self.conn
             .send(&HostMessage::GuestMode {
@@ -177,7 +244,7 @@ impl Link {
                     .await;
             });
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// A guest's own mode ran out: back to the share's, unless it was

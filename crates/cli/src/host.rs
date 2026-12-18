@@ -128,12 +128,7 @@ pub(crate) enum Event {
     /// Give one guest, by id, a mode of its own for `lasting` (or until
     /// changed), or put it back on the share's with `None`. `who` names
     /// it for the person, safe to print.
-    GuestMode {
-        guest: String,
-        who: String,
-        mode: Option<Mode>,
-        lasting: Option<Duration>,
-    },
+    GuestMode(Grant, Option<oneshot::Sender<Result<(), String>>>),
     /// A guest's own mode ran out, unless `lease` was replaced since.
     GuestLeaseEnd {
         guest: String,
@@ -359,12 +354,12 @@ impl Link {
                     }
                 },
                 (guest, answer) = crate::pair::answered(&mut self.pairing) => {
-                    self.pairing = None;
+                    let invite = self.pairing.take().and_then(|p| p.invite);
                     match answer {
-                        Answer::Once => self.guest_mode(
-                            guest.id.clone(), guests::who(Some(&guest)), Some(Mode::Auto),
-                            None, events_tx, supervisor
-                        ).await?,
+                        Answer::Once => {
+                            let grant = Grant::requested(guest, invite, Mode::Auto);
+                            self.apply_grant(grant, None, events_tx, supervisor).await?;
+                        },
                         Answer::Revoke => {
                             // This loop drains the queue. Never wait for space in it.
                             if events_tx.try_send(Event::Stop).is_err() {
@@ -480,21 +475,9 @@ impl Link {
             },
             Event::SetMode(mode) => self.set_mode(mode, events_tx, supervisor).await?,
             Event::LeaseEnd { lease } => self.lease_end(lease, supervisor).await?,
-            Event::GuestMode {
-                guest,
-                who,
-                mode,
-                lasting,
-            } => {
-                if self
-                    .rights
-                    .invite(&guest)
-                    .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1))
-                {
-                    self.pairing = None;
-                }
-                self.guest_mode(guest, who, mode, lasting, events_tx, supervisor)
-                    .await?
+            Event::GuestMode(grant, reply) => {
+                self.apply_grant(grant, reply, events_tx, supervisor)
+                    .await?;
             },
             Event::GuestLeaseEnd { guest, who, lease } => {
                 self.guest_lease_end(guest, &who, lease, supervisor).await?;
@@ -675,13 +658,16 @@ impl Link {
                 if let Some(label) = guest.as_ref().and_then(|g| self.invite_label(g)) {
                     who.push_str(&format!(" and all holders of {label}"));
                 }
+                let ended = Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref());
+                if ended.is_over() {
+                    return self.done(request_id, Outcome::NotAllowed, supervisor).await;
+                }
                 let answer = supervisor.ask(&Asked {
                     who,
                     request: Request::Mode(mode),
                 });
                 let events_tx = events_tx.clone();
                 let kicked = self.kicked.clone();
-                let ended = Ended::of(&self.ended).for_guest(&self.rights, guest.as_ref());
                 tokio::spawn(async move {
                     // Withdrawn when the share ends: it grants nothing then.
                     let Some(answer) = ended.answer(answer).await else {
@@ -691,20 +677,24 @@ impl Link {
                         Answer::Once => {
                             // A yes gives the mode to the guest who asked,
                             // not to every guest; bypass is time-boxed.
-                            let grant = match guest {
-                                Some(guest) => Event::GuestMode {
-                                    who: guests::who(Some(&guest)),
-                                    guest: guest.id,
-                                    mode: Some(mode),
-                                    lasting: (mode == Mode::Bypass).then_some(BYPASS_LEASE),
+                            let outcome = match guest {
+                                Some(guest) => {
+                                    let grant = Grant::requested(guest, ended.invite(), mode);
+                                    if grant.send(&events_tx).await.is_ok() {
+                                        Outcome::Done
+                                    } else {
+                                        Outcome::NotAllowed
+                                    }
                                 },
-                                None => Event::SetMode(mode),
+                                None => {
+                                    let _ = events_tx.send(Event::SetMode(mode)).await;
+                                    Outcome::Done
+                                },
                             };
-                            let _ = events_tx.send(grant).await;
                             let _ = events_tx
                                 .send(Event::Done {
                                     request_id,
-                                    outcome: Outcome::Done,
+                                    outcome,
                                     delivery: Delivery::Session,
                                 })
                                 .await;
@@ -741,15 +731,16 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    if self
-                        .rights
-                        .invite(&guest.id)
-                        .is_some_and(|i| i.id == duet_protocol::identity::InviteId(1))
+                    if let Some(invite) = self.rights.invite(&guest.id)
+                        && invite.id == duet_protocol::identity::InviteId(1)
                         && let Some(pair) = self.pair.take()
                         && self.rights.share_mode() == Mode::ReadOnly
                         && !self.kicked.contains(Some(&guest))
                     {
-                        self.pairing = pair.ask(guest.clone(), supervisor);
+                        self.pairing = pair.ask(guest.clone(), supervisor).map(|mut question| {
+                            question.invite = Some(invite);
+                            question
+                        });
                     }
                 }
                 let mut who = guests::who(Some(&guest));
@@ -968,5 +959,6 @@ async fn page_out(page: &mut Option<(Page, mpsc::Receiver<HostMessage>)>) -> Opt
 
 mod costs;
 mod limits;
+pub(crate) use limits::Grant;
 #[cfg(test)]
 pub(crate) mod tests;

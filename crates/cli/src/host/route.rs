@@ -84,6 +84,10 @@ impl Ended {
         self
     }
 
+    pub(super) fn invite(&self) -> Option<duet_relay::local::LocalInvite> {
+        self.invite.as_ref().map(|(invite, _)| invite.clone())
+    }
+
     pub(crate) fn is_over(&self) -> bool {
         self.invite.as_ref().is_some_and(|(i, _)| !i.live())
             || *self.over.borrow()

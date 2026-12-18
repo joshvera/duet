@@ -133,19 +133,16 @@ pub(crate) async fn guest_mode(share: &Share<'_>, args: GuestModeArgs) -> Result
             approval.await?;
         }
     }
-    send(
-        share,
-        Event::GuestMode {
-            guest: guest.id.clone(),
-            who,
-            mode,
-            lasting,
-        },
-    )
-    .await?;
-    if bound.as_ref().is_some_and(|i| !i.live()) {
-        return Err("Invite revoked.".into());
+    crate::host::Grant {
+        guest: guest.id.clone(),
+        invite: bound,
+        who,
+        mode,
+        lasting,
     }
+    .send(share.events)
+    .await?;
+    guests::applied(share.events).await?;
     Ok(match (mode, lasting) {
         (Some(mode), Some(lasting)) => format!(
             "{} ({}) now has mode {mode} for {} min, then goes back to {then}.",
@@ -424,6 +421,12 @@ mod tests {
                     Event::ListGuests(reply) => {
                         let _ = reply.send(guests.clone());
                     },
+                    Event::GuestMode(grant, reply) => {
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
+                        let _ = seen_tx.send(Event::GuestMode(grant, None));
+                    },
                     other => {
                         let _ = seen_tx.send(other);
                     },
@@ -552,12 +555,15 @@ mod tests {
                  share's mode, read-only"
             )
         );
-        let Some(Event::GuestMode {
-            guest,
-            mode,
-            lasting,
-            ..
-        }) = seen.recv().await
+        let Some(Event::GuestMode(
+            crate::host::Grant {
+                guest,
+                mode,
+                lasting,
+                ..
+            },
+            _,
+        )) = seen.recv().await
         else {
             anyhow::bail!("no grant reached the link");
         };
@@ -579,7 +585,7 @@ mod tests {
         };
         let lowered = guest_mode(&share, args(Some("Alex"), "read-only", None)).await;
         assert!(lowered.is_ok(), "{lowered:?}");
-        assert!(matches!(seen.recv().await, Some(Event::GuestMode { .. })));
+        assert!(matches!(seen.recv().await, Some(Event::GuestMode(..))));
         let raised = guest_mode(&share, args(Some("Alex"), "bypass", None)).await;
         assert!(raised.is_err_and(|e| e.contains("needs the user's yes")));
         let tighter = Budget {

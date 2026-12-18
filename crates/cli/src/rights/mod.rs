@@ -325,6 +325,7 @@ impl Rights {
 
     /// Give a guest a mode of its own, for `lasting` or until changed.
     /// Returns the lease's id, for [`Self::expire`].
+    #[cfg(test)]
     pub(crate) fn grant(
         &self,
         id: &str,
@@ -332,7 +333,16 @@ impl Rights {
         lasting: Option<Duration>,
         now: Instant,
     ) -> Option<u64> {
-        let id = self.identity(id)?;
+        self.grant_identity(self.identity(id)?, mode, lasting, now)
+    }
+
+    pub(crate) fn grant_identity(
+        &self,
+        id: String,
+        mode: Mode,
+        lasting: Option<Duration>,
+        now: Instant,
+    ) -> Option<u64> {
         let mut state = self.lock();
         if state.clamp(&id, mode) != mode {
             return None;
@@ -388,8 +398,7 @@ impl Rights {
 
     /// Put a guest back on the share's mode. Returns whether it had one.
     pub(crate) fn clear(&self, id: &str) -> bool {
-        self.identity(id)
-            .is_some_and(|key| self.lock().own.remove(&key).is_some())
+        self.lock().own.remove(id).is_some()
     }
 
     /// A lease's time is up: end it, unless it was replaced since.

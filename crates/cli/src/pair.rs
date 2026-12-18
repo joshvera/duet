@@ -98,7 +98,11 @@ impl Pair {
             escaped(&self.0)
         );
         let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
-        Some(Pending { guest, answer })
+        Some(Pending {
+            guest,
+            answer,
+            invite: None,
+        })
     }
 }
 
@@ -106,6 +110,7 @@ impl Pair {
 /// the question, including a yes that hasn't been applied yet.
 pub(crate) struct Pending {
     pub(crate) guest: Guest,
+    pub(crate) invite: Option<duet_relay::local::LocalInvite>,
     answer: BoxFuture<'static, Answer>,
 }
 
