@@ -70,22 +70,17 @@ fn sheprd_name(guest: Option<&Guest>) -> String {
 }
 
 /// Relay a guest prompt to a Sheprd chat, which asks the person itself.
-/// `None` when the chat is too old for guest prompts, so the caller falls
-/// back to duet's own approval.
+/// Keep transport errors distinct from replies that confirm refusal.
 pub(crate) async fn to_sheprd(
     chat: &SheprdChat,
     guest: Option<&Guest>,
     text: &str,
     kicked: &Kicked,
-) -> Option<Outcome> {
+) -> anyhow::Result<GuestAck> {
     if kicked.contains(guest) {
-        return Some(Outcome::Denied);
+        return Ok(GuestAck::Answered(Outcome::Denied));
     }
-    match chat.guest_prompt(&sheprd_name(guest), text).await {
-        Ok(GuestAck::Answered(outcome)) => Some(outcome),
-        Ok(GuestAck::Unsupported) => None,
-        Err(_) => Some(Outcome::Failed),
-    }
+    chat.guest_prompt(&sheprd_name(guest), text).await
 }
 
 /// The guests connected now, asked of the relay through the link.

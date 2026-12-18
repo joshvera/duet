@@ -16,6 +16,7 @@ use super::{Answer, Event, printable};
 use crate::{
     guests::{self, Kicked},
     rights::Rights,
+    sheprd::GuestAck,
     sink::Sink,
     surface::{Asked, Request, Supervisor},
     usage::{self, Form, Ledger},
@@ -240,37 +241,55 @@ impl Route {
                     delivery.as_mut().await
                 } => Ok(outcome),
             };
-            let outcome = match result {
-                // Never start a send after cancellation. Only a pending
-                // send can still need the person's decision in Sheprd.
-                Err(_) if !started => Some(Outcome::Denied),
-                Err(reason) => match delivery.now_or_never() {
-                    Some(Some(Outcome::Done)) => return self.done(request_id, Outcome::Done).await,
-                    // Unsupported cannot fall back to duet after cancellation.
-                    Some(reply) => Some(reply.unwrap_or(Outcome::Denied)),
-                    None => {
+            // Never start a send after cancellation. Only a pending
+            // send can still need the person's decision in Sheprd.
+            let (reply, cancelled) = match result {
+                Ok(reply) => (Some(reply), None),
+                Err(reason) if !started => (None, Some(reason)),
+                Err(reason) => {
+                    let reply = delivery.now_or_never();
+                    if reply.is_none() {
                         self.supervisor.note(format!(
                             "{reason}; {}'s prompt still waits in Sheprd: deny it there, \
                              as allowing it still sends it to the agent",
                             asked.who
                         ));
-                        Some(Outcome::Denied)
-                    },
+                    }
+                    (reply, Some(reason))
                 },
-                // Sheprd already delivered it. Later rights changes cannot
-                // undo delivery or release the guest's charge.
-                Ok(Some(Outcome::Done)) => return self.done(request_id, Outcome::Done).await,
-                // A lease can expire before the link handles its timer,
-                // especially on waking from sleep. Sheprd has answered
-                // already, so do not claim its dialog is still open.
-                Ok(reply) if self.live_decision(guest.as_ref(), &input) == Decision::Deny => {
-                    self.supervisor.note(format!(
-                        "guest rights changed; {}'s prompt was not delivered",
-                        asked.who
-                    ));
-                    Some(reply.unwrap_or(Outcome::Denied))
+            };
+            // Confirmed delivery keeps its charge even after cancellation.
+            if matches!(reply, Some(Ok(GuestAck::Answered(Outcome::Done)))) {
+                return self.done(request_id, Outcome::Done).await;
+            }
+            // A lease can expire before the link handles its timer.
+            let expired =
+                cancelled.is_none() && self.live_decision(guest.as_ref(), &input) == Decision::Deny;
+            let outcome = match reply {
+                None => Some(Outcome::Denied),
+                Some(Err(_)) => {
+                    if let Some(reason) = cancelled.or(expired.then_some("guest rights changed")) {
+                        self.supervisor.note(format!(
+                            "{reason}; could not confirm delivery of {}'s prompt. \
+                             Check Sheprd for a pending request",
+                            asked.who
+                        ));
+                    }
+                    Some(Outcome::Failed)
                 },
-                Ok(outcome) => outcome,
+                Some(Ok(ack)) => {
+                    if expired {
+                        self.supervisor.note(format!(
+                            "guest rights changed; {}'s prompt was not delivered",
+                            asked.who
+                        ));
+                    }
+                    match ack {
+                        GuestAck::Answered(outcome) => Some(outcome),
+                        GuestAck::Unsupported if cancelled.is_none() && !expired => None,
+                        GuestAck::Unsupported => Some(Outcome::Denied),
+                    }
+                },
             };
             self.ledger.withdraw(guest.as_ref(), &input, text);
             if let Some(outcome) = outcome {

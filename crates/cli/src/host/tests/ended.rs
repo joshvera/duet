@@ -179,7 +179,13 @@ async fn sheprd_refusal_survives_lease_expiry_before_the_timer_runs() -> anyhow:
     pending_in_sheprd(Change::Expired).await
 }
 
+#[tokio::test]
+async fn lost_sheprd_ack_after_lease_expiry_leaves_delivery_unconfirmed() -> anyhow::Result<()> {
+    pending_in_sheprd(Change::LostAck).await
+}
+
 enum Change {
+    LostAck,
     Expired,
     End,
     Share,
@@ -193,13 +199,13 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
     // Sheprd refuses after the lease expires but before its timer fires.
     let reply =
         matches!(change, Change::Expired).then_some(sheprd_chat_protocol::Rejection::NotReady);
-    let (chat, commands) = crate::sheprd::fake_chat_after(reply, move || {
-        let _ = decision.recv();
-    })?;
+    let acknowledge = !matches!(change, Change::LostAck);
+    let (chat, commands) =
+        crate::sheprd::fake_chat_after(reply, move || decision.recv().is_ok() && acknowledge)?;
     let (surface, _asked, mut notes, _live) = crate::surface::tests::live_channel();
     let (events, mut reported) = mpsc::channel(4);
     let (mut link, _guest) = rights::local_share(Mode::Ask).await;
-    if matches!(change, Change::Expired) {
+    if matches!(change, Change::Expired | Change::LostAck) {
         let now = crate::clock::now();
         link.rights.set_share_mode(Mode::ReadOnly, now);
         link.rights
@@ -245,7 +251,7 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
             link.on_event(event, &route.events, &route.sink, &route.supervisor)
                 .await?;
         },
-        Change::Expired => {
+        Change::Expired | Change::LostAck => {
             crate::clock::tests::suspend(Duration::from_secs(61));
             allow.send(())?;
         },
@@ -271,6 +277,15 @@ async fn pending_in_sheprd(change: Change) -> anyhow::Result<()> {
         bail!("no outcome");
     };
     assert_eq!(ledger.budget(Some(&alex())).1.prompts, 0);
+    if matches!(change, Change::LostAck) {
+        let note = notes.try_recv()?.text;
+        assert_eq!(outcome, Outcome::Failed);
+        assert!(
+            note.contains("guest rights changed") && note.contains("could not confirm delivery"),
+            "{note}"
+        );
+        return Ok(());
+    }
     if matches!(change, Change::Expired) {
         let note = notes.try_recv()?.text;
         assert_eq!(outcome, Outcome::NotReady, "{note}");

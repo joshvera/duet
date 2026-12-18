@@ -225,14 +225,14 @@ impl SheprdChat {
 pub(crate) fn fake_chat(
     answer: Option<Rejection>,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
-    fake_chat_after(answer, || {})
+    fake_chat_after(answer, || true)
 }
 
-/// [`fake_chat`], waiting for the test to release each answer.
+/// [`fake_chat`], waiting for the test to release each answer or close the chat.
 #[cfg(test)]
 pub(crate) fn fake_chat_after(
     answer: Option<Rejection>,
-    before_ack: impl Fn() + Send + 'static,
+    should_ack: impl Fn() -> bool + Send + 'static,
 ) -> anyhow::Result<(SheprdChat, std::sync::mpsc::Receiver<Command>)> {
     let (ours, mut theirs) = UnixStream::pair()?;
     let (seen, commands) = std::sync::mpsc::channel();
@@ -248,7 +248,9 @@ pub(crate) fn fake_chat_after(
                 continue;
             };
             let _ = seen.send(command);
-            before_ack();
+            if !should_ack() {
+                return;
+            }
             let ack = ServerMessage::Ack {
                 id,
                 rejected: answer,

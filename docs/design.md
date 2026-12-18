@@ -1637,7 +1637,9 @@ stops waiting, denies the request, removes the charge and tells the person
 to deny it in Sheprd. Allowing it there still sends it to the agent.
 Duet only gives that warning for a send still awaiting a reply. If Sheprd
 has already refused, the guest gets the specific refusal even if rights
-changed. Lost rights also prevent fallback after `unsupported`.
+changed. Lost rights also prevent fallback after `unsupported`. If the
+connection fails without a reply during cancellation or lease expiry,
+duet reports `Failed` and tells the person delivery is unconfirmed.
 Once duet receives confirmation that Sheprd delivered the prompt, it
 reports `Done` and keeps the charge even if the guest has since lost access.
 
