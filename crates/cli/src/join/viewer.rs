@@ -3,6 +3,7 @@
 //! with the session's own tools and redraws when it changes.
 
 use std::{
+    collections::VecDeque,
     io::{IsTerminal, Write},
     time::Duration,
 };
@@ -16,6 +17,8 @@ use crossterm::{
 };
 use duet_protocol::injection::untrusted_body;
 use serde_json::{Value, json};
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 use super::{Target, channel::Channel, sanitize};
 
@@ -52,8 +55,8 @@ pub(crate) async fn run(target: Target) -> anyhow::Result<()> {
         channel.leave().await;
         return Ok(());
     }
-    let mut screen = Screen::enter()?;
-    let mut shown = None;
+    let screen = Screen::enter()?;
+    let mut viewer = Viewer::default();
     let mut id = 3;
     let ended = loop {
         id += 1;
@@ -61,10 +64,12 @@ pub(crate) async fn run(target: Target) -> anyhow::Result<()> {
             Ok(text) => text,
             Err(error) => break format!("{error:#}"),
         };
-        if shown.as_ref() != Some(&text) {
-            screen.draw(&info, &text)?;
-            shown = Some(text);
-        }
+        // A split can resize while the host is idle.
+        let (cols, rows) = terminal::size()
+            .ok()
+            .filter(|&(cols, rows)| cols > 0 && rows > 0)
+            .unwrap_or((80, 24));
+        viewer.draw(&mut std::io::stdout(), &info, text, cols, rows)?;
         tokio::select! {
             () = tokio::time::sleep(POLL) => {},
             _ = tokio::signal::ctrl_c() => break "you left".to_owned(),
@@ -154,38 +159,63 @@ impl Screen {
         execute!(std::io::stdout(), EnterAlternateScreen, Hide)?;
         Ok(Self)
     }
+}
 
-    fn draw(&mut self, info: &Info, text: &str) -> std::io::Result<()> {
-        // Some terminals (and pseudo-terminals) report no size at all.
-        let (cols, rows) = match terminal::size() {
-            Ok((cols, rows)) if cols > 0 && rows > 0 => (cols, rows),
-            _ => (80, 24),
-        };
+#[derive(Default)]
+struct Viewer {
+    shown: Option<(String, u16, u16)>,
+}
+
+impl Viewer {
+    fn draw(
+        &mut self,
+        out: &mut impl Write,
+        info: &Info,
+        text: String,
+        cols: u16,
+        rows: u16,
+    ) -> std::io::Result<()> {
+        let frame = (text, cols, rows);
+        if self.shown.as_ref() == Some(&frame) {
+            return Ok(());
+        }
+        let clean = sanitize(&frame.0);
         let (cols, rows) = (usize::from(cols), usize::from(rows));
-        let clean = sanitize(text);
-        let lines: Vec<&str> = clean.lines().collect();
         let room = rows.saturating_sub(1);
-        // A conversation grows at the bottom: show its end.
-        let start = if info.tool == "read_conversation" {
-            lines.len().saturating_sub(room)
-        } else {
-            0
-        };
+        // Keep only the tail, counting display rows after wrapping.
+        let mut lines = VecDeque::new();
+        if room > 0 {
+            for line in clean.lines() {
+                let mut rest = line;
+                loop {
+                    let (row, tail) = split_row(rest, cols);
+                    if lines.len() == room {
+                        lines.pop_front();
+                    }
+                    lines.push_back(row);
+                    if tail.is_empty() {
+                        break;
+                    }
+                    rest = tail;
+                }
+            }
+        }
         let header = info.header();
-        let mut out = std::io::stdout();
         queue!(
             out,
             MoveTo(0, 0),
             Clear(ClearType::All),
             SetAttribute(Attribute::Reverse),
-            Print(fit(&header, cols)),
+            Print(split_row(header.lines().next().unwrap_or_default(), cols).0),
             SetAttribute(Attribute::Reset),
         )?;
-        for (row, line) in lines.iter().skip(start).take(room).enumerate() {
+        for (row, line) in lines.into_iter().enumerate() {
             let row = u16::try_from(row + 1).unwrap_or(u16::MAX);
-            queue!(out, MoveTo(0, row), Print(fit(line, cols)))?;
+            queue!(out, MoveTo(0, row), Print(line))?;
         }
-        out.flush()
+        out.flush()?;
+        self.shown = Some(frame);
+        Ok(())
     }
 }
 
@@ -195,18 +225,82 @@ impl Drop for Screen {
     }
 }
 
-fn fit(line: &str, cols: usize) -> String {
-    line.chars().take(cols).collect()
+/// Split on a grapheme boundary so combining marks stay with their base.
+fn split_row(line: &str, cols: usize) -> (&str, &str) {
+    let mut width = 0;
+    for (index, cluster) in line.grapheme_indices(true) {
+        width += cluster.width();
+        if width > cols {
+            // A wide character cannot fit in a one-column pane. Consume it
+            // and show a placeholder so the next row still makes progress.
+            if index == 0 {
+                return ("?", &line[cluster.len()..]);
+            }
+            return line.split_at(index);
+        }
+    }
+    (line, "")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn body(tool: &str, text: &str, cols: u16, rows: u16) -> anyhow::Result<String> {
+        let info = Info::from_session_info(&json!({"read_with": tool}));
+        let mut bytes = Vec::new();
+        Viewer::default().draw(&mut bytes, &info, text.to_owned(), cols, rows)?;
+        rendered_body(&bytes, cols, rows)
+    }
+
+    fn rendered_body(bytes: &[u8], cols: u16, rows: u16) -> anyhow::Result<String> {
+        let mut parser = vt100::Parser::new(rows.try_into()?, cols.try_into()?, 0);
+        parser.process(bytes);
+        Ok(parser
+            .screen()
+            .contents()
+            .lines()
+            .skip(1)
+            .collect::<Vec<_>>()
+            .join("\n"))
+    }
+
     #[test]
-    fn lines_fit_the_terminal() {
-        assert_eq!(fit("abcdef", 3), "abc");
-        assert_eq!(fit("ab", 3), "ab");
+    fn narrow_screen_keeps_the_end_of_a_long_line() -> anyhow::Result<()> {
+        assert_eq!(body("read_screen", "abcdef", 3, 3)?, "abc\ndef");
+        Ok(())
+    }
+
+    #[test]
+    fn idle_session_reflows_on_width_and_height_changes() -> anyhow::Result<()> {
+        let info = Info::from_session_info(&json!({}));
+        let mut viewer = Viewer::default();
+        for (cols, rows, expected) in [(6, 3, "abcdef"), (3, 3, "abc\ndef"), (3, 2, "def")] {
+            let mut bytes = Vec::new();
+            viewer.draw(&mut bytes, &info, "abcdef".into(), cols, rows)?;
+            assert_eq!(rendered_body(&bytes, cols, rows)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wraps_before_selecting_the_latest_rows() -> anyhow::Result<()> {
+        for tool in ["read_screen", "read_conversation"] {
+            assert_eq!(body(tool, "old\nabcdefg", 3, 3)?, "def\ng");
+            assert_eq!(body(tool, "abc\n\ndef", 3, 4)?, "abc\n\ndef");
+            assert_eq!(body(tool, "abc", 3, 1)?, "");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn wrapping_respects_display_width() -> anyhow::Result<()> {
+        assert_eq!(
+            body("read_screen", "ab界e\u{301}f", 3, 4)?,
+            "ab\n界e\u{301}\nf"
+        );
+        assert_eq!(body("read_screen", "界x", 1, 3)?, "?\nx");
+        Ok(())
     }
 
     #[test]
