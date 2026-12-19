@@ -252,7 +252,7 @@ fn run_command(args: &[String], dry_run: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What `duet mcp` reads to find the pane (tmux, Herdr) or Sheprd chat it
+/// What `duet mcp` reads to find the pane (tmux, Herdr, Rex) or Sheprd chat it
 /// runs in, and Codex's own directory. Codex starts MCP servers with a
 /// minimal environment and passes on only the variables a server names.
 const CODEX_ENV_VARS: &[&str] = &[
@@ -262,6 +262,9 @@ const CODEX_ENV_VARS: &[&str] = &[
     "HERDR_PANE_ID",
     "HERDR_SOCKET_PATH",
     "HC_TERMINAL_ID",
+    "REX_BLOCK",
+    "REX_SESSION",
+    "REX_BIN_DIR",
     "SHEPRD_CHAT_ENDPOINT",
     "CODEX_HOME",
     "XDG_RUNTIME_DIR",

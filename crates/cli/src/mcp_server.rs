@@ -26,6 +26,7 @@ use crate::{
     mcp_peer::{Client, Peer},
     opencode::FormSurface,
     pair::Pair,
+    pane::Beside,
     reviews::{self, ReviewLog},
     rights::{self, Rights},
     room::{self, Room},
@@ -632,12 +633,12 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
     if kind == Kind::SheprdChat {
         return "Guest prompts wait for the user's approval in Sheprd, on desktop and phone; a \
-                `duet approve` pane below this one answers mode requests.";
+                `duet approve` pane beside this one answers mode requests.";
     }
     match (elicits, pane) {
         (true, true) => {
             "Guest input waits for the user's answer here, as a duet question in this harness \
-             (a `duet approve` pane below this one also shows it): nothing reaches you unless the \
+             (a `duet approve` pane beside this one also shows it): nothing reaches you unless the \
              user saw it and said yes."
         },
         (true, false) => {
@@ -645,7 +646,7 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
              nothing reaches you unless the user saw it and said yes."
         },
         (false, true) => {
-            "A `duet approve` pane opened below this one: guest input waits for the user there, \
+            "A `duet approve` pane opened beside this one: guest input waits for the user there, \
              and is refused while nobody watches it."
         },
         (false, false) => {
@@ -719,17 +720,22 @@ async fn create(
         }
     }
     let elicits = surfaces.iter().any(|surface| surface.reach().asks);
-    let person_pane =
+    // Below the person's pane, or floating over their Rex window.
+    let beside =
         match source.takes_input || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
-            true => source::person_pane(harness::detect().as_ref()).await,
+            true => Beside::find(
+                source::person_pane(harness::detect().as_ref())
+                    .await
+                    .as_ref(),
+            ),
             false => None,
         };
-    let pane = person_pane.is_some();
+    let pane = beside.is_some();
     let mut starting = display::prepare(
         &via,
         pair.as_ref(),
         &source.label,
-        person_pane.as_ref(),
+        beside.as_ref(),
         &mut surfaces,
         &events_tx,
     )
@@ -784,9 +790,9 @@ async fn create(
     let room = link.room.clone();
 
     if starting.is_none()
-        && let Some(found) = &person_pane
+        && let Some(beside) = &beside
     {
-        let pane = display::approval_pane(found, Some(&join_link), &events_tx).await?;
+        let pane = display::approval_pane(beside, Some(&join_link), &events_tx).await?;
         surfaces.push(pane.surface.clone());
         starting = Some(pane);
     }

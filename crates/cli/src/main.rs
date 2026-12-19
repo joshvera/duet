@@ -33,6 +33,7 @@ mod pi;
 mod recording;
 mod relay;
 mod reviews;
+mod rex;
 mod rights;
 mod room;
 mod share;

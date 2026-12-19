@@ -3,7 +3,7 @@ use crate::{
     approve,
     host::{Event, Via},
     pair::Pair,
-    pane::Found,
+    pane::Beside,
     surface::{Supervisor, Surface},
 };
 use std::{sync::Arc, time::Duration};
@@ -13,15 +13,15 @@ pub(super) async fn prepare(
     via: &Via,
     pair: Option<&Pair>,
     label: &str,
-    person_pane: Option<&Found>,
+    beside: Option<&Beside>,
     surfaces: &mut Vec<Arc<dyn Surface>>,
     events: &mpsc::Sender<Event>,
 ) -> anyhow::Result<Option<approve::StartingPane>> {
     if !matches!(via, Via::Sheprd(_) | Via::Tailnet(_)) && pair.is_none() {
         return Ok(None);
     }
-    let starting = if let Some(found) = person_pane {
-        let pane = approval_pane(found, None, events).await?;
+    let starting = if let Some(beside) = beside {
+        let pane = approval_pane(beside, None, events).await?;
         surfaces.push(pane.surface.clone());
         Some(pane)
     } else {
@@ -45,7 +45,7 @@ pub(super) async fn prepare(
 }
 
 pub(super) async fn approval_pane(
-    found: &Found,
+    beside: &Beside,
     link: Option<&str>,
     events: &mpsc::Sender<Event>,
 ) -> anyhow::Result<approve::StartingPane> {
@@ -58,7 +58,7 @@ pub(super) async fn approval_pane(
         "--socket".into(),
         socket.to_string_lossy().into_owned(),
     ];
-    found.pane.split_below(&approver).await?;
+    beside.open(&approver).await?;
     if link.is_none() {
         tokio::time::timeout(Duration::from_secs(10), &mut pane.connected).await??;
     }

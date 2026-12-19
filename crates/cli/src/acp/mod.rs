@@ -9,7 +9,7 @@
 //!
 //! The person is asked in their client's own permission dialog
 //! (`session/request_permission`, see [`ask`]), and in a `duet approve`
-//! pane when the client runs in tmux or Herdr. `/duet` typed in the client
+//! pane when the client runs in tmux, Herdr, or Rex. `/duet` typed in the client
 //! shows the link and controls the share (see [`command`]).
 
 mod ask;
@@ -45,6 +45,7 @@ use crate::{
     conversation::Rendered,
     host::{self, Event},
     invite,
+    pane::Beside,
     recording::Store,
     sink::Sink,
     source,
@@ -215,13 +216,13 @@ async fn serve(
     }
 
     // The client's own dialog first, where the person already is; then an
-    // approve pane when the client runs in tmux or Herdr.
+    // approve pane when the client runs in tmux, Herdr, or Rex.
     let mut surfaces: Vec<Arc<dyn Surface>> = vec![Arc::new(ask::ClientDialog::new(proxy.clone()))];
     let mut about = "Guests read this session's conversation; approved guest prompts are sent to \
                      the agent as prompts of this session, framed as a guest's. You are asked in \
                      this client's permission dialog"
         .to_owned();
-    if let Some(found) = source::person_pane(None).await {
+    if let Some(beside) = Beside::find(source::person_pane(None).await.as_ref()) {
         let (questions_tx, questions_rx) = mpsc::channel(16);
         let (notes_tx, notes_rx) = mpsc::channel(16);
         let live = Arc::new(AtomicBool::new(false));
@@ -241,9 +242,9 @@ async fn serve(
             "--socket".into(),
             socket.to_string_lossy().into_owned(),
         ];
-        found.pane.split_below(&approver).await?;
+        beside.open(&approver).await?;
         surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
-        about.push_str(", or in the duet approve pane below");
+        about.push_str(", or in the duet approve pane beside it");
     }
     // Guests' prompts are counted; an ACP agent reports no usage duet
     // reads, so their tokens and cost stay unknown and no cap is offered.
