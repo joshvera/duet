@@ -9,6 +9,7 @@
 //! Links can be `duet+tailnet://…` (direct TCP), `duet+sheprd://…` (end to end, through Sheprd's relays)
 //! or a duet relay's `http(s)://…/j/<session>/<token>`.
 
+pub(crate) mod beside;
 pub(crate) mod channel;
 mod http;
 mod proxy;
