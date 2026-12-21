@@ -2275,7 +2275,7 @@ sequenceDiagram
   the link through a 0600 file the viewer deletes once read, never a
   command line or saved environment. Tailnet invites get no view: they
   serve one connection, and a viewer would replace the agent's. Rex is
-  only where the pane opens, never a share source. They come from this build's definitions (`duet_relay::guest_tools`),
+  only where the pane opens, never a share source. The tools come from this build's definitions (`duet_relay::guest_tools`),
   kept to the names the host offers, never the host's own descriptions.
   Then it sends `notifications/tools/list_changed`, and the
   initialize answer declares `tools.listChanged`. Calls to those tools go
