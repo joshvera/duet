@@ -43,6 +43,10 @@ pub(crate) struct ShareArgs {
 
 /// Chunks waiting between threads and the relay. Bounded, so a stuck relay
 /// slows the stream instead of growing memory.
+/// The terminal's own controls, shown before the share starts.
+const CONTROLS: &str =
+    "Ctrl-] m changes the guests' mode while sharing; the share ends when the agent exits.";
+
 const QUEUE: usize = 1_024;
 
 const TICK: Duration = Duration::from_millis(250);
@@ -109,7 +113,12 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
         "{}",
         invite::banner(
             &label,
-            args.mode,
+            // The pairing invite's holders get auto as they join.
+            if link.pair.is_some() {
+                Mode::Auto
+            } else {
+                args.mode
+            },
             args.ttl,
             &join_link,
             crate::person::name().await.as_deref(),
@@ -124,10 +133,11 @@ pub(crate) async fn run(args: ShareArgs) -> anyhow::Result<i32> {
     if let Some(path) = &link.recording {
         eprint!("Recording to {} (guests are told).\r\n", path.display());
     }
+    if interactive {
+        eprint!("{CONTROLS}\r\n");
+    }
     if interactive && link.pair.is_none() {
-        eprint!(
-            "Ctrl-] m changes the guests' mode while sharing.\r\nPress Enter to start {label} (Ctrl-C to cancel) "
-        );
+        eprint!("Press Enter to start {label} (Ctrl-C to cancel) ");
         tokio::task::spawn_blocking(|| std::io::stdin().read_line(&mut String::new())).await??;
     }
 

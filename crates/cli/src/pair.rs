@@ -136,7 +136,8 @@ impl Pair {
             return None;
         }
         supervisor.guest_note(format!(
-            "duet pair: {} joined on {}'s invite and gets auto. Keys and critical input still ask.",
+            "duet pair: {} is on {}'s invite, so duet grants auto. Keys and critical input still \
+             ask. Change their mode or end the share to take it back.",
             guests::who(Some(&guest)),
             self.label(),
         ));
@@ -171,7 +172,11 @@ mod tests {
         assert_eq!(due(&mut pending).await.id, alex().id);
         assert!(questions.try_recv().is_err(), "pairing asked a question");
         let note = notes.try_recv()?;
-        assert!(note.text.contains("gets auto"), "{}", note.text);
+        assert!(
+            note.text.contains("grants auto") && note.text.contains("take it back"),
+            "{}",
+            note.text
+        );
         Ok(())
     }
 

@@ -211,14 +211,18 @@ pub(super) async fn call(
     let name = params["name"].as_str().unwrap_or_default();
     match name {
         JOIN => Some(join(peer, joined, &params["arguments"]).await),
-        LEAVE => Some(match joined.take() {
-            Some(share) => {
-                share.leave().await;
-                peer.notify(LIST_CHANGED, json!({}));
-                ok("Left the shared session; its guest tools are gone.".into())
-            },
-            None => error_result("No shared session is joined.".into()),
-        }),
+        LEAVE => {
+            Some(match joined.take() {
+                Some(share) => {
+                    share.leave().await;
+                    peer.notify(LIST_CHANGED, json!({}));
+                    ok("Left the shared session; its guest tools are gone. A live view opened beside \
+                    you stays connected until the user closes its pane (Ctrl-C)."
+                    .into())
+                },
+                None => error_result("No shared session is joined.".into()),
+            })
+        },
         _ => {
             let share = joined.as_mut().filter(|share| share.offers(name))?;
             Some(

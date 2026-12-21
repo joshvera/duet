@@ -39,17 +39,19 @@ talk to yours from the start.
 duet pair alice -- codex
 ```
 
-Press Enter to agree to recording. duet shares the session end to end
-encrypted through Sheprd for two hours and writes one invite for Alice to
-a private file, whose path it shows you (never on the shared screen).
-Send Alice the link in it. Already inside an agent? Say *"pair with
-alice"* and it does the same.
+Press Enter to agree to recording and to giving the invite `auto`. duet
+shares the session end to end encrypted through Sheprd for two hours and
+prints the invite before your agent starts, so it never reaches the shared
+screen. Send Alice the link in it. Already inside an agent? Say *"pair
+with alice"*: it writes the invite to a private file and shows you only
+its path.
 
 Pairing starts in `auto`: Alice's prompts reach your agent without a
 question, and you see each one as it arrives. Anything that could answer
 your agent's own dialogs (raw keys, Escape, Ctrl-C, a prompt starting
 with `/` or `!`) still waits for your yes. **Ctrl-] m** changes her
-mode, `/duet revoke alice` cuts her off, `/duet stop` ends the share.
+mode, and the share ends when your agent exits. Shared from inside an
+agent, `/duet revoke` cuts her off and `/duet stop` ends the share.
 
 **Your partner joins.** Alice pastes the invite into her own Claude Code
 or Codex session, as is. Her agent joins under her name (git
