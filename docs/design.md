@@ -2270,7 +2270,12 @@ sequenceDiagram
   the invite holding it, and opens the same guest channel the specialist
   asks use (`join::channel`). It names the guest (its `name` argument,
   else the person's git `user.name`) and lists the share's guest tools.
-  They come from this build's definitions (`duet_relay::guest_tools`),
+  In tmux, Herdr or Rex it also opens `duet join` in a pane on the
+  agent's right (`join::beside`; `view: false` skips it), handing over
+  the link through a 0600 file the viewer deletes once read, never a
+  command line or saved environment. Tailnet invites get no view: they
+  serve one connection, and a viewer would replace the agent's. Rex is
+  only where the pane opens, never a share source. They come from this build's definitions (`duet_relay::guest_tools`),
   kept to the names the host offers, never the host's own descriptions.
   Then it sends `notifications/tools/list_changed`, and the
   initialize answer declares `tools.listChanged`. Calls to those tools go
