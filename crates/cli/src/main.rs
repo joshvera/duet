@@ -33,6 +33,7 @@ mod pi;
 mod recording;
 mod relay;
 mod reviews;
+mod rex;
 mod rights;
 mod room;
 mod share;
@@ -234,8 +235,16 @@ enum Command {
         mcp: bool,
         /// A join link: `duet+tailnet://…`, `duet+sheprd://…` or `http(s)://…/j/…`. From
         /// `DUET_JOIN_LINK` when left out, so it stays off the command line.
-        #[arg(env = "DUET_JOIN_LINK", hide_env_values = true)]
-        link: String,
+        #[arg(
+            env = "DUET_JOIN_LINK",
+            hide_env_values = true,
+            required_unless_present = "link_file"
+        )]
+        link: Option<String>,
+        /// Read the link from this file, then delete it: how `join` hands
+        /// the live view it opens beside an agent its link.
+        #[arg(long, conflicts_with = "link", hide = true)]
+        link_file: Option<PathBuf>,
     },
     /// Serve the stdio MCP an agent uses to share its own session.
     Mcp {
@@ -359,7 +368,18 @@ async fn main() -> anyhow::Result<()> {
             .await?;
             std::process::exit(code)
         },
-        Command::Join { mcp, link } => join::run(&link, mcp).await,
+        Command::Join {
+            mcp,
+            link,
+            link_file,
+        } => {
+            let link = match (link, link_file) {
+                (_, Some(path)) => join::beside::take(&path)?,
+                (Some(link), None) => link,
+                (None, None) => anyhow::bail!("no join link"),
+            };
+            join::run(&link, mcp).await
+        },
         Command::Mcp { route } => mcp_server::run(route).await,
         Command::Install {
             harnesses,

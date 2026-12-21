@@ -353,22 +353,13 @@ async fn replacing_a_pairing_connection_cannot_restore_a_pre_offer_grant() -> an
 }
 
 #[tokio::test]
-async fn pairing_yes_during_an_offer_reasks_on_withdrawal() -> anyhow::Result<()> {
-    answer_during_offer(Answer::Once).await
-}
-
-#[tokio::test]
-async fn pairing_deny_during_an_offer_is_final_after_withdrawal() -> anyhow::Result<()> {
-    answer_during_offer(Answer::Deny).await
-}
-
-async fn answer_during_offer(answer: Answer) -> anyhow::Result<()> {
+async fn pairing_join_during_an_offer_gets_auto_after_withdrawal() -> anyhow::Result<()> {
     let (mut link, _first) = local_pair().await?;
     let rights = link.rights.clone();
     let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
     let (tx, rx) = mpsc::channel(8);
-    // The guest's join is queued. The standing question will open after the offer.
+    // The guest's join is queued. Its grant comes due during the offer.
     let (kept, reply) = oneshot::channel();
     link.on_handoff(
         handoff::Ask::Offer {
@@ -390,17 +381,16 @@ async fn answer_during_offer(answer: Answer) -> anyhow::Result<()> {
     ));
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(reply.await?);
-        let question = questions.recv().await.context("no pairing question")?;
-        assert!(question.reply.send(answer).is_ok());
         let mut refused = false;
         let note = loop {
-            let text = notes.recv().await.context("missing pairing decision")?.text;
+            let text = notes.recv().await.context("missing pairing outcome")?.text;
             refused |= text.contains(crate::handoff::RAISE_REFUSED);
-            if text.contains("Auto was not granted") || text.contains("Pairing not approved") {
+            if text.contains("Auto was not granted") {
                 break text;
             }
         };
-        assert_eq!(refused, answer == Answer::Once);
+        assert!(refused, "the offer did not refuse the grant");
+        assert!(note.contains("withdrawn"), "{note}");
         assert_eq!(
             rights.mode_of(Some(&alex()), Instant::now()),
             Mode::ReadOnly
@@ -408,20 +398,15 @@ async fn answer_during_offer(answer: Answer) -> anyhow::Result<()> {
         crate::handoff::withdraw(&tx)
             .await
             .map_err(anyhow::Error::msg)?;
-        assert_eq!(
-            rights.mode_of(Some(&alex()), Instant::now()),
-            Mode::ReadOnly
-        );
-        if answer == Answer::Once {
-            let fresh = questions.try_recv().context("missing fresh approval")?;
-            assert!(fresh.reply.send(Answer::Deny).is_ok());
-            assert!(
-                note.contains("withdraw") && note.contains("reconnect"),
-                "{note}"
-            );
-        } else {
-            assert!(questions.try_recv().is_err(), "denial should be final");
-        }
+        while !notes
+            .recv()
+            .await
+            .context("no grant after withdrawal")?
+            .text
+            .contains("now has mode auto")
+        {}
+        assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
+        assert!(questions.try_recv().is_err(), "pairing asked a question");
         tx.send(Event::Stop).await?;
         task.await?
     })

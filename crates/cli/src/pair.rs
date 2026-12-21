@@ -3,7 +3,6 @@ use std::{ffi::OsString, time::Duration};
 
 use anyhow::ensure;
 use duet_protocol::{Action, Decision, Mode, code::CodeAccess, guest::Guest};
-use futures_util::future::BoxFuture;
 
 use crate::{
     Transport, guests,
@@ -14,7 +13,7 @@ use crate::{
 };
 
 const WARNING: &str = "Recording on. Saves what guests see and do, including private work.";
-const NOTICE: &str = "Reusable invite: auto covers every holder.";
+const NOTICE: &str = "Reusable invite: every holder gets auto.";
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum PairVia {
@@ -107,7 +106,7 @@ impl Pair {
 
     pub(crate) fn warning(&self, label: &str) -> String {
         format!(
-            "share {} read-only with {} via {} for 2h. {WARNING} {NOTICE}",
+            "share {} with {} via {} for 2h. {WARNING} {NOTICE}",
             escaped(label),
             self.label(),
             match self.via {
@@ -127,34 +126,37 @@ impl Pair {
         Ok(())
     }
 
-    pub(crate) fn ask(&self, guest: Guest, supervisor: &Supervisor) -> Option<Pending> {
+    /// The pairing invite's holder gets auto as it joins: the person
+    /// agreed to that before the share started (see [`Self::warning`]).
+    /// The grant waits in [`Pending`] so leaving, kicking or a handoff
+    /// can still withdraw it before it is applied.
+    pub(crate) fn admit(&self, guest: Guest, supervisor: &Supervisor) -> Option<Pending> {
         let action = Action::RequestMode { mode: Mode::Auto };
         if Self::MODE.decide_as(guest.role, &action) != Decision::AskSupervisor {
             return None;
         }
-        let change = format!(
-            "give {} and all holders of this invite auto until share end, reconnects included. Confirm with {} out of band. Keys and critical input still ask. Recording on.",
+        supervisor.guest_note(format!(
+            "duet pair: {} is on {}'s invite, so duet grants auto. Keys and critical input still \
+             ask. Change their mode or end the share to take it back.",
             guests::who(Some(&guest)),
             self.label(),
-        );
-        let answer = supervisor.ask_standing_local(ask_grant("duet pair", change, false));
-        Some(Pending { guest, answer })
+        ));
+        Some(Pending { guest })
     }
 }
 
-/// Owned by the link so leaving, kicking or reducing rights withdraws
-/// the question, including a yes that hasn't been applied yet.
+/// A pairing grant not applied yet. Owned by the link so leaving, kicking
+/// or reducing rights withdraws it.
 pub(crate) struct Pending {
     pub(crate) guest: Guest,
-    answer: BoxFuture<'static, Answer>,
 }
 
-pub(crate) async fn answered(pending: &mut Option<Pending>) -> (Guest, Answer) {
-    let Some(question) = pending else {
-        return std::future::pending().await;
-    };
-    let answer = question.answer.as_mut().await;
-    (question.guest.clone(), answer)
+/// The guest whose pairing grant is due, once one is.
+pub(crate) async fn due(pending: &mut Option<Pending>) -> Guest {
+    match pending {
+        Some(grant) => grant.guest.clone(),
+        None => std::future::pending().await,
+    }
 }
 
 #[cfg(test)]
@@ -163,43 +165,26 @@ mod tests {
     use crate::{host::tests::alex, surface::tests::live_channel};
 
     #[tokio::test(start_paused = true)]
-    async fn pairing_still_accepts_a_yes_after_two_minutes() -> anyhow::Result<()> {
-        let (surface, mut questions, _notes, _live) = live_channel();
+    async fn pairing_grants_auto_on_join_without_a_question() -> anyhow::Result<()> {
+        let (surface, mut questions, mut notes, _live) = live_channel();
         let supervisor = Supervisor::new(vec![surface]);
-        let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
-        let question = questions.try_recv()?;
+        let mut pending = Pair::new("Alice".into())?.admit(alex(), &supervisor);
+        assert_eq!(due(&mut pending).await.id, alex().id);
+        assert!(questions.try_recv().is_err(), "pairing asked a question");
+        let note = notes.try_recv()?;
         assert!(
-            tokio::time::timeout(Duration::from_secs(180), answered(&mut pending))
-                .await
-                .is_err()
+            note.text.contains("grants auto") && note.text.contains("take it back"),
+            "{}",
+            note.text
         );
-        assert!(question.reply.send(Answer::Once).is_ok());
-        assert_eq!(answered(&mut pending).await.1, Answer::Once);
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn pairing_retries_unavailable_but_stops_on_deny() -> anyhow::Result<()> {
-        let (surface, mut questions, _notes, _live) = live_channel();
-        let (page, mut remote, _notes2, _open) = live_channel();
-        let supervisor = Supervisor::new(vec![surface]).with_companion(Some(page));
-        let mut pending = Pair::new("Alice".into())?.ask(alex(), &supervisor);
-        assert!(
-            questions
-                .try_recv()?
-                .reply
-                .send(Answer::Unavailable)
-                .is_ok()
-        );
-        let answer = tokio::spawn(async move { answered(&mut pending).await.1 });
-        let retry = tokio::time::timeout(Duration::from_secs(10), questions.recv())
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("no retry"))?;
-        assert!(retry.reply.send(Answer::Deny).is_ok());
-        assert_eq!(answer.await?, Answer::Deny);
-        tokio::time::advance(Duration::from_secs(180)).await;
-        assert!(questions.try_recv().is_err());
-        assert!(remote.try_recv().is_err());
+    #[test]
+    fn the_consent_warning_says_the_invite_gets_auto() -> anyhow::Result<()> {
+        let warning = Pair::new("Alice".into())?.warning("codex");
+        assert!(!warning.contains("read-only"), "{warning}");
+        assert!(warning.contains("gets auto"), "{warning}");
         Ok(())
     }
 }

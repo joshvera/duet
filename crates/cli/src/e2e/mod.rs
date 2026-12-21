@@ -34,7 +34,7 @@ pub(crate) use dial::{Dialed, Keep, dial};
 #[cfg(test)]
 pub(crate) use host::prepare;
 pub(crate) use host::{Hosted, direct::tailnet, host};
-pub(crate) use link::Invite;
+pub(crate) use link::{Destination, Invite};
 pub(crate) use relays::choose as choose_relays;
 #[cfg(test)]
 pub(crate) use serve::serve as serve_for_tests;

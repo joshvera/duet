@@ -23,20 +23,18 @@ agent tool replies receive neither the path nor the link.
 
 The recorded share lasts two hours. The label is escaped
 for display and never matched against the guest. Confirm identity
-out of band before answering the separate auto question.
+out of band before you send the link: whoever holds it gets auto.
 
-That question stays on local surfaces without a deadline. The terminal
-bar and approval pane keep it open. A harness dialog that times out is
-asked again, and a pane that connects later can answer too. The host
-page never receives it. Yes grants auto to every holder of that invite, including
-reconnects. Keys and critical input still ask. No leaves the invite
-read-only without asking again.
+Every holder of the invite gets auto as it joins, reconnects included,
+with no question: agreeing to the recording is agreeing to that. Keys
+and critical input still ask. Your terminal says who joined and that
+they have auto.
 
-If a yes fails, Duet tells you why. The next connection using that same
-invite gets a fresh question. A disconnect before you answer also
-withdraws the old question. Duet never carries a failed yes over to a
-new connection or another invite. A refused manual mode change leaves
-an open question in place.
+If the grant fails (the invite is gone, or a handoff is outstanding),
+duet tells you why and grants it again on the invite's next connection
+or when the offer is withdrawn or refused. It never carries a failed
+grant over to another invite. A refused manual mode change leaves the
+grant in place.
 
 Ending the recorded share, changing the share or paired invite's mode,
 kicking the paired guest or explicitly revoking the invite ends pairing.
@@ -73,13 +71,12 @@ person edits. Agree when to stop editing.
 
 For a new terminal Bob runs `duet pair alice -- codex`. For a running
 agent with `duet mcp`, Bob asks for `share { pair: "alice" }`. His local
-pane asks for permission to share read-only over Sheprd and record for
-two hours. Bob approves, opens the private invite file and sends the
-link to Alice. She pastes it into her agent's `join` tool.
+pane asks for permission to share over Sheprd, record for two hours and
+give Alice's invite auto. Bob approves, opens the private invite file
+and sends the link to Alice. She pastes it into her agent's `join` tool,
+and duet opens a live read-only view of Bob's session beside her agent.
 
-On the first join Bob checks with Alice out of band and answers a second
-local question to grant auto to every holder of her invite. Without
-approval the invite stays read-only. Alice sends
+Alice gets auto as she joins. Alice sends
 `send_prompt { text: "Check the empty diff too" }`. Bob sees the prompt
 as it goes through. If she sends Escape, he gets a question.
 
@@ -240,12 +237,11 @@ Each remaining slice maps to the identity step of the same number.
    redaction and refusal without a local surface.
 2. **Per-invite keys and ceiling.** Ship the full Sheprd preset
    independently of (1). Test revocation, reconnect and lease expiry.
-   Then move the auto question to invite time: `duet pair alice` asks
-   once, locally, before the invite exists, and the yes is bound to that
-   invite's key, so no question waits for the first join. Both sides
-   show a short verification code derived from the tunnel handshake for
-   out-of-band comparison; a mismatch is one key to revoke that invite.
-   This replaces the standing first-join question.
+   The auto question already moved to invite time: the recording
+   consent covers it, so no question waits for the first join. Still to
+   come: both sides show a short verification code derived from the
+   tunnel handshake for out-of-band comparison; a mismatch is one key
+   to revoke that invite.
 3. **Bound follow (requires 1 and 2).** Ship both swap directions.
    Test lost replies,
    replay, replacement and simultaneous shutdown.

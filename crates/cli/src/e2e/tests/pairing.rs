@@ -54,7 +54,7 @@ fn pair_selects_one_named_invite_without_an_admission_limit() -> anyhow::Result<
     Ok(())
 }
 
-async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
+async fn pairing() -> anyhow::Result<()> {
     let endpoint = relay().await?;
     let Command::Pair(args) = Cli::try_parse_from([
         "duet",
@@ -86,8 +86,7 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     let invite = crate::e2e::Invite::parse(&link.join_link)?;
     let rights = link.rights.clone();
     assert_eq!(rights.rules().describe(), "none");
-    let (surface, mut questions, mut notes, live) = live_channel();
-    live.store(answer.is_some(), std::sync::atomic::Ordering::Relaxed);
+    let (surface, mut questions, mut notes, _live) = live_channel();
     // Even an open companion may never receive this question.
     let (page, mut messages) = Page::new();
     page.set_open(true);
@@ -108,48 +107,22 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     let (one, two) = tokio::try_join!(rpc(&mut first, INIT), rpc(&mut second, INIT))?;
     assert!(one.get("result").is_some() && two.get("result").is_some());
     let mut guest = first;
-    let before = info(&mut guest).await?;
-    assert_eq!(before["mode"], "read-only");
-    assert_eq!(before["recorded"], true);
-    if answer.is_none() {
-        assert!(questions.try_recv().is_err());
-        live.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-    {
-        let q = questions.recv().await.context("missing grant")?;
-        assert!(
-            q.text.contains("all holders")
-                && q.text.contains("Confirm with Alice out of band")
-                && q.text.contains("auto"),
-            "{}",
-            q.text
-        );
-        assert!(q.reply.send(answer.unwrap_or(Answer::Once)).is_ok());
-    }
-    let accepted = answer != Some(Answer::Deny);
-    let outcome = if accepted {
-        "now has mode auto"
-    } else {
-        "remains read-only"
-    };
+    assert_eq!(info(&mut guest).await?["recorded"], true);
     while !notes
         .recv()
         .await
-        .context("missing decision")?
+        .context("missing grant")?
         .text
-        .contains(outcome)
+        .contains("now has mode auto")
     {}
     assert_eq!(rights.share_mode(), Mode::ReadOnly);
-    assert_eq!(
-        info(&mut guest).await?["mode"],
-        if accepted { "auto" } else { "read-only" }
-    );
+    assert_eq!(info(&mut guest).await?["mode"], "auto");
     assert!(questions.try_recv().is_err());
     while let Ok(message) = messages.try_recv() {
         assert!(!matches!(message, HostMessage::PageAsk { .. }));
     }
     page.set_open(false);
-    if accepted {
+    {
         for request in [
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_keys","arguments":{"keys":["enter"]}}}"#,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"send_prompt","arguments":{"text":"/permissions"}}}"#,
@@ -166,10 +139,7 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
             assert_eq!(reply["result"]["isError"], true);
         }
     }
-    assert_eq!(
-        info(&mut second).await?["mode"],
-        if accepted { "auto" } else { "read-only" }
-    );
+    assert_eq!(info(&mut second).await?["mode"], "auto");
     drop((guest, second, a.keep, b.keep));
     while !notes
         .recv()
@@ -181,10 +151,7 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
     let third = dial(&invite).await?;
     let mut rejoined = BufReader::new(third.io);
     assert!(rpc(&mut rejoined, INIT).await?.get("result").is_some());
-    assert_eq!(
-        info(&mut rejoined).await?["mode"],
-        if accepted { "auto" } else { "read-only" }
-    );
+    assert_eq!(info(&mut rejoined).await?["mode"], "auto");
     assert!(questions.try_recv().is_err());
     tx.send(Event::Stop).await?;
     task.await??;
@@ -193,9 +160,6 @@ async fn pairing(answer: Option<Answer>) -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn pairing_only_grants_auto_after_a_local_yes() -> anyhow::Result<()> {
-    for answer in [None, Some(Answer::Deny), Some(Answer::Once)] {
-        tokio::time::timeout(Duration::from_secs(10), pairing(answer)).await??;
-    }
-    Ok(())
+async fn pairing_grants_auto_on_join_and_still_asks_for_critical_input() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(10), pairing()).await?
 }

@@ -206,6 +206,33 @@ impl Pane {
         Ok(())
     }
 
+    /// Open `command` in a pane beside this one, on the right, without
+    /// focusing it.
+    pub(crate) async fn split_right(&self, command: &[String]) -> anyhow::Result<()> {
+        let line = command
+            .iter()
+            .map(|arg| shell_quote(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
+        match self {
+            Self::Tmux { id } => {
+                run("tmux", &["split-window", "-d", "-h", "-t", id, &line]).await?;
+            },
+            Self::Herdr { id } => {
+                let out = run(
+                    "herdr",
+                    &["pane", "split", id, "--direction", "right", "--no-focus"],
+                )
+                .await?;
+                let json: Value = serde_json::from_str(&out)?;
+                let new =
+                    find_pane_id(&json["result"]).context("herdr did not report the new pane")?;
+                run("herdr", &["pane", "run", &new, &line]).await?;
+            },
+        }
+        Ok(())
+    }
+
     /// Open `command` in a small pane below this one, without focusing it.
     pub(crate) async fn split_below(&self, command: &[String]) -> anyhow::Result<()> {
         let line = command
@@ -395,7 +422,7 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
+pub(crate) async fn run(program: &str, args: &[&str]) -> anyhow::Result<String> {
     let output = Command::new(program)
         .args(args)
         .kill_on_drop(true)

@@ -12,16 +12,33 @@ async fn wait_for_note(notes: &mut mpsc::Receiver<Note>, text: &str) -> anyhow::
     bail!("missing note containing {text}")
 }
 
+/// Deliver the first `Joined` the relay sends, outside `run`, so the
+/// pairing grant is still pending afterwards.
+async fn deliver_join(link: &mut Link, supervisor: &Supervisor) -> anyhow::Result<()> {
+    let (tx, _rx) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let ledger = Ledger::new(Cap::default());
+    while let Some(message) = link.conn.recv().await {
+        if matches!(
+            message,
+            RelayMessage::GuestChanged {
+                change: GuestChange::Joined,
+                ..
+            }
+        ) {
+            return link
+                .on_relay(message, &tx, &sink, supervisor, &ledger)
+                .await;
+        }
+    }
+    bail!("the relay never said the guest joined")
+}
+
 #[tokio::test]
-async fn pairing_reasks_after_stale_yes_but_deny_is_final() -> anyhow::Result<()> {
+async fn pairing_grants_auto_on_join_and_never_asks() -> anyhow::Result<()> {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (link, _first) = local_pair().await?;
         let rights = link.rights.clone();
-        let invite = rights.invite("g1").context("missing invite")?;
-        let Conn::Local { session, .. } = &link.conn else {
-            bail!("expected local session")
-        };
-        let session = session.clone();
         let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
         let (tx, rx) = mpsc::channel(8);
         let task = tokio::spawn(link.run(
@@ -31,39 +48,10 @@ async fn pairing_reasks_after_stale_yes_but_deny_is_final() -> anyhow::Result<()
             Supervisor::new(vec![local]),
             Ledger::new(Cap::default()),
         ));
-        let question = questions.recv().await.context("missing initial question")?;
-        session.revoke(&invite);
-        assert!(question.reply.send(Answer::Once).is_ok());
-        wait_for_note(&mut notes, "invite unavailable").await?;
-
-        wait_for_note(&mut notes, "ask again").await?;
-        let other = session.invited(rights.register(InviteId(2), Ceiling(Mode::Auto)));
-        other.mcp(INIT).await;
-        wait_for_note(&mut notes, "joined").await?;
-        assert!(questions.try_recv().is_err(), "asked for another invite");
-
-        // Simulate a fresh live binding for the same invite id.
-        let replacement = rights.register(invite.id, Ceiling(Mode::Auto));
-        let next = session.invited(replacement.clone());
-        next.mcp(INIT).await;
-        wait_for_note(&mut notes, "joined").await?;
-        assert_eq!(
-            rights.mode_of(
-                Some(&Guest {
-                    id: "g3".into(),
-                    ..alex()
-                }),
-                crate::clock::now()
-            ),
-            Mode::ReadOnly
-        );
-        let retry = questions.try_recv().context("stale yes consumed pairing")?;
-        assert!(retry.reply.send(Answer::Deny).is_ok());
-        wait_for_note(&mut notes, "not approved").await?;
-        let last = session.invited(replacement);
-        last.mcp(INIT).await;
-        wait_for_note(&mut notes, "joined").await?;
-        assert!(questions.try_recv().is_err(), "denial must be final");
+        wait_for_note(&mut notes, "now has mode auto").await?;
+        assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
+        assert_eq!(rights.share_mode(), Mode::ReadOnly);
+        assert!(questions.try_recv().is_err(), "pairing asked a question");
         tx.send(Event::Stop).await?;
         task.await?
     })
@@ -73,22 +61,12 @@ async fn pairing_reasks_after_stale_yes_but_deny_is_final() -> anyhow::Result<()
 #[tokio::test]
 async fn pairing_survives_refused_manual_grant() -> anyhow::Result<()> {
     let (mut link, _first) = local_pair().await?;
-    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
+    deliver_join(&mut link, &supervisor).await?;
+    anyhow::ensure!(link.pairing.is_some(), "no pending pairing grant");
     let (tx, _rx) = mpsc::channel(8);
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
-    link.on_relay(
-        RelayMessage::GuestChanged {
-            guest: alex(),
-            change: GuestChange::Joined,
-        },
-        &tx,
-        &sink,
-        &supervisor,
-        &Ledger::new(Cap::default()),
-    )
-    .await?;
-    let question = questions.try_recv()?;
     let grant = Grant::requested(alex(), link.rights.invite("g1"), Mode::Bypass);
     let (reply, result) = oneshot::channel();
     link.on_event(
@@ -103,163 +81,137 @@ async fn pairing_survives_refused_manual_grant() -> anyhow::Result<()> {
             .await?
             .is_err_and(|reason| reason.contains("above invite ceiling"))
     );
+    assert!(link.pairing.is_some(), "refusal withdrew pairing");
+    Ok(())
+}
+
+/// A grant left over for a connection whose leave never arrived fails,
+/// and the invite's next connection gets auto; another invite does not.
+#[tokio::test]
+async fn pairing_regrants_the_pair_invite_after_a_stale_grant() -> anyhow::Result<()> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut link, first) = local_pair().await?;
+        let rights = link.rights.clone();
+        let invite = rights.invite("g1").context("missing invite")?;
+        let Conn::Local { session, .. } = &link.conn else {
+            bail!("expected local session")
+        };
+        let session = session.clone();
+        let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+        let supervisor = Supervisor::new(vec![local]);
+        deliver_join(&mut link, &supervisor).await?;
+        drop(first);
+        // The relay can lose this notification when its queue is full.
+        while let Some(message) = link.conn.recv().await {
+            if matches!(
+                message,
+                RelayMessage::GuestChanged {
+                    change: GuestChange::Left,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        let (tx, rx) = mpsc::channel(8);
+        let sink = Sink::Inbox(crate::inbox::Inbox::default());
+        let task = tokio::spawn(link.run(
+            rx,
+            tx.clone(),
+            sink,
+            supervisor,
+            Ledger::new(Cap::default()),
+        ));
+        wait_for_note(&mut notes, "invite unavailable").await?;
+        wait_for_note(&mut notes, "grants it again").await?;
+
+        let other = session.invited(rights.register(InviteId(2), Ceiling(Mode::Auto)));
+        other.mcp(INIT).await;
+        wait_for_note(&mut notes, "joined").await?;
+        assert_eq!(
+            rights.mode_of(Some(&bo()), crate::clock::now()),
+            Mode::ReadOnly,
+            "another invite got the pairing grant"
+        );
+
+        let next = session.invited(invite);
+        next.mcp(INIT).await;
+        wait_for_note(&mut notes, "now has mode auto").await?;
+        assert!(questions.try_recv().is_err(), "pairing asked a question");
+        tx.send(Event::Stop).await?;
+        task.await?
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn withdrawal_resumes_a_paused_pairing_grant() -> anyhow::Result<()> {
+    resume_pairing(true).await
+}
+
+#[tokio::test]
+async fn refused_offer_resumes_a_paused_pairing_grant() -> anyhow::Result<()> {
+    resume_pairing(false).await
+}
+
+async fn resume_pairing(withdraw: bool) -> anyhow::Result<()> {
+    let (mut link, _connection) = local_pair().await?;
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, _rx) = mpsc::channel(8);
+    link.admit_pairing(&alex(), &supervisor);
+    let mut package = Box::<duet_protocol::handoff::Package>::default();
+    if !withdraw {
+        // An offer quoting the join link is refused locally.
+        package.note.clone_from(&link.join_link);
+    }
+    let (kept, result) = oneshot::channel();
+    link.on_handoff(
+        handoff::Ask::Offer {
+            guest: None,
+            package,
+            then: Default::default(),
+            kept,
+        },
+        &tx,
+        &supervisor,
+    )
+    .await?;
+    if withdraw {
+        link.handoff_offered(true, &supervisor).await;
+        assert!(result.await?);
+        assert!(link.pairing.is_none(), "grant applied during the offer");
+        let (reply, withdrawn) = oneshot::channel();
+        link.on_handoff(handoff::Ask::Withdraw(reply), &tx, &supervisor)
+            .await?;
+        link.withdrawn(1, &supervisor).await;
+        withdrawn.await?;
+    } else {
+        assert!(!result.await?);
+    }
     assert!(
-        question.reply.send(Answer::Once).is_ok(),
-        "refusal withdrew pairing"
+        link.pairing
+            .as_ref()
+            .is_some_and(|p| p.guest.id == alex().id),
+        "offer ended without resuming the pairing grant"
     );
     Ok(())
 }
 
 #[tokio::test]
-async fn pairing_rechecks_late_yes_before_leave_arrives() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), missing_leave(true)).await?
+async fn withdrawal_after_stop_on_take_does_not_resume_pairing() -> anyhow::Result<()> {
+    paused_grant(Paused::Taken).await
 }
 
 #[tokio::test]
-async fn pairing_replaces_orphaned_question_on_join() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), missing_leave(false)).await?
-}
-
-async fn missing_leave(answer_first: bool) -> anyhow::Result<()> {
-    let (mut link, first) = local_pair().await?;
-    let rights = link.rights.clone();
-    let invite = rights.invite("g1").context("missing invite")?;
-    let Conn::Local { session, .. } = &link.conn else {
-        bail!("expected local session")
-    };
-    let session = session.clone();
-    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
-    let supervisor = Supervisor::new(vec![local]);
-    let (tx, rx) = mpsc::channel(8);
-    let sink = Sink::Inbox(crate::inbox::Inbox::default());
-    let ledger = Ledger::new(Cap::default());
-    while let Some(message) = link.conn.recv().await {
-        if matches!(
-            message,
-            RelayMessage::GuestChanged {
-                change: GuestChange::Joined,
-                ..
-            }
-        ) {
-            link.on_relay(message, &tx, &sink, &supervisor, &ledger)
-                .await?;
-            break;
-        }
-    }
-    let stale = questions.try_recv()?;
-    wait_for_note(&mut notes, "joined").await?;
-    drop(first);
-    // The relay can lose this notification when its queue is full.
-    while let Some(message) = link.conn.recv().await {
-        if matches!(
-            message,
-            RelayMessage::GuestChanged {
-                change: GuestChange::Left,
-                ..
-            }
-        ) {
-            break;
-        }
-    }
-    let task = tokio::spawn(link.run(rx, tx.clone(), sink, supervisor, ledger));
-    if answer_first {
-        assert!(stale.reply.send(Answer::Once).is_ok());
-        let result = notes.recv().await.context("missing grant outcome")?;
-        assert!(
-            result.text.contains("invite unavailable"),
-            "{}",
-            result.text
-        );
-    }
-    let next = session.invited(invite);
-    next.mcp(INIT).await;
-    wait_for_note(&mut notes, "joined").await?;
-    assert_eq!(
-        rights.mode_of(Some(&bo()), crate::clock::now()),
-        Mode::ReadOnly
-    );
-    let fresh = questions
-        .try_recv()
-        .context("disconnected guest blocked retry")?;
-    assert!(fresh.reply.send(Answer::Once).is_ok());
-    wait_for_note(&mut notes, "now has mode auto").await?;
-    assert_eq!(rights.mode_of(Some(&bo()), crate::clock::now()), Mode::Auto);
-    tx.send(Event::Stop).await?;
-    task.await?
+async fn withdrawal_after_guest_leaves_does_not_resume_pairing() -> anyhow::Result<()> {
+    paused_grant(Paused::Left).await
 }
 
 #[tokio::test]
-async fn withdrawal_reasks_pairing_without_a_reconnect() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), resume_pairing(true)).await?
-}
-
-#[tokio::test]
-async fn refused_offer_reasks_pairing_without_a_reconnect() -> anyhow::Result<()> {
-    tokio::time::timeout(Duration::from_secs(5), resume_pairing(false)).await?
-}
-
-async fn resume_pairing(withdraw: bool) -> anyhow::Result<()> {
-    let (link, _connection) = local_pair().await?;
-    let rights = link.rights.clone();
-    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
-    let (tx, rx) = mpsc::channel(8);
-    let task = tokio::spawn(link.run(
-        rx,
-        tx.clone(),
-        Sink::Inbox(Default::default()),
-        Supervisor::new(vec![local]),
-        Ledger::new(Cap::default()),
-    ));
-    let original = questions.recv().await.context("missing initial question")?;
-    let (kept, result) = oneshot::channel();
-    let mut package = Box::<duet_protocol::handoff::Package>::default();
-    if !withdraw {
-        package.note = "n".repeat(10_000);
-    }
-    tx.send(Event::Handoff(handoff::Ask::Offer {
-        guest: None,
-        package,
-        then: Default::default(),
-        kept,
-    }))
-    .await?;
-    assert_eq!(result.await?, withdraw);
-    assert!(original.reply.is_closed());
-    if withdraw {
-        assert!(questions.try_recv().is_err());
-        let (reply, withdrawn) = oneshot::channel();
-        tx.send(Event::Handoff(handoff::Ask::Withdraw(reply)))
-            .await?;
-        withdrawn.await?;
-    }
-    assert_eq!(
-        rights.mode_of(Some(&alex()), Instant::now()),
-        Mode::ReadOnly
-    );
-    let fresh = questions
-        .try_recv()
-        .context("offer ended without reasking pairing")?;
-    assert!(fresh.reply.send(Answer::Once).is_ok());
-    wait_for_note(&mut notes, "now has mode auto").await?;
-    assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
-    tx.send(Event::Stop).await?;
-    task.await?
-}
-
-#[tokio::test]
-async fn withdrawal_after_stop_on_take_does_not_reask_pairing() -> anyhow::Result<()> {
-    paused_question(Paused::Taken).await
-}
-
-#[tokio::test]
-async fn withdrawal_after_guest_leaves_does_not_reask_pairing() -> anyhow::Result<()> {
-    paused_question(Paused::Left).await
-}
-
-#[tokio::test]
-async fn refusing_a_replacement_does_not_reask_while_the_first_offer_is_kept() -> anyhow::Result<()>
+async fn refusing_a_replacement_does_not_resume_while_the_first_offer_is_kept() -> anyhow::Result<()>
 {
-    paused_question(Paused::Kept).await
+    paused_grant(Paused::Kept).await
 }
 
 enum Paused {
@@ -268,13 +220,13 @@ enum Paused {
     Kept,
 }
 
-async fn paused_question(case: Paused) -> anyhow::Result<()> {
+async fn paused_grant(case: Paused) -> anyhow::Result<()> {
     let (mut link, connection) = local_pair().await?;
-    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
     let (tx, _rx) = mpsc::channel(8);
-    link.ask_pairing(&alex(), &supervisor);
-    let original = questions.try_recv()?;
+    link.admit_pairing(&alex(), &supervisor);
+    anyhow::ensure!(link.pairing.is_some(), "no pending pairing grant");
     let offer = |package, kept| handoff::Ask::Offer {
         guest: None,
         package,
@@ -286,7 +238,10 @@ async fn paused_question(case: Paused) -> anyhow::Result<()> {
         .await?;
     link.handoff_offered(true, &supervisor).await;
     assert!(result.await?);
-    assert!(original.reply.is_closed());
+    assert!(
+        link.pairing.is_none(),
+        "grant still pending during the offer"
+    );
     match case {
         Paused::Taken => link.took(alex(), &tx, &supervisor).await?,
         Paused::Left => drop(connection),
@@ -298,7 +253,7 @@ async fn paused_question(case: Paused) -> anyhow::Result<()> {
             link.on_handoff(offer(package, kept), &tx, &supervisor)
                 .await?;
             assert!(!result.await?);
-            assert!(questions.try_recv().is_err(), "earlier offer still active");
+            assert!(link.pairing.is_none(), "earlier offer still active");
         },
     }
     let (reply, withdrawn) = oneshot::channel();
@@ -307,9 +262,9 @@ async fn paused_question(case: Paused) -> anyhow::Result<()> {
     link.withdrawn(1, &supervisor).await;
     withdrawn.await?;
     assert_eq!(
-        questions.try_recv().is_ok(),
+        link.pairing.is_some(),
         matches!(case, Paused::Kept),
-        "unexpected pairing question state after withdrawal"
+        "unexpected pairing grant state after withdrawal"
     );
     Ok(())
 }

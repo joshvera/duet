@@ -771,7 +771,8 @@ async fn create(
         if review_link.is_some() || matches!(via, host::Via::Sheprd(_) | host::Via::Tailnet(_)) {
             Some(invite::OwnerFile::guest_block(&invite::banner(
                 &source.label,
-                mode,
+                // The pairing invite's holders get auto as they join.
+                if pair.is_some() { Mode::Auto } else { mode },
                 ttl,
                 &join_link,
                 host_name.as_deref(),
