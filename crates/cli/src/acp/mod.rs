@@ -244,7 +244,7 @@ async fn serve(
         ];
         beside.open(&approver).await?;
         surfaces.push(Arc::new(ChannelSurface::new(questions_tx, notes_tx, live)));
-        about.push_str(", or in the duet approve pane beside it");
+        about.push_str(&format!(", or in the duet approve pane {}", beside.place()));
     }
     // Guests' prompts are counted; an ACP agent reports no usage duet
     // reads, so their tokens and cost stay unknown and no cap is offered.

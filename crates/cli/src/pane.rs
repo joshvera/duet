@@ -258,6 +258,14 @@ impl Beside {
             .or_else(|| Rex::current().map(Self::Rex))
     }
 
+    /// Where the pane opens, for the person: `below` or floating.
+    pub(crate) fn place(&self) -> &'static str {
+        match self {
+            Self::Pane(_) => "below",
+            Self::Rex(_) => "floating over the Rex window",
+        }
+    }
+
     /// Open `command` there, without focusing it.
     pub(crate) async fn open(&self, command: &[String]) -> anyhow::Result<()> {
         match self {

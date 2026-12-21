@@ -633,21 +633,22 @@ fn approvals(kind: Kind, takes_input: bool, elicits: bool, pane: bool) -> &'stat
     }
     if kind == Kind::SheprdChat {
         return "Guest prompts wait for the user's approval in Sheprd, on desktop and phone; a \
-                `duet approve` pane beside this one answers mode requests.";
+                `duet approve` pane (below this one, or floating over the window in Rex) \
+                answers mode requests.";
     }
     match (elicits, pane) {
         (true, true) => {
             "Guest input waits for the user's answer here, as a duet question in this harness \
-             (a `duet approve` pane beside this one also shows it): nothing reaches you unless the \
-             user saw it and said yes."
+             (a `duet approve` pane that opened below this one, or floating over the window in \
+             Rex, also shows it): nothing reaches you unless the user saw it and said yes."
         },
         (true, false) => {
             "Guest input waits for the user's answer here, as a duet question in this harness: \
              nothing reaches you unless the user saw it and said yes."
         },
         (false, true) => {
-            "A `duet approve` pane opened beside this one: guest input waits for the user there, \
-             and is refused while nobody watches it."
+            "A `duet approve` pane opened below this one (floating over the window in Rex): guest \
+             input waits for the user there, and is refused while nobody watches it."
         },
         (false, false) => {
             "Nothing here can show guest input to the user (no approval pane, and this harness \
