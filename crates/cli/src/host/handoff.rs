@@ -82,7 +82,7 @@ impl Link {
         if self.handoff.after.is_none()
             && let Some(guest) = self.handoff.paused_pair.take()
         {
-            self.ask_pairing(&guest, supervisor);
+            self.admit_pairing(&guest, supervisor);
         }
     }
 

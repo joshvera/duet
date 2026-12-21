@@ -187,69 +187,64 @@ async fn sheprd_kick_reports_invite_revocation_only() -> anyhow::Result<()> {
 
 #[tokio::test(start_paused = true)]
 async fn pairing_recovers_when_replacement_notice_is_missing() -> anyhow::Result<()> {
-    for stale_yes in [true, false] {
-        let (mut link, _first) = local_pair().await?;
-        let old = link.rights.invite("g1").context("missing invite")?;
-        let Conn::Local { session, .. } = &link.conn else {
-            bail!("expected local session")
-        };
-        let session = session.clone();
-        let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
-        let supervisor = Supervisor::new(vec![local]);
-        let (tx, rx) = mpsc::channel(8);
-        let sink = Sink::Inbox(crate::inbox::Inbox::default());
-        let ledger = Ledger::new(Cap::default());
-        while link.pairing.is_none() {
-            let message = link.conn.recv().await.context("missing join")?;
-            link.on_relay(message, &tx, &sink, &supervisor, &ledger)
-                .await?;
-        }
-        let original = questions.try_recv()?;
-        session.replace_connection(&old);
-        // A full relay queue can drop this notice. A yes may also arrive first.
-        while !matches!(
-            link.conn.recv().await.context("missing replacement")?,
-            RelayMessage::GuestChanged {
-                change: GuestChange::Replaced,
-                ..
-            }
-        ) {}
-        let task = tokio::spawn(link.run(rx, tx.clone(), sink, supervisor, ledger));
-        if stale_yes {
-            assert!(original.reply.send(Answer::Once).is_ok());
-            while !notes
-                .recv()
-                .await
-                .context("missing refusal")?
-                .text
-                .contains("invite unavailable")
-            {}
-        }
-        let next =
-            session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
-        next.mcp(INIT).await;
-        let approval = tokio::time::timeout(Duration::from_secs(2), questions.recv())
-            .await
-            .with_context(|| {
-                format!("no new question after missed replacement, stale yes = {stale_yes}")
-            })?
-            .context("share ended")?;
-        assert!(approval.reply.send(Answer::Deny).is_ok());
-        tx.send(Event::Stop).await?;
-        task.await??;
+    let (mut link, _first) = local_pair().await?;
+    let rights = link.rights.clone();
+    let old = rights.invite("g1").context("missing invite")?;
+    let Conn::Local { session, .. } = &link.conn else {
+        bail!("expected local session")
+    };
+    let session = session.clone();
+    let (local, mut questions, mut notes, _live) = crate::surface::tests::live_channel();
+    let supervisor = Supervisor::new(vec![local]);
+    let (tx, rx) = mpsc::channel(8);
+    let sink = Sink::Inbox(crate::inbox::Inbox::default());
+    let ledger = Ledger::new(Cap::default());
+    while link.pairing.is_none() {
+        let message = link.conn.recv().await.context("missing join")?;
+        link.on_relay(message, &tx, &sink, &supervisor, &ledger)
+            .await?;
     }
+    session.replace_connection(&old);
+    // A full relay queue can drop this notice.
+    while !matches!(
+        link.conn.recv().await.context("missing replacement")?,
+        RelayMessage::GuestChanged {
+            change: GuestChange::Replaced,
+            ..
+        }
+    ) {}
+    let task = tokio::spawn(link.run(rx, tx.clone(), sink, supervisor, ledger));
+    while !notes
+        .recv()
+        .await
+        .context("missing refusal")?
+        .text
+        .contains("invite unavailable")
+    {}
+    let next = session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
+    next.mcp(INIT).await;
+    while !notes
+        .recv()
+        .await
+        .context("no grant after missed replacement")?
+        .text
+        .contains("now has mode auto")
+    {}
+    assert!(questions.try_recv().is_err(), "pairing asked a question");
+    tx.send(Event::Stop).await?;
+    task.await??;
     Ok(())
 }
 
 #[tokio::test(start_paused = true)]
-async fn applied_mode_before_replacement_join_supersedes_the_question() -> anyhow::Result<()> {
+async fn applied_mode_before_replacement_join_supersedes_the_pairing_grant() -> anyhow::Result<()> {
     let (mut link, _first) = local_pair().await?;
     let old = link.rights.invite("g1").context("missing invite")?;
     let Conn::Local { session, .. } = &link.conn else {
         bail!("expected local session")
     };
     let session = session.clone();
-    let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+    let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![local]);
     let (tx, _rx) = mpsc::channel(8);
     let sink = Sink::Inbox(crate::inbox::Inbox::default());
@@ -265,10 +260,10 @@ async fn applied_mode_before_replacement_join_supersedes_the_question() -> anyho
         .await
     };
     change(&mut link, alex(), GuestChange::Joined).await?;
-    let original = questions.try_recv()?;
+    anyhow::ensure!(link.pairing.is_some(), "no pending pairing grant");
     session.replace_connection(&old);
     change(&mut link, alex(), GuestChange::Replaced).await?;
-    assert!(original.reply.is_closed());
+    assert!(link.pairing.is_none(), "replacement kept the stale grant");
     let invite = old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop");
     let next = session.invited(invite.clone());
     next.mcp(INIT).await;
@@ -286,8 +281,8 @@ async fn applied_mode_before_replacement_join_supersedes_the_question() -> anyho
         Mode::Ask
     );
     assert!(
-        questions.try_recv().is_err(),
-        "asked again after an explicit mode change"
+        link.pairing.is_none(),
+        "pairing would override an explicit mode change"
     );
     Ok(())
 }

@@ -599,7 +599,7 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
         Some(Event::SetMode(Mode::ReadOnly)),
     ] {
         let (mut link, _connection) = local_pair().await?;
-        let (local, mut questions, _notes, _live) = crate::surface::tests::live_channel();
+        let (local, _questions, _notes, _live) = crate::surface::tests::live_channel();
         let supervisor = Supervisor::new(vec![local]);
         let (tx, _rx) = mpsc::channel(8);
         let sink = Sink::Inbox(crate::inbox::Inbox::default());
@@ -616,7 +616,7 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
             &ledger,
         )
         .await?;
-        let question = questions.try_recv()?;
+        anyhow::ensure!(link.pairing.is_some(), "no pending pairing grant");
         match event {
             Some(event) => {
                 link.on_event(event, &tx, &sink, &supervisor).await?;
@@ -626,10 +626,7 @@ async fn pairing_withdraws_the_grant_on_leave_kick_or_reduction() -> anyhow::Res
                     .await?
             },
         }
-        assert!(
-            question.reply.send(Answer::Once).is_err(),
-            "stale grant still open"
-        );
+        assert!(link.pairing.is_none(), "stale grant still pending");
         assert_eq!(
             link.rights.mode_of(Some(&alex()), Instant::now()),
             Mode::ReadOnly
@@ -701,7 +698,13 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
             supervisor,
             Ledger::new(Cap::default()),
         ));
-        let mut pairing = questions.recv().await.context("no pairing question")?;
+        while !notes
+            .recv()
+            .await
+            .context("no pairing grant")?
+            .text
+            .contains("now has mode auto")
+        {}
 
         for decision in [Answer::Deny, Answer::Once] {
             let approve = async {
@@ -740,11 +743,9 @@ async fn invite_requires_local_consent_and_revoke_never_asks() -> anyhow::Result
                 assert!(!std::path::Path::new(path).exists());
             }
         }
-        assert!(!pairing.reply.is_closed());
         invites::control(&tx, false, "Alice", None)
             .await
             .map_err(anyhow::Error::msg)?;
-        pairing.reply.closed().await;
         assert!(questions.try_recv().is_err());
         tx.send(Event::Stop).await?;
         task.await??;
@@ -775,8 +776,6 @@ async fn check_pair_reconnect() -> anyhow::Result<()> {
         Supervisor::new(vec![local]),
         Ledger::new(Cap::default()),
     ));
-    let approval = questions.recv().await.context("no pairing grant")?;
-    assert!(approval.reply.send(Answer::Once).is_ok());
     while !notes
         .recv()
         .await
@@ -824,11 +823,11 @@ async fn check_pair_reconnect() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn pairing_late_yes_grants_auto_only_to_the_waiting_guest() -> anyhow::Result<()> {
+async fn pairing_grants_auto_only_to_the_joining_guest() -> anyhow::Result<()> {
     let (mut link, mut sent) = fake_link(Mode::ReadOnly).await?;
     let (surface, mut questions, _notes, _live) = crate::surface::tests::live_channel();
     let supervisor = Supervisor::new(vec![surface]);
-    link.pairing = crate::pair::Pair::new("Alice".into())?.ask(alex(), &supervisor);
+    link.pairing = crate::pair::Pair::new("Alice".into())?.admit(alex(), &supervisor);
     let rights = link.rights.clone();
     let (tx, rx) = mpsc::channel(8);
     let task = tokio::spawn(link.run(
@@ -838,21 +837,11 @@ async fn pairing_late_yes_grants_auto_only_to_the_waiting_guest() -> anyhow::Res
         supervisor,
         Ledger::new(Cap::default()),
     ));
-    let question = questions.try_recv()?;
-    tokio::time::pause();
-    tokio::task::yield_now().await;
-    tokio::time::advance(Duration::from_secs(180)).await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        rights.mode_of(Some(&alex()), Instant::now()),
-        Mode::ReadOnly
-    );
-    tokio::time::resume();
-    assert!(question.reply.send(Answer::Once).is_ok());
     let grant = tokio::time::timeout(Duration::from_secs(3), sent.recv()).await?;
     assert!(
         matches!(grant, Some(HostMessage::GuestMode {guest, mode: Some(Mode::Auto)}) if guest == alex().id)
     );
+    assert!(questions.try_recv().is_err(), "pairing asked a question");
     assert_eq!(rights.share_mode(), Mode::ReadOnly);
     assert_eq!(rights.mode_of(Some(&alex()), Instant::now()), Mode::Auto);
     tx.send(Event::Stop).await?;
@@ -942,7 +931,7 @@ async fn an_unapplied_grant_reports_failure_and_keeps_serving() -> anyhow::Resul
 }
 
 #[tokio::test(start_paused = true)]
-async fn pairing_replacement_before_approval_grants_the_live_connection() -> anyhow::Result<()> {
+async fn pairing_replacement_keeps_the_grant_on_the_live_connection() -> anyhow::Result<()> {
     let (link, _first) = local_pair().await?;
     let rights = link.rights.clone();
     let old = rights.invite("g1").context("unbound guest")?;
@@ -959,21 +948,6 @@ async fn pairing_replacement_before_approval_grants_the_live_connection() -> any
         Supervisor::new(vec![local]),
         Ledger::new(Cap::default()),
     ));
-    let mut original = questions.recv().await.context("missing initial question")?;
-    session.replace_connection(&old);
-    let next = session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
-    next.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
-        .await;
-    original.reply.closed().await;
-    let approval = tokio::time::timeout(Duration::from_secs(2), questions.recv())
-        .await
-        .context("replacement lost the pairing question")?
-        .context("share ended")?;
-    assert_eq!(
-        rights.mode_of(Some(&bo()), crate::clock::now()),
-        Mode::ReadOnly
-    );
-    assert!(approval.reply.send(Answer::Once).is_ok());
     while !notes
         .recv()
         .await
@@ -981,8 +955,13 @@ async fn pairing_replacement_before_approval_grants_the_live_connection() -> any
         .text
         .contains("now has mode auto")
     {}
+    session.replace_connection(&old);
+    let next = session.invited(old.on_node(&"nA".parse().map_err(anyhow::Error::msg)?, "laptop"));
+    next.mcp(br#"{"jsonrpc":"2.0","method":"initialize","id":1,"params":{}}"#)
+        .await;
     assert_eq!(rights.mode_of(Some(&bo()), crate::clock::now()), Mode::Auto);
     assert!(!old.live());
+    assert!(questions.try_recv().is_err(), "pairing asked a question");
     tx.send(Event::Stop).await?;
     task.await??;
     Ok(())

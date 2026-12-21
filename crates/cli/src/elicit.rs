@@ -517,62 +517,25 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn pairing_pane_denial_withdraws_the_harness_dialog() -> anyhow::Result<()> {
-        let (mut dialog, mut client) = elicitation(true, ANSWER_TIMEOUT);
-        dialog.width = Some(MAX_WIDTH);
-        let (pane, mut questions, _notes, _live) = crate::surface::tests::live_channel();
-        let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog), pane]);
-        let mut pending =
-            crate::pair::Pair::new("Alice".into())?.ask(crate::host::tests::alex(), &supervisor);
-        let answer = tokio::spawn(async move { crate::pair::answered(&mut pending).await.1 });
-        let request = client.next().await?;
-        assert_eq!(request["method"], "elicitation/create");
-        assert!(questions.try_recv()?.reply.send(Answer::Deny).is_ok());
-        assert_eq!(answer.await?, Answer::Deny);
-        let cancelled = client.next().await?;
-        assert_eq!(cancelled["method"], "notifications/cancelled");
-        assert_eq!(cancelled["params"]["requestId"], request["id"]);
-        assert!(!request.to_string().contains("Your agent asks"));
-        Ok(())
-    }
-
-    /// Without an approve pane the dialog is the only place to say yes, so
-    /// both pairing questions must fit the narrowest one with a 24-byte
+    /// Without an approve pane the dialog is the only place to agree to
+    /// pairing, so the question must fit the narrowest one with a 24-byte
     /// agent label, like a pane's process name.
     #[tokio::test(start_paused = true)]
-    async fn pairing_questions_fit_the_narrowest_dialog() -> anyhow::Result<()> {
-        for first_join in [false, true] {
-            let (mut dialog, mut client) = elicitation(true, ANSWER_TIMEOUT);
-            dialog.width = Some(FALLBACK_WIDTH);
-            let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog)]);
-            let pair = crate::pair::Pair::new("Alice".into())?;
-            let asking: BoxFuture<'_, ()> = if first_join {
-                let mut pending = pair.ask(crate::host::tests::alex(), &supervisor);
-                anyhow::ensure!(pending.is_some(), "no question");
-                Box::pin(async move {
-                    crate::pair::answered(&mut pending).await;
-                })
-            } else {
-                Box::pin(async {
-                    let _ = pair.consent("Claude Code in tmux pane", &supervisor).await;
-                })
-            };
-            // A question too long for the dialog is never sent: the standing
-            // one retries, so bound the wait.
-            let request = tokio::time::timeout(Duration::from_secs(30), async {
-                tokio::select! {
-                    () = asking => anyhow::bail!("answered without a dialog"),
-                    request = client.next() => request,
-                }
-            })
-            .await
-            .map_err(|_| anyhow::anyhow!("no dialog (first join: {first_join})"))??;
-            assert_eq!(
-                request["method"], "elicitation/create",
-                "first join: {first_join}"
-            );
-        }
+    async fn pairing_consent_fits_the_narrowest_dialog() -> anyhow::Result<()> {
+        let (mut dialog, mut client) = elicitation(true, ANSWER_TIMEOUT);
+        dialog.width = Some(FALLBACK_WIDTH);
+        let supervisor = crate::surface::Supervisor::new(vec![Arc::new(dialog)]);
+        let pair = crate::pair::Pair::new("Alice".into())?;
+        let asking = pair.consent("Claude Code in tmux pane", &supervisor);
+        let request = tokio::time::timeout(Duration::from_secs(30), async {
+            tokio::select! {
+                _ = asking => anyhow::bail!("answered without a dialog"),
+                request = client.next() => request,
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("no dialog"))??;
+        assert_eq!(request["method"], "elicitation/create");
         Ok(())
     }
 

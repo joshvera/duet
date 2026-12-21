@@ -284,7 +284,7 @@ impl Link {
             .filter(|invite| invite.id == duet_protocol::identity::InviteId(1))
     }
 
-    fn ask_pairing(&mut self, guest: &Guest, supervisor: &Supervisor) {
+    fn admit_pairing(&mut self, guest: &Guest, supervisor: &Supervisor) {
         if let Some(pair) = &self.pair
             && self.rights.share_mode() == Mode::ReadOnly
             && !self.kicked.contains(Some(guest))
@@ -294,7 +294,7 @@ impl Link {
                 .as_ref()
                 .is_none_or(|p| self.pair_invite(&p.guest).is_none())
         {
-            self.pairing = pair.ask(guest.clone(), supervisor);
+            self.pairing = pair.admit(guest.clone(), supervisor);
             if self.handoff.after.is_some() {
                 // A yes during the offer can be refused before withdrawal.
                 self.handoff.paused_pair = Some(guest.clone());
@@ -403,30 +403,14 @@ impl Link {
                         break;
                     }
                 },
-                (guest, answer) = crate::pair::answered(&mut self.pairing) => {
+                guest = crate::pair::due(&mut self.pairing) => {
                     self.pairing = None;
-                    match answer {
-                        Answer::Once => {
-                            let invite = self.pair_invite(&guest);
-                            let grant = Grant::requested(guest, invite, Mode::Auto);
-                            if !self.apply_grant(grant, None, events_tx, supervisor).await? {
-                                supervisor.guest_note(
-                                    "Auto was not granted. Duet can ask again if this invite reconnects or a pending handoff is withdrawn or refused.",
-                                );
-                            }
-                        },
-                        Answer::Revoke => {
-                            self.finish_pairing();
-                            // This loop drains the queue. Never wait for space in it.
-                            if events_tx.try_send(Event::Stop).is_err() {
-                                self.on_event(Event::Stop, events_tx, sink, supervisor).await?;
-                                break;
-                            }
-                        },
-                        Answer::Deny | Answer::Unavailable => {
-                            self.finish_pairing();
-                            supervisor.guest_note("Pairing not approved. The guest remains read-only.");
-                        },
+                    let invite = self.pair_invite(&guest);
+                    let grant = Grant::requested(guest, invite, Mode::Auto);
+                    if !self.apply_grant(grant, None, events_tx, supervisor).await? {
+                        supervisor.guest_note(
+                            "Auto was not granted. Duet grants it again if this invite reconnects or a pending handoff is withdrawn or refused.",
+                        );
                     }
                 },
                 Some(message) = page_out(&mut self.page) => self.conn.send(&message).await?,
@@ -812,7 +796,7 @@ impl Link {
             RelayMessage::GuestChanged { guest, change } => {
                 if change == GuestChange::Joined {
                     self.tell_watcher(Watched::Joined(guest.id.clone()));
-                    self.ask_pairing(&guest, supervisor);
+                    self.admit_pairing(&guest, supervisor);
                 }
                 let mut who = guests::who(Some(&guest));
                 if let Some(label) = self.invite_label(&guest) {

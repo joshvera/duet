@@ -26,8 +26,9 @@ while a human supervises and approves every move.
 
 ## Pairing
 
-`duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded,
-read-only Sheprd share for two hours with one reusable invite, `i1`.
+`duet pair NAME -- AGENT` and MCP `share { pair: "NAME" }` open a recorded
+Sheprd share for two hours with one reusable invite, `i1`. The share
+itself stays read-only; the pairing invite gets auto.
 The CLI needs a terminal and asks for Enter before recording. MCP
 checks for local invite delivery before asking for recording consent.
 Declining consent or timing out leaves nothing shared. On success the
@@ -35,19 +36,18 @@ approval pane shows the join link if present. A dialog-only harness
 shows the invite file path in a second question. NAME is an escaped
 display label.
 
-On the invite's first join the local person can approve auto for all
-holders of that invite, including reconnects. Confirm the recipient out
-of band. Keys and critical input still ask. Other invites follow the
-share.
+Every holder of the pairing invite gets auto as it joins, reconnects
+included: the recording consent already says so ("every holder gets
+auto"), so no question waits for the join. Confirm the recipient out of
+band before sending the link. Keys and critical input still ask. Other
+invites follow the share.
 
-Unlike recording consent, the auto question stays open without a deadline
-on the bar, approval pane and available harness dialogs. A local surface
-that becomes available or times out gets another chance. The host page
-never gets the question. A denial leaves the guest read-only, and revoke
-ends the share through the usual stop event. On disconnect or a refused
-yes, the next join with the same invite gets a fresh question. A kick,
-revocation, successful mode change for the share or paired invite, or
-share end cancels pairing. See [pairing](pairing.md).
+The grant waits on the link until it is applied, so a leave, kick or
+handoff offer can still withdraw it. A grant the share refuses (the
+invite gone, a handoff outstanding) is noted locally and applied again
+on the invite's next join or when the offer is withdrawn or refused. A
+kick, revocation, successful mode change for the share or paired
+invite, or share end cancels pairing. See [pairing](pairing.md).
 
 ## Relay
 
