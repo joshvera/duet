@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::pane::run;
 
@@ -29,6 +29,8 @@ pub(crate) struct Rex {
     /// The session to attach to: `REX_SESSION`, else the block, which
     /// `rex api call -s` resolves to the session that holds it.
     session: String,
+    /// The block this process runs in: its window is where the pane opens.
+    block: String,
     bin: PathBuf,
 }
 
@@ -44,27 +46,64 @@ impl Rex {
     ) -> Option<Self> {
         let set = |name: &str| var(name).filter(|value| !value.is_empty());
         let block = set("REX_BLOCK")?;
-        let session = set("REX_SESSION").unwrap_or(block);
+        let session = set("REX_SESSION").unwrap_or_else(|| block.clone());
         let bin = set("REX_BIN_DIR")
             .map(|dir| Path::new(&dir).join("rex"))
             .filter(|bin| exists(bin))
             .or_else(|| exists(Path::new(MAC_BIN)).then(|| PathBuf::from(MAC_BIN)))
             .unwrap_or_else(|| PathBuf::from("rex"));
-        Some(Self { session, bin })
+        Some(Self {
+            session,
+            block,
+            bin,
+        })
     }
 
-    /// Run `command` in a new floating layer over the session's active
-    /// window, without focusing it, as tmux and Herdr open theirs.
+    /// Run `command` in a new floating layer over the window (tab) that
+    /// holds this block, without focusing it, as tmux and Herdr open
+    /// theirs. Without the window, Rex would use the session's active one,
+    /// which is another tab when the person has switched away.
     pub(crate) async fn float(&self, command: &[String]) -> anyhow::Result<()> {
-        let args = self.float_args(command);
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        run(&self.bin.to_string_lossy(), &args).await.map(drop)
+        let window = self.window().await;
+        if window.is_none() {
+            tracing::debug!("no Rex window holds this block; floating over the active one");
+        }
+        let args = self.float_args(command, window.as_deref());
+        self.call(&args).await.map(drop)
     }
 
-    fn float_args(&self, command: &[String]) -> Vec<String> {
+    /// The window that holds this block, from `session.view`.
+    async fn window(&self) -> Option<String> {
+        let view = self.call(&self.api("session.view", None)).await.ok()?;
+        window_of(&serde_json::from_str(&view).ok()?, &self.block)
+    }
+
+    async fn call(&self, args: &[String]) -> anyhow::Result<String> {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&self.bin.to_string_lossy(), &args).await
+    }
+
+    /// `rex api call` of `method` in this session, with `request` if any.
+    fn api(&self, method: &str, request: Option<&Value>) -> Vec<String> {
+        // Never start a Rex server that is not running already.
+        let mut args = [
+            "--autostart=false",
+            "api",
+            "call",
+            "-s",
+            &self.session,
+            method,
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        args.extend(request.map(Value::to_string));
+        args
+    }
+
+    fn float_args(&self, command: &[String], window: Option<&str>) -> Vec<String> {
         // The command is an argument list: Rex starts it without a shell,
         // so nothing in it needs quoting.
-        let request = json!({
+        let mut request = json!({
             "bounds": BOUNDS,
             "focus": false,
             "layout": {
@@ -75,25 +114,31 @@ impl Rex {
                 },
             },
         });
-        [
-            // Never start a Rex server that is not running already.
-            "--autostart=false",
-            "api",
-            "call",
-            "-s",
-            &self.session,
-            "session.new_layer",
-            &request.to_string(),
-        ]
-        .map(str::to_owned)
-        .to_vec()
+        if let Some(window) = window {
+            request["window_id"] = json!(window);
+        }
+        self.api("session.new_layer", Some(&request))
     }
+}
+
+/// The id of the window in a `session.view` whose layers hold `block`.
+fn window_of(view: &Value, block: &str) -> Option<String> {
+    let holds = |window: &&Value| {
+        window["layers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|layer| layer["blocks"].as_array().into_iter().flatten())
+            .any(|held| held["block_id"] == block)
+    };
+    view["windows"].as_array()?.iter().find(holds)?["window_id"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::Value;
 
     fn rex(vars: &[(&str, &str)], bins: &[&str]) -> Option<Rex> {
         Rex::from_env(
@@ -139,10 +184,11 @@ mod tests {
     fn the_pane_floats_unfocused_with_its_command_as_arguments() -> anyhow::Result<()> {
         let rex = Rex {
             session: "s1".into(),
+            block: "block:b1".into(),
             bin: "rex".into(),
         };
         let command = ["/a b/duet", "approve", "--socket", "/tmp/it's"].map(str::to_owned);
-        let args = rex.float_args(&command);
+        let args = rex.float_args(&command, Some("window:w2"));
         assert_eq!(
             args[..6],
             [
@@ -156,11 +202,40 @@ mod tests {
         );
         let request: Value = serde_json::from_str(&args[6])?;
         assert_eq!(request["focus"], false);
+        assert_eq!(request["window_id"], "window:w2");
         assert_eq!(request["bounds"], json!(BOUNDS));
         let block = &request["layout"]["block"];
         assert_eq!(block["flavor"], TERMINAL);
         assert_eq!(block["options"]["command"], json!(command));
+        // Without a window, Rex picks the session's active one.
+        let request: Value = serde_json::from_str(&rex.float_args(&command, None)[6])?;
+        assert_eq!(request.get("window_id"), None);
         Ok(())
+    }
+
+    /// Shaped as `session.view` reports it: the agent's block is in the
+    /// second tab, while the person looks at the first.
+    #[test]
+    fn the_pane_opens_over_the_agents_tab() {
+        let view = json!({
+            "active_window_id": "window:w1",
+            "windows": [
+                {"window_id": "window:w1", "layers": [
+                    {"kind": "tiled", "blocks": [{"block_id": "block:other"}]},
+                ]},
+                {"window_id": "window:w2", "layers": [
+                    {"kind": "tiled", "blocks": [{"block_id": "block:x"}]},
+                    {"kind": "floating", "blocks": [{"block_id": "block:agent"}]},
+                ]},
+            ],
+        });
+        assert_eq!(
+            window_of(&view, "block:agent").as_deref(),
+            Some("window:w2")
+        );
+        assert_eq!(window_of(&view, "block:x").as_deref(), Some("window:w2"));
+        assert_eq!(window_of(&view, "block:gone"), None);
+        assert_eq!(window_of(&json!({}), "block:agent"), None);
     }
 
     #[test]
