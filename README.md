@@ -23,19 +23,61 @@ pair with yours, while you stay in charge and approve every move.
 Install once, on each machine:
 
 ```bash
-cargo install --locked --git https://github.com/penso/duet duet
+cargo install --locked --git https://github.com/joshvera/duet duet
 duet install   # adds /duet to Claude Code, Codex, Gemini CLI, opencode, and pi
 ```
 
-**Share** the agent session you are in, whenever you want a second pair of
-eyes: type `/duet share ask` in it (`$duet share ask` in Codex). Your agent
-prints an invite to send to a teammate. In `ask` mode guests read your
-session, and nothing they send reaches your agent until you approve it.
+### Pair with someone
 
-**Join** by pasting that invite into your own agent session, as is. Your
-agent joins under your name (git `user.name`) and says what you may do
-there; then just say what you want: *"review his last change and send his
-agent your best suggestion."*
+Pairing is the default way to work together: one command for the person
+sharing, one paste for the person joining, and the joiner's agent can
+talk to yours from the start.
+
+**You share.** Start your agent already shared, named for your partner:
+
+```bash
+duet pair alice -- codex
+```
+
+Press Enter to agree to recording. duet shares the session end to end
+encrypted through Sheprd for two hours and writes one invite for Alice to
+a private file, whose path it shows you (never on the shared screen).
+Send Alice the link in it. Already inside an agent? Say *"pair with
+alice"* and it does the same.
+
+Pairing starts in `auto`: Alice's prompts reach your agent without a
+question, and you see each one as it arrives. Anything that could answer
+your agent's own dialogs (raw keys, Escape, Ctrl-C, a prompt starting
+with `/` or `!`) still waits for your yes. **Ctrl-] m** changes her
+mode, `/duet revoke alice` cuts her off, `/duet stop` ends the share.
+
+**Your partner joins.** Alice pastes the invite into her own Claude Code
+or Codex session, as is. Her agent joins under her name (git
+`user.name`), and duet opens a second pane beside it with your session
+live, read-only, so she watches your transcript change while her agent
+works. Then she just says what she wants: *"review his last change and
+send his agent your best suggestion."*
+
+```text
+┌ Alice's agent ─────────────┬ Bob's session, live ───────┐
+│ > review his last change   │ codex: editing auth.rs …   │
+│   and send his agent a fix │                            │
+│ duet: sent to Bob's codex  │ duet: alice's prompt       │
+└────────────────────────────┴────────────────────────────┘
+```
+
+The second pane opens in tmux, Herdr, or Rex, and the link never goes on
+its command line. Elsewhere, or on a tailnet invite (which serves one
+connection at a time), open it yourself in a terminal beside your agent:
+`duet join '<invite>'`. Tell your agent "no view" to skip it.
+
+### Share for a quick look
+
+For a second pair of eyes rather than a partner, type `/duet share ask`
+in your agent (`$duet share ask` in Codex). It prints an invite to send;
+in `ask` mode guests read your session, and nothing they send reaches
+your agent until you approve it. Guests join the same way, by pasting
+the invite.
 
 `/duet status`, `/duet guests`, and `/duet stop` manage your share;
 `/duet leave` leaves one you joined. To reach another machine, share end to
@@ -96,7 +138,7 @@ popular harness already speaks.
 Install with Cargo (Rust 1.99):
 
 ```bash
-cargo install --git https://github.com/penso/duet duet
+cargo install --git https://github.com/joshvera/duet duet
 ```
 
 Or, once a release is published (not yet), a prebuilt binary for macOS or
@@ -310,7 +352,9 @@ without duet's own `join` tool (`duet install` adds it) or without remote
 MCP.
 
 With `duet install`, an agent joins from inside its session: `/duet join
-<invite>`, or just paste the invite. `duet mcp` lists the share's guest
+<invite>`, or just paste the invite. In tmux, Herdr or Rex, `join` also
+opens `duet join` in a pane on the agent's right, handing it the link
+through a private file it deletes once read. `duet mcp` lists the share's guest
 tools from duet's own definitions, never the host's descriptions, keeps
 only text from the host's answers, and tells the harness its tools
 changed (MCP `tools/list_changed`), so they work without a restart.
