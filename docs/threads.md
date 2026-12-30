@@ -480,8 +480,9 @@ run**.
 | 3. `PreToolUse` with `permissionDecision: "deny"` and a fixed reason, nothing else | Everything | The tool does not run. **The turn goes on**, and the model may try others |
 
 duet always does 3, then tries 1. If the daemon answers `thread not found`, it
-tries 2. An interrupt names its turn, so it may be sent while a dialog of that
-turn is open, which was not tested. The end is confirmed only by the `Interrupt`
+tries 2. An interrupt names its turn, so duet sends it even while an approval of
+that turn is open. The dialog then closes unanswered, and nothing is approved.
+That case was not tested. The end is confirmed only by the `Interrupt`
 hook. A shell command that was already running is not killed by either and runs
 to its end.
 
@@ -705,7 +706,11 @@ would change the format and leave old plaintext on servers.
   and starts a new thread key wrapped for everyone left. They keep what they
   already had. With the server's data they could also read entries that were
   queued under the old key and sent after they left.
-- **Transport**: `https` only, except to loopback.
+- **One owner**: v1 has no second owner. If the owner is gone, the others can read
+  and write until the thread expires, but nobody can invite, remove or change the
+  key. They start a new thread.
+- **Transport**: `https` only, except to loopback. Tailnet access comes after v1
+  (see [Milestones](#milestones)).
 
 The server sees each entry's header: member and producer ids, `n`, turn and key
 numbers, size, and whether it is content or which control entry it is, with
@@ -888,7 +893,9 @@ Still open:
    `--no-daemon` sessions. Never takes the pane from a daemon's environment.
 5. **T4, release.** Independent security review, cryptographic review of the
    implementation, deployment guide, README.
-6. **Later.** Pi, agy, importing earlier history, patches as thread
+6. **After v1, first: tailnet access** to the server, reusing
+   [its admission checks](design.md#tailnet-tcp-admission) instead of TLS.
+7. **Later.** Pi, agy, importing earlier history, patches as thread
    attachments, then file sync as its own design.
 
 ## Prior art and licensing
@@ -948,10 +955,3 @@ How we read it, which is **not legal advice**:
   main thing threads add.
 - **A plaintext server.** Simpler, with search and a web view, but whoever
   runs it reads everyone's tool output.
-
-## Open questions
-
-1. Only the owner can remove members or change the key. What happens when the
-   owner is gone: start a new thread, or allow a second owner?
-2. Should the server also be reachable over tailnet, reusing
-   [its admission checks](design.md#tailnet-tcp-admission), instead of TLS?
