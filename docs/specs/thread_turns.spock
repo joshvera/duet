@@ -1,0 +1,314 @@
+// The models of who has the turn in a shared thread (docs/threads.md, Turns): the
+// ones that must hold, one that breaks for each rule switched off, and the known
+// gaps. The protocol, its rules and its properties are in thread_turn_rules.spock.
+type Session;
+
+const PROMPTS: Int;
+const STOPS: Int;
+const CLOCK: Bool;
+const CHECK_SEEN: Bool;
+const CHECK_CONTINUED: Bool;
+const RELEASE_BY_PROMPT: Bool;
+const REMEMBER_ENDED: Bool;
+const REMEMBER_CLOSED: Bool;
+const REMEMBER_GRANTS: Bool;
+const HEED_WITHDRAWN: Bool;
+const RENEW_ON_WORK: Bool;
+const HOLD_UNTIL_START: Bool;
+const AUTO_YIELDS: Bool;
+const REFUSE_QUEUED: Bool;
+const SOON_YIELDS: Bool;
+const SOON_HOLDS: Bool;
+const COUNT_FROM_END: Bool;
+const STOP_ANY_END: Bool;
+const FRESH_CLAIM: Bool;
+const STOPPED_RESTS: Bool;
+const REACH_TURNLESS: Bool;
+const ASK_AGAIN: Bool;
+const CAN_STOP: Bool;
+
+use thread_turn_rules as rules {
+    type Session = Session;
+    const PROMPTS = PROMPTS;
+    const STOPS = STOPS;
+    const CLOCK = CLOCK;
+    const CHECK_SEEN = CHECK_SEEN;
+    const CHECK_CONTINUED = CHECK_CONTINUED;
+    const RELEASE_BY_PROMPT = RELEASE_BY_PROMPT;
+    const REMEMBER_ENDED = REMEMBER_ENDED;
+    const REMEMBER_CLOSED = REMEMBER_CLOSED;
+    const REMEMBER_GRANTS = REMEMBER_GRANTS;
+    const HEED_WITHDRAWN = HEED_WITHDRAWN;
+    const RENEW_ON_WORK = RENEW_ON_WORK;
+    const HOLD_UNTIL_START = HOLD_UNTIL_START;
+    const AUTO_YIELDS = AUTO_YIELDS;
+    const REFUSE_QUEUED = REFUSE_QUEUED;
+    const SOON_YIELDS = SOON_YIELDS;
+    const SOON_HOLDS = SOON_HOLDS;
+    const COUNT_FROM_END = COUNT_FROM_END;
+    const STOP_ANY_END = STOP_ANY_END;
+    const FRESH_CLAIM = FRESH_CLAIM;
+    const STOPPED_RESTS = STOPPED_RESTS;
+    const REACH_TURNLESS = REACH_TURNLESS;
+    const ASK_AGAIN = ASK_AGAIN;
+    const CAN_STOP = CAN_STOP;
+}
+
+model takeover {
+    type Session = {alice, bob};
+    const PROMPTS = 3;
+    const STOPS = 0;
+    const CLOCK = false;
+    const CHECK_SEEN = true;
+    const CHECK_CONTINUED = true;
+    const RELEASE_BY_PROMPT = true;
+    const REMEMBER_ENDED = true;
+    const REMEMBER_CLOSED = true;
+    const REMEMBER_GRANTS = true;
+    const HEED_WITHDRAWN = true;
+    const RENEW_ON_WORK = true;
+    const HOLD_UNTIL_START = true;
+    const AUTO_YIELDS = true;
+    const REFUSE_QUEUED = true;
+    const SOON_YIELDS = true;
+    const SOON_HOLDS = true;
+    const COUNT_FROM_END = true;
+    const STOP_ANY_END = true;
+    const FRESH_CLAIM = true;
+    const STOPPED_RESTS = true;
+    const REACH_TURNLESS = true;
+    const ASK_AGAIN = true;
+    const CAN_STOP = true;
+    init = rules::State::init;
+    next = rules::State::next;
+    invariants = [
+        rules::State::one_believer,
+        rules::State::holder_prompted,
+        rules::State::one_turn_each,
+        rules::State::ended_rightly,
+        rules::State::over_stays_over,
+        rules::State::withdrawn_stays_out,
+        rules::State::no_blind_takeover,
+        rules::State::no_unasked_takeover,
+        rules::State::no_unaware_takeover,
+        rules::State::refused_stays_private,
+        rules::State::stopped_rests,
+        rules::State::works_openly,
+        rules::State::claims_can_win,
+    ];
+    step_properties = [
+        rules::State::turns_go_up,
+        rules::State::grants_stay,
+    ];
+    symmetry = [Session];
+    deadlock = false;
+}
+
+// With `duet thread stop`, one prompt fewer.
+model with_stops {
+    ..takeover;
+    const PROMPTS = 2;
+    const STOPS = 2;
+}
+
+model three_people {
+    ..takeover;
+    type Session = {alice, bob, carol};
+    const PROMPTS = 2;
+    const STOPS = 1;
+}
+
+// The "eventually" properties. Machines and the clock keep going; people, agents
+// and the network need not.
+model lets_go {
+    ..takeover;
+    const PROMPTS = 2;
+    const STOPS = 1;
+    const CLOCK = true;
+    invariants = [];
+    step_properties = [];
+    symmetry = [];
+    properties = [
+        rules::State::idle_lets_go,
+        rules::State::loser_stops,
+    ];
+    fairness = [
+        weakly_fair(rules::State::tick),
+        weakly_fair(rules::State::expire),
+        all s: Session {
+            weakly_fair(fn(x: rules::State) { x.obey(s, false) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: rules::State) { x.hear_grant(s) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: rules::State) { x.go_without(s) })
+        },
+        all s: Session {
+            weakly_fair(fn(x: rules::State) { x.idle_out(s) })
+        },
+    ];
+}
+
+// --- Each rule is needed: without it, this is what goes wrong.
+
+model bug_claim_without_seen {
+    ..takeover;
+    const CHECK_SEEN = false;
+    invariants = [rules::State::no_blind_takeover];
+    expect = invariant(rules::State::no_blind_takeover);
+}
+
+model bug_continue_without_turn {
+    ..takeover;
+    const CHECK_CONTINUED = false;
+    invariants = [rules::State::no_unaware_takeover];
+    expect = invariant(rules::State::no_unaware_takeover);
+}
+
+model bug_release_by_turn {
+    ..takeover;
+    const RELEASE_BY_PROMPT = false;
+    invariants = [rules::State::ended_rightly];
+    expect = invariant(rules::State::ended_rightly);
+}
+
+model bug_renew_after_end {
+    ..takeover;
+    const REMEMBER_ENDED = false;
+    invariants = [rules::State::over_stays_over];
+    expect = invariant(rules::State::over_stays_over);
+}
+
+model bug_claim_after_release {
+    ..takeover;
+    const REMEMBER_CLOSED = false;
+    invariants = [rules::State::over_stays_over];
+    expect = invariant(rules::State::over_stays_over);
+}
+
+model bug_retry_claims_again {
+    ..takeover;
+    const REMEMBER_GRANTS = false;
+    invariants = [];
+    expect = step_property(rules::State::grants_stay);
+}
+
+model bug_claim_after_withdrawal {
+    ..takeover;
+    const HEED_WITHDRAWN = false;
+    invariants = [rules::State::withdrawn_stays_out];
+    expect = invariant(rules::State::withdrawn_stays_out);
+}
+
+model bug_upload_at_claim {
+    ..takeover;
+    const HOLD_UNTIL_START = false;
+    invariants = [rules::State::refused_stays_private];
+    expect = invariant(rules::State::refused_stays_private);
+}
+
+model bug_automatic_takes_over {
+    ..takeover;
+    const AUTO_YIELDS = false;
+    invariants = [rules::State::no_unasked_takeover];
+    expect = invariant(rules::State::no_unasked_takeover);
+}
+
+// A message queued before a takeover is sent the moment the turn ends, and sets
+// the stopped agent working again.
+model bug_queued_restarts {
+    ..takeover;
+    const REFUSE_QUEUED = false;
+    invariants = [rules::State::stopped_rests];
+    expect = invariant(rules::State::stopped_rests);
+}
+
+// The same when the adapter has not heard of the takeover as the turn ends: the
+// claim is refused as out of date, asks again, and takes the turn back.
+model bug_queued_asks_again {
+    ..takeover;
+    const SOON_HOLDS = false;
+    invariants = [rules::State::no_unasked_takeover];
+    expect = invariant(rules::State::no_unasked_takeover);
+}
+
+// An agent worked beside a teammate's turn without one of its own. Its queued
+// message names that turn, so only the server's check stops it.
+model bug_queued_takes_known_turn {
+    ..takeover;
+    const SOON_YIELDS = false;
+    invariants = [rules::State::no_unasked_takeover];
+    expect = invariant(rules::State::no_unasked_takeover);
+}
+
+// The moment runs out while tools in flight are still finishing.
+model bug_moment_from_output {
+    ..takeover;
+    const COUNT_FROM_END = false;
+    invariants = [rules::State::no_unasked_takeover];
+    expect = invariant(rules::State::no_unasked_takeover);
+}
+
+// A lost turn ended by itself, so its session was not treated as stopped.
+model bug_own_end_not_stopped {
+    ..takeover;
+    const STOP_ANY_END = false;
+    invariants = [rules::State::stopped_rests];
+    expect = invariant(rules::State::stopped_rests);
+}
+
+model bug_carries_on_under_old_claim {
+    ..takeover;
+    const FRESH_CLAIM = false;
+    invariants = [rules::State::claims_can_win];
+    expect = invariant(rules::State::claims_can_win);
+}
+
+// A background report sets a stopped agent working again.
+model bug_stopped_works_on {
+    ..takeover;
+    const STOPPED_RESTS = false;
+    invariants = [rules::State::stopped_rests];
+    expect = invariant(rules::State::stopped_rests);
+}
+
+model bug_carries_on_unasked {
+    ..takeover;
+    const ASK_AGAIN = false;
+    invariants = [rules::State::works_openly];
+    expect = invariant(rules::State::works_openly);
+}
+
+// Only turns can be stopped, so an agent without one never is.
+model bug_turnless_out_of_reach {
+    ..lets_go;
+    const REACH_TURNLESS = false;
+    properties = [rules::State::loser_stops];
+    expect = property(rules::State::loser_stops);
+}
+
+model bug_renew_while_open {
+    ..lets_go;
+    const RENEW_ON_WORK = false;
+    properties = [rules::State::idle_lets_go];
+    expect = property(rules::State::idle_lets_go);
+}
+
+// --- Known gaps, accepted in the doc.
+
+// The withdrawal can be lost or late too, so a claim nobody waits for any more
+// can still take over the very turn its person saw.
+model gap_late_claim {
+    ..takeover;
+    invariants = [rules::State::no_late_takeover];
+    expect = invariant(rules::State::no_late_takeover);
+}
+
+// A harness that cannot end a turn: the old agent may work on.
+model gap_cannot_stop {
+    ..lets_go;
+    const CAN_STOP = false;
+    properties = [rules::State::loser_stops];
+    expect = property(rules::State::loser_stops);
+}

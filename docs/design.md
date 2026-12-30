@@ -49,6 +49,10 @@ on the invite's next join or when the offer is withdrawn or refused. A
 kick, revocation, successful mode change for the share or paired
 invite, or share end cancels pairing. See [pairing](pairing.md).
 
+Pairing shares one agent. A proposed second mode, where each person keeps
+their own agent and all of them record to one encrypted log, is in
+[shared threads](threads.md). Nothing of it is implemented.
+
 ## Relay
 
 Both public and self-hosted, like tmate. A host picks its relay with
@@ -490,6 +494,8 @@ when the host asked for one (below).
 person saw it first, on a surface of their own.** If duet has no way to show
 it, guests can read but not send. There is no silent path: the inbox is
 only where approved prompts wait for a harness that cannot take them.
+The proposed [shared threads](threads.md#trust-and-security) would depart from
+this rule: teammates' entries would reach an agent without that question.
 
 ### Policy
 

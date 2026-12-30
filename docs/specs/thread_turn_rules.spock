@@ -1,0 +1,802 @@
+// Who has the turn in a shared thread (docs/threads.md, Turns), when prompts
+// take over and every message to the server can be late, repeated or lost?
+//
+// One server, a few agent sessions. A message in `net` may be delivered at any
+// time or never, and stays there for as long as a repeat could matter. A session
+// that is offline is one that takes no step.
+//
+// Not modelled: the length of any wait, how duet tells an automatic prompt from
+// a typed one (here it is told), and answers from the server, which are read
+// directly.
+type Session;
+
+const PROMPTS: Int;
+const STOPS: Int;
+const CLOCK: Bool; // track how old the lease is; only "eventually" needs it
+
+// A claim's own id, made by the adapter: one for each prompt, and a new one each
+// time an agent carries on with a prompt it had finished.
+type Prompt = 0..PROMPTS;
+
+type Turn = 0..=(PROMPTS + STOPS);
+
+// The rules under test. Each `bug_` model in thread_turns.spock switches one off.
+const CHECK_SEEN: Bool; // a claim names the turn its hook last saw
+const CHECK_CONTINUED: Bool; // a mid-turn prompt names the turn it continues
+const RELEASE_BY_PROMPT: Bool; // a release names its prompt, not only the turn
+const REMEMBER_ENDED: Bool; // a turn that ended cannot be renewed
+const REMEMBER_CLOSED: Bool; // a claim that arrives after its release is refused
+const REMEMBER_GRANTS: Bool; // a repeated claim gets its first answer
+const HEED_WITHDRAWN: Bool; // a claim that arrives after its withdrawal is refused
+const RENEW_ON_WORK: Bool; // renew while the agent works, not while it is open
+const HOLD_UNTIL_START: Bool; // upload a prompt only once its turn has started
+const AUTO_YIELDS: Bool; // a prompt known to be automatic takes over nothing
+const REFUSE_QUEUED: Bool; // refuse prompts for a moment after a lost turn ends
+const SOON_YIELDS: Bool; // a claim made in that moment takes over nothing
+const SOON_HOLDS: Bool; // ... and does not ask again
+const COUNT_FROM_END: Bool; // the moment starts when the turn has really ended
+const STOP_ANY_END: Bool; // a lost turn that ends by itself counts as stopped
+const FRESH_CLAIM: Bool; // carrying on claims under a new id
+const STOPPED_RESTS: Bool; // a stopped session waits for its person
+const REACH_TURNLESS: Bool; // takeovers and stops reach agents without a turn
+const ASK_AGAIN: Bool; // an agent that carries on after `Stop` asks again
+const CAN_STOP: Bool; // the machine can end its agent's turn
+
+// Queued: typed earlier, and sent by the harness itself when a turn ends.
+// Carried: another `Stop` hook made the agent go on.
+type Kind =
+    | Typed
+    | Auto
+    | Queued
+    | Carried
+
+type Msg =
+    | Claim { p: Prompt, s: Session, seen: Turn, cont: Turn, kind: Kind, soon: Bool }
+    | Withdraw { p: Prompt }
+    | Release { p: Prompt, t: Turn }
+    | Renew { s: Session, t: Turn }
+    | Stop { t: Turn }
+
+struct Agent {
+    cur: Option<Prompt>, // the prompt it was given last
+    waiting: Bool, // its hook is waiting for the server
+    running: Bool,
+    turn: Turn, // the turn it believes it has, 0 for none
+    since: Turn, // the newest turn it may work beside
+    stopped: Bool, // its adapter refuses it tools until its person types
+    lost: Bool, // its turn ended after a newer one, and nobody typed since
+    heard: Bool, // ... and its adapter knows
+    soon: Bool, // its claim was made a moment after a turn ended
+    early: Bool, // its adapter counted that moment too early
+    last: Option<Prompt>, // the claim it finished, kept only without FRESH_CLAIM
+}
+
+struct State {
+    // Server
+    turn: Turn,
+    holder: Option<Session>,
+    latest: Option<Prompt>,
+    fresh: Bool,
+    ended: Bool,
+    granted: Map<Prompt, Turn>,
+    closed: Set<Prompt>,
+    // Machines and network
+    net: Set<Msg>,
+    agents: Map<Session, Agent>,
+    used: 0..=PROMPTS,
+    stops: 0..=STOPS,
+    started: Set<Prompt>,
+    uploaded: Set<Prompt>,
+    // Only for the properties
+    owner: Map<Prompt, Session>,
+    over: Set<Prompt>, // finished, stopped or dropped on their machine
+    withdrawn: Set<Prompt>, // heard to be withdrawn before they were granted
+    blind: Bool, // lost a turn to a claim that never saw it
+    late: Bool, // lost a turn to a claim nobody waits for
+    unasked: Bool, // lost a turn to a prompt nobody typed just then
+    unaware: Bool, // lost a turn to a prompt meant for an earlier one
+}
+
+impl State {
+    action init() -> State {
+        State {
+            turn: 0,
+            holder: None,
+            latest: None,
+            fresh: false,
+            ended: true,
+            granted: {},
+            closed: {},
+            net: {},
+            agents:
+                {
+                    s -> Agent {
+                        cur: None,
+                        waiting: false,
+                        running: false,
+                        turn: 0,
+                        since: 0,
+                        stopped: false,
+                        lost: false,
+                        heard: false,
+                        soon: false,
+                        early: false,
+                        last: None,
+                    } for s: Session
+                },
+            used: 0,
+            stops: 0,
+            started: {},
+            uploaded: {},
+            owner: {},
+            over: {},
+            withdrawn: {},
+            blind: false,
+            late: false,
+            unasked: false,
+            unaware: false,
+        }
+    }
+
+    fn given(self, s: Session, p: Prompt, kind: Kind, soon: Bool, ask: Bool) -> State {
+        let a = self.agents[s];
+        // In that moment, or if the adapter has not heard that its turn was lost,
+        // the claim names the turn that ended and not a newer one.
+        let old = soon || (a.lost && kind == Auto);
+        let claim = Msg::Claim {
+            p: p,
+            s: s,
+            seen: if old { a.since } else { self.turn },
+            cont: a.turn,
+            kind: kind,
+            soon: soon,
+        };
+        // A queued message looks typed to the adapter.
+        let typed = kind == Typed && !soon;
+        Self {
+            ..self,
+            used: if p == self.used { self.used + 1 } else { self.used },
+            owner: self.owner.update(p, s),
+            over:
+                match a.cur {
+                    None => self.over,
+                    Some(q) => self.over | {q}
+                },
+            net: if ask { self.net | {claim} } else { self.net },
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        cur: Some(p),
+                        waiting: ask,
+                        stopped: a.stopped && kind == Auto,
+                        lost: a.lost && !typed,
+                        heard: a.heard && !typed,
+                        soon: soon && ask,
+                        early: false,
+                    }
+                ),
+        }
+    }
+
+    // A prompt, also in the middle of a turn or after one that never started.
+    // `now`: a moment after a turn ended, when the harness sends queued messages.
+    action submit(self, s: Session, kind: Kind, now: Bool) -> State {
+        let a = self.agents[s];
+        require self.used < PROMPTS && !a.waiting;
+        require !now
+        || (
+            a.cur == None
+            && exists q in self.over {
+                self.owner[q] == s
+            }
+        );
+        require kind != Queued || now;
+        let soon = now && !a.early;
+        // The adapter refuses any prompt in that moment, a typed one too.
+        require !(soon && a.stopped && REFUSE_QUEUED);
+        // An automatic prompt gets no tools in a stopped session.
+        require !(a.stopped && kind == Auto && STOPPED_RESTS);
+        self.given(s, self.used, kind, soon, true)
+    }
+
+    // The adapter hears, perhaps only after `Stop` ran, that a newer turn or stop
+    // came before its turn ended.
+    action hear_lost(self, s: Session) -> State {
+        let a = self.agents[s];
+        require a.lost && !a.heard && a.cur == None;
+        Self {
+            ..self,
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        heard: true,
+                        stopped: STOP_ANY_END,
+                    }
+                ),
+        }
+    }
+
+    // Another `Stop` hook makes the agent carry on after duet's saw it finish.
+    action carry_on(self, s: Session) -> State {
+        let a = self.agents[s];
+        require self.used < PROMPTS && a.cur == None && !a.stopped && a.since > 0;
+        if ASK_AGAIN && self.turn > a.since {
+            Self {
+                ..self,
+                agents:
+                    self.agents.update(
+                        s,
+                        Agent {
+                            ..a,
+                            stopped: true,
+                            lost: true,
+                            heard: true,
+                        }
+                    ),
+            }
+        } else {
+            let p = match a.last {
+                None => self.used,
+                Some(q) => q
+            };
+            self.given(s, p, Carried, true, ASK_AGAIN)
+        }
+    }
+
+    action take_claim(self, m: Msg) -> State {
+        require let Claim { p, s, seen, cont, kind, soon } = m;
+        require !REMEMBER_GRANTS || !self.granted.contains_key(p);
+        require !REMEMBER_CLOSED || !(p in self.closed);
+        require !HEED_WITHDRAWN || !(p in self.withdrawn);
+        require !CHECK_SEEN || seen == self.turn || self.holder == Some(s);
+        require !CHECK_CONTINUED || cont == 0 || cont == self.turn;
+        let other = self.holder != None && self.holder != Some(s);
+        require !(AUTO_YIELDS && kind == Auto && other);
+        require !(SOON_YIELDS && soon && other);
+        let same = self.holder == Some(s);
+        require same || self.turn < PROMPTS + STOPS;
+        let t = if same { self.turn } else { self.turn + 1 };
+        let waits = self.agents[s].waiting && self.agents[s].cur == Some(p);
+        Self {
+            ..self,
+            turn: t,
+            holder: Some(s),
+            latest: Some(p),
+            fresh: CLOCK,
+            ended: false,
+            // A repeat would only get its first answer, so drop it.
+            net: if REMEMBER_GRANTS { self.net - {m} } else { self.net },
+            granted: self.granted.update(p, t),
+            blind: self.blind || (other && !waits && seen != self.turn),
+            late: self.late || (other && !waits),
+            unasked: self.unasked || (other && kind != Typed),
+            unaware: self.unaware || (other && cont > 0),
+        }
+    }
+
+    // The machine hears that its prompt has the turn, perhaps after its hook gave up.
+    action hear_grant(self, s: Session) -> State {
+        let a = self.agents[s];
+        require a.waiting || a.turn == 0;
+        require let Some(p) = a.cur;
+        require self.granted.contains_key(p);
+        let t = self.granted[p];
+        Self {
+            ..self,
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        waiting: false,
+                        turn: t,
+                        since: t,
+                        stopped: false,
+                        lost: false,
+                        heard: false,
+                        soon: false,
+                    }
+                ),
+            uploaded: if HOLD_UNTIL_START { self.uploaded } else { self.uploaded | {p} },
+        }
+    }
+
+    // The turn moved on before the claim arrived: ask again, having seen it. Not
+    // for a prompt that was meant to continue a turn, or one from the moment after.
+    action ask_again(self, m: Msg) -> State {
+        require let Claim { p, s, seen, cont, kind, soon } = m;
+        let a = self.agents[s];
+        require a.waiting && a.cur == Some(p) && seen != self.turn;
+        require cont == 0 || !CHECK_CONTINUED;
+        require !(soon && SOON_HOLDS) && !(a.lost && kind == Auto);
+        require !self.granted.contains_key(p);
+        let again = Msg::Claim { p: p, s: s, seen: self.turn, cont: cont, kind: kind, soon: false };
+        Self {
+            ..self,
+            net: (self.net - {m}) | {again},
+        }
+    }
+
+    // Such a claim is refused instead, and its prompt with it. An agent whose turn
+    // was lost, or that carried on, is stopped.
+    action turn_away(self, m: Msg) -> State {
+        require let Claim { p, s, seen, cont: _, kind, soon } = m;
+        let a = self.agents[s];
+        require a.waiting && a.cur == Some(p) && !self.granted.contains_key(p);
+        require soon || (a.lost && kind == Auto);
+        require seen != self.turn || (self.holder != None && self.holder != Some(s));
+        let lost = a.lost || kind == Carried;
+        Self {
+            ..self,
+            over: self.over | {p},
+            net: self.net | {Msg::Withdraw { p: p }},
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        cur: None,
+                        waiting: false,
+                        soon: false,
+                        running: false,
+                        turn: 0,
+                        stopped: lost,
+                        lost: lost,
+                        heard: lost,
+                    }
+                ),
+        }
+    }
+
+    // No answer in 2 s, or an automatic prompt that may not take over. An agent
+    // that had a turn keeps `since`, so it still hears that it lost it.
+    action go_without(self, s: Session) -> State {
+        let a = self.agents[s];
+        require a.waiting;
+        require let Some(p) = a.cur;
+        Self {
+            ..self,
+            net:
+                if self.granted.contains_key(p) {
+                    self.net
+                } else {
+                    self.net | {Msg::Withdraw { p: p }}
+                },
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        waiting: false,
+                        turn: 0,
+                        soon: false,
+                        since: if a.running || a.soon || a.lost { a.since } else { self.turn },
+                    }
+                ),
+        }
+    }
+
+    // The first later hook of the turn shows that it runs.
+    action start(self, s: Session) -> State {
+        let a = self.agents[s];
+        require !a.waiting;
+        require let Some(p) = a.cur;
+        require !(p in self.started);
+        Self {
+            ..self,
+            started: self.started | {p},
+            uploaded: self.uploaded | {p},
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        running: true,
+                    }
+                ),
+        }
+    }
+
+    // Somebody else's turn, or a stop, came after the newest turn `s` knew of.
+    fn passed_by(self, s: Session) -> Bool {
+        self.turn > self.agents[s].since
+        && match self.latest {
+            None => true,
+            Some(q) => self.owner[q] != s,
+        }
+    }
+
+    // Whoever ended it. `told` is for a turn that duet ended, so its adapter knows.
+    fn at_rest(self, s: Session, p: Prompt, told: Bool, early: Bool) -> State {
+        let a = self.agents[s];
+        Self {
+            ..self,
+            over: self.over | {p},
+            net: self.net | {Msg::Release { p: p, t: a.turn }},
+            agents:
+                self.agents.update(
+                    s,
+                    Agent {
+                        ..a,
+                        cur: None,
+                        running: false,
+                        turn: 0,
+                        stopped: told,
+                        lost: self.passed_by(s),
+                        heard: told,
+                        early: early,
+                        last: if FRESH_CLAIM { None } else { Some(p) },
+                    }
+                ),
+        }
+    }
+
+    // A prompt that never starts (Esc during the hooks, or another hook refused
+    // it) tells nobody. After 10 minutes without a hook its machine lets go.
+    action idle_out(self, s: Session) -> State {
+        let a = self.agents[s];
+        require !a.waiting && !a.running;
+        require let Some(p) = a.cur;
+        self.at_rest(s, p, false, false)
+    }
+
+    // If a newer prompt was given but has not started, the turn waits for it.
+    action finish(self, s: Session) -> State {
+        let a = self.agents[s];
+        require a.running && !a.waiting;
+        require let Some(p) = a.cur;
+        if p in self.started {
+            self.at_rest(s, p, false, false)
+        } else {
+            Self {
+                ..self,
+                agents:
+                    self.agents.update(
+                        s,
+                        Agent {
+                            ..a,
+                            running: false,
+                        }
+                    ),
+            }
+        }
+    }
+
+    // The machine hears of a newer turn or a stop, and ends its agent's turn.
+    //
+    // Without COUNT_FROM_END, tools in flight can outlast the moment, which the
+    // adapter then counts from its own output (`early`).
+    action obey(self, s: Session, early: Bool) -> State {
+        let a = self.agents[s];
+        require CAN_STOP && a.running && !a.waiting;
+        require self.turn > a.since && self.holder != Some(s);
+        require a.turn > 0 || REACH_TURNLESS;
+        require let Some(p) = a.cur;
+        require !early || !COUNT_FROM_END;
+        self.at_rest(s, p, true, early)
+    }
+
+    action send_renew(self, s: Session) -> State {
+        let a = self.agents[s];
+        require CLOCK && a.turn > 0 && a.cur != None;
+        Self {
+            ..self,
+            net: self.net | {Msg::Renew { s: s, t: a.turn }},
+        }
+    }
+
+    // Without the clock, a renewal for any turn ever granted may arrive at any
+    // time. That allows more than the machines do, and needs no messages.
+    action renew_late(self, p: Prompt) -> State {
+        require !CLOCK && self.granted.contains_key(p) && self.granted[p] == self.turn;
+        require self.holder == None && (!self.ended || !REMEMBER_ENDED);
+        Self {
+            ..self,
+            holder: Some(self.owner[p]),
+            ended: false,
+        }
+    }
+
+    // With RENEW_ON_WORK off, `duet mcp` renews for as long as the session is open.
+    action renew_idle(self, s: Session) -> State {
+        require !RENEW_ON_WORK && self.holder == Some(s);
+        Self {
+            ..self,
+            fresh: CLOCK,
+        }
+    }
+
+    action take_renew(self, m: Msg) -> State {
+        require let Renew { s, t } = m;
+        let ok = t == self.turn && (!self.ended || !REMEMBER_ENDED);
+        if ok {
+            Self {
+                ..self,
+                net: self.net - {m},
+                holder: Some(s),
+                fresh: CLOCK,
+                ended: false,
+            }
+        } else {
+            Self {
+                ..self,
+                net: self.net - {m},
+            }
+        }
+    }
+
+    // What is left once `p` is over for good: no claim for it can succeed.
+    fn without(self, p: Prompt) -> Set<Msg> {
+        {
+            x for x in self.net if match x {
+                Claim { p: q, s: _, seen: _, cont: _, kind: _, soon: _ } => q != p,
+                Withdraw { p: q } => q != p,
+                _ => true,
+            }
+        }
+    }
+
+    action take_release(self, m: Msg) -> State {
+        require let Release { p, t } = m;
+        let mine = if RELEASE_BY_PROMPT { self.latest == Some(p) } else { t == self.turn && t > 0 };
+        let net = if RELEASE_BY_PROMPT && REMEMBER_ENDED && REMEMBER_CLOSED {
+            self.without(p) - {m}
+        } else {
+            self.net
+        };
+        if mine {
+            Self {
+                ..self,
+                net: net,
+                closed: self.closed | {p},
+                holder: None,
+                fresh: false,
+                ended: true,
+            }
+        } else {
+            Self {
+                ..self,
+                net: net,
+                closed: self.closed | {p},
+            }
+        }
+    }
+
+    action take_withdraw(self, m: Msg) -> State {
+        require let Withdraw { p } = m;
+        require !self.granted.contains_key(p);
+        Self {
+            ..self,
+            net: if HEED_WITHDRAWN { self.without(p) } else { self.net },
+            withdrawn: self.withdrawn | {p},
+        }
+    }
+
+    // `duet thread stop` names the turn its person saw, and takes the next number
+    // with nobody holding it. So it also reaches agents that work without a turn.
+    action ask_stop(self) -> State {
+        require self.stops < STOPS;
+        Self {
+            ..self,
+            stops: self.stops + 1,
+            net: self.net | {Msg::Stop { t: self.turn }},
+        }
+    }
+
+    action take_stop(self, m: Msg) -> State {
+        require let Stop { t } = m;
+        require t == self.turn && self.turn < PROMPTS + STOPS;
+        Self {
+            ..self,
+            turn: self.turn + 1,
+            holder: None,
+            latest: None,
+            fresh: false,
+            ended: true,
+        }
+    }
+
+    // 90 s without a renewal, in two halves.
+    action tick(self) -> State {
+        require self.holder != None && self.fresh;
+        Self {
+            ..self,
+            fresh: false,
+        }
+    }
+
+    action expire(self) -> State {
+        require self.holder != None && !self.fresh;
+        Self {
+            ..self,
+            holder: None,
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any s: Session,
+            kind in {Typed, Auto, Queued},
+            now: Bool {
+                self.submit(s, kind, now)
+            },
+            any s: Session {
+                self.hear_grant(s),
+                self.go_without(s),
+                self.start(s),
+                self.idle_out(s),
+                self.finish(s),
+                self.carry_on(s),
+                self.hear_lost(s),
+                self.send_renew(s),
+                self.renew_idle(s),
+            },
+            any s: Session,
+            early: Bool {
+                self.obey(s, early)
+            },
+            any m in self.net {
+                self.take_claim(m),
+                self.ask_again(m),
+                self.turn_away(m),
+                self.take_withdraw(m),
+                self.take_renew(m),
+                self.take_release(m),
+                self.take_stop(m),
+            },
+            any p in self.granted.keys() {
+                self.renew_late(p)
+            },
+            self.ask_stop(),
+            self.tick(),
+            self.expire(),
+        }
+    }
+
+    // --- What must hold
+
+    // No two agents believe they have the same turn.
+    fn one_believer(self) -> Bool {
+        all a: Session,
+        b: Session {
+            a == b || self.agents[a].turn == 0 || self.agents[a].turn != self.agents[b].turn
+        }
+    }
+
+    // The holder is always the machine the latest granted prompt came from.
+    fn holder_prompted(self) -> Bool {
+        match self.holder {
+            None => true,
+            Some(s) => match self.latest {
+                None => false,
+                Some(p) => self.owner[p] == s
+            },
+        }
+    }
+
+    // A prompt or a stop makes at most one turn, so a retry never does it twice.
+    fn one_turn_each(self) -> Bool {
+        self.turn <= self.granted.len() + self.stops
+    }
+
+    // A turn is released only by its own prompt's end.
+    fn ended_rightly(self) -> Bool {
+        match self.latest {
+            None => true,
+            Some(p) => !self.ended || p in self.over
+        }
+    }
+
+    // What the server has heard is over does not get the turn back.
+    fn over_stays_over(self) -> Bool {
+        match self.latest {
+            None => true,
+            Some(p) => self.holder == None || !(p in self.closed),
+        }
+    }
+
+    fn withdrawn_stays_out(self) -> Bool {
+        all p in self.withdrawn {
+            !self.granted.contains_key(p)
+        }
+    }
+
+    fn no_blind_takeover(self) -> Bool {
+        !self.blind
+    }
+
+    fn no_late_takeover(self) -> Bool {
+        !self.late
+    }
+
+    fn no_unasked_takeover(self) -> Bool {
+        !self.unasked
+    }
+
+    fn no_unaware_takeover(self) -> Bool {
+        !self.unaware
+    }
+
+    fn refused_stays_private(self) -> Bool {
+        self.uploaded <= self.started
+    }
+
+    // A session known to have lost its turn does nothing until its person types.
+    fn stopped_rests(self) -> Bool {
+        all s: Session {
+            !(self.agents[s].lost && self.agents[s].heard && self.agents[s].running)
+        }
+    }
+
+    // An agent never works on a prompt the server was not asked about.
+    fn works_openly(self) -> Bool {
+        all s: Session {
+            match self.agents[s].cur {
+                None => true,
+                Some(q) => !self.agents[s].running
+                || self.granted.contains_key(q)
+                || q in self.withdrawn
+                || exists m in self.net {
+                    match m {
+                        Claim { p, s: _, seen: _, cont: _, kind: _, soon: _ } => p == q,
+                        _ => false
+                    }
+                },
+            }
+        }
+    }
+
+    // No agent waits for a claim whose id is already finished, which must fail.
+    fn claims_can_win(self) -> Bool {
+        all s: Session {
+            match self.agents[s].cur {
+                None => true,
+                Some(p) => !(self.agents[s].waiting && p in self.over),
+            }
+        }
+    }
+
+    fn turns_go_up(self, next: State) -> Bool {
+        next.turn >= self.turn
+    }
+
+    fn grants_stay(self, next: State) -> Bool {
+        all p in self.granted.keys() {
+            next.granted.contains_key(p) && next.granted[p] == self.granted[p]
+        }
+    }
+
+    // A turn whose agent is not working does not stay held, even if nothing said
+    // that it never started.
+    fn idle_lets_go() -> Temporal {
+        all s: Session {
+            leads_to(
+                fn(x: State) {
+                    x.holder == Some(s) && !x.agents[s].running
+                },
+                fn(x: State) {
+                    x.holder != Some(s) || x.agents[s].running
+                }
+            )
+        }
+    }
+
+    // An agent that a takeover or stop is meant for ends its turn, with or
+    // without a turn of its own.
+    fn loser_stops() -> Temporal {
+        all s: Session {
+            leads_to(
+                fn(x: State) {
+                    x.agents[s].running && x.turn > x.agents[s].since && x.holder != Some(s)
+                },
+                fn(x: State) {
+                    !x.agents[s].running || x.turn == x.agents[s].since || x.holder == Some(s)
+                }
+            )
+        }
+    }
+}
