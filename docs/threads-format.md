@@ -283,10 +283,14 @@ These are duties of the writing client. Nobody can check them from the log.
    belongs to that session. Receipts are shared across the replica's processes.
    An owner can queue a removal offline after a failed sync and sign it if
    no receipt is outstanding.
-   **At most one batch of content is sealed beyond the machine's newest entry in the
-   log**, 100 entries or 1 MiB, so a server that sends no receipts gets no more than that.
-   Refused entries count, but sealing the same text again does not.
-   **Neither limits a server that shows this member a history of its own**, with the
+   **At most one active batch of content is sealed beyond the machine's newest
+   entry in the log**, 100 entries or 1 MiB. Refused texts count once each until
+   retries stop under duty 8. A stopped text and the followers it blocks keep
+   their hashes but free their batch space for other sources.
+   A server giving no receipts gets at most one batch. A server that repeatedly
+   refuses seals can stop one source after another and collect more than one
+   batch under the same key, even without advancing the log.
+   **These limits do not stop a server that shows this member a history of its own**, with the
    removal left out and every receipt kept. See [a hidden removal](#a-hidden-removal).
    Nor one that holds a removal back from everyone, the owner too: until it is in the
    owner's log, the others keep writing under the old key.
@@ -318,7 +322,19 @@ These are duties of the writing client. Nobody can check them from the log.
    the same `n`. Retrying anything sealed after it also requires sealing again at
    the original `n`, since each names the entry before it in `prev`. **The producer
    changes only once the log shows another entry at that `n`** that this machine
-   did not seal.
+   does not recognize. A local drop can leave such an entry in flight.
+   For content refused as `Full`, retry the same bytes, including followers
+   refused because the preceding entry did not fit. Count refused batches
+   toward the three tries per connection. If the thread key changed, seal
+   again under the current key, keeping the old hash.
+   **Stop before a ninth possible seal of a waiting text.** Keep the hashes
+   of all eight, even after a restart. Hold later texts from that source.
+   When the log settles a place, a seal at the next place with a different
+   `prev` can no longer be valid. Discard it and retry if there is room.
+   Older copies can lack those headers, so an unknown predecessor still counts.
+   Only a person may drop a stopped text. Discard its already sealed followers
+   with it so none can be retried at a different place. Keep the local event
+   numbers to recognize repeated input.
 
 **A refusal proves nothing.** A dishonest server may have kept the signed entry, and it can
 still appear in the log. Duty 8 makes sure that **only one of the two ever does**: rule 5
@@ -516,8 +532,10 @@ previous key does not open or match, it is not used, and the person is told that
 entries stay unreadable. Recording goes on, since the current key is good.
 
 The owner's machine changes the key at its next sync whenever a `member_key` is
-newer than the last change. It does so before it sends `closed`, and never after, when
-a `key_changed` can only be refused. **While a removal or a cancelled invite is
+newer than the last change. A join seen before sending `closed` displaces the
+queued close so the key can change first. An already sent close can still reach
+the log. After that, a `key_changed` can only be refused.
+**While a removal or a cancelled invite is
 [not finished](#writing-entries), it seals no `key_changed`**, whatever join calls for one:
 that would give a key to whoever used the invite. The removal brings the new key.
 
@@ -657,7 +675,7 @@ Not the text, names, labels, or what a content entry is. It does see:
 
 | It can | What limits it |
 |---|---|
-| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. If the server gives no receipts, or shows the log only up to some entry, a member seals one more batch at most ([Writing](#writing-entries), 3) and sees an outage. **After a removal, "one batch" needs both: a server that keeps one history, and the removal already in the owner's log.** Otherwise the server can hold the removal back from everyone, and the others keep writing under the old key. Only the owner's machine then says that it waits |
+| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. A server that gives no receipts gets at most one more batch. Repeated refusals can free batch space for other sources ([Writing](#writing-entries), 3). **The one-batch limit after removal assumes a single history, the removal already in the owner's log and no batch space freed by stopped sources.** If the server withholds the removal even from the owner, the others keep writing under the old key. Only the owner's machine then says that it waits |
 | Show members different histories, **each going on for as long as it likes** | The two can never be joined: an entry whose author had seen past the split fails rule 7 on the other side. But each is valid, with a receipt for every entry, and to a member it looks as if the others were silent. **Only comparing log hashes over another channel shows it**, so `duet thread status` prints the log hash, at any `seq` two people agree on. The worst case is [a hidden removal](#a-hidden-removal) |
 | Choose the order of entries by different authors | Not before something the author had seen, and not within one producer |
 | Say an entry was refused when it was not | One log can hold only the refused entry or its retry, [never both](#writing-entries). Each can be shown to a different side. That is two histories, as above |
@@ -743,7 +761,8 @@ spock check --max-memory 16G docs/specs/thread_members.spock
 ```
 
 - What must hold is what is said above of whoever has seen the removal, of the owner, of
-  one batch, and of comparing.
+  one batch, and of comparing. The model does not cover freeing batch space
+  when a source stops after repeated refusals.
 - Each `bug_` model leaves out one rule, and then something of that breaks: the key change
   inside the removal, a new key each time, cancelling the invites, the hold after a removal
   and after a cancellation, what ends it, the limit of one batch, the key of the log as

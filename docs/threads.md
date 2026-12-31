@@ -79,7 +79,8 @@ duet thread leave THREAD [--undo]      # this machine only: the owner still has 
 duet thread remove THREAD MEMBER       # owner: drop a member, change the key
 duet thread remove THREAD --give-up    # owner: give up all that is not in the log, once named
 duet thread redact THREAD SEQ          # your own entry, or any as owner
-duet thread close THREAD               # owner: no more appends or joins
+duet thread drop THREAD ITEM           # discard a stopped local entry and its sealed followers
+duet thread close THREAD               # owner: confirm leaving pending entries local, then end writes and joins
 duet thread delete THREAD [--server]   # local copy, or the server's
 ```
 
@@ -97,10 +98,16 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   invite is used, cancelled or over.
 - `invite`, `remove`, `close`, `delete --server` and redacting someone else's
   entry are the owner's, and need an interactive terminal. So do `join`,
-  `stop`, `redact` of your own entry, `delete` of the local copy and `leave --undo`,
+  `stop`, `drop`, `redact` of your own entry, `delete` of the local copy and `leave --undo`,
   since an agent must not turn sharing on again. Each asks there
   before acting, and refuses when input or output is piped or when any ancestor
   of the process is a known agent.
+- `close` tells the owner how many local entries still await the log. Sync first to
+  share them, or confirm that any still pending when the thread closes will never be
+  shared. If the set changes before close is queued, confirm again. While close is
+  queued this machine takes no new notes and sends no more content. Entries already
+  sent can still arrive. Run `close` again after interruption to follow the queued
+  request. If a join displaces it, check status before deciding again.
 - **Deleting the owner's local copy ends the owner's role for good**, since nobody is left
   to invite them back. `delete` says so and offers `close` first.
 - `create` in a terminal makes an empty thread and records no session. An agent
@@ -114,16 +121,25 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   from 1 for that producer. Each gets a receipt, such as
   `{"n":7,"seq":412,"status":"stored"}`, or `duplicate` or `refused`, or `waiting` for
   one that is on this machine and not in the log yet. What the server refuses stays
-  here with the reason. After eight refused seals of one note, this machine
-  stops retrying it and holds later notes from that producer until one of
-  those seals appears in the log. This keeps every seal recognizable even
-  if the server logs the first one after refusing the last.
+  here with the reason. When space runs out, the next sync tries the same bytes
+  again. A change of key while waiting for space requires a new seal.
+- After eight refused seals that the log has not ruled out, retries stop for that
+  note and later notes from its source. This machine keeps every possible hash.
+  Other sources can still send. `status THREAD` and the `waiting` answer show the
+  local item number. Sync can settle the note or rule out seals by showing which
+  predecessor was logged. An honest server that refused every attempt will
+  have nothing to show for that note. A stop can last indefinitely.
+- A person can use `drop` with that local item number to discard the note and
+  any already sealed followers from its source. Check the count before agreeing.
+  Those followers cannot safely move up a place. Later unsealed notes can go out
+  on the next sync. Repeating a dropped input number will not record it again.
+  Dropping cannot recall anything already sent.
 
 The agent's tools in `duet mcp` are `thread_create`, `thread_join` (a thread
 id this machine has already joined, never a link), `thread_read`,
 `thread_post` (a note), `thread_status` and `thread_leave`.
 
-No tool invites, removes, redacts, closes, deletes or stops a teammate's turn.
+No tool invites, removes, redacts, drops local entries, closes, deletes or stops a teammate's turn.
 An invite opens the whole thread, so an agent steered by injected text must not
 be able to issue one by accident.
 
@@ -177,18 +193,19 @@ The server gives each accepted entry the next `seq`, and that is the thread's
 order. Each harness session or script is a **producer** with its own counter
 `n`. Member, producer and `n` together identify an entry.
 
-An entry is encrypted and signed once, when it enters the outbox, and those
-exact bytes are resent until acknowledged. The server compares hashes: the same
+Each seal fixes the bytes sent. If the reply is lost or the server is full,
+duet can send those exact bytes again. The server compares hashes: the same
 entry answers `duplicate`, and a different one with the same member, producer and `n` is
 refused. A refusal is only the server's word: the entry may still appear later. So a retry
 takes the same `n` of the same producer, and only one of the two can ever be in the log.
 Otherwise the refused one could be logged after its retry was redacted, and bring the text
 back. A machine goes on under a new producer only once the log shows an entry there that it
-did not write, as it can after a restore from a backup.
+does not recognize, as it can after a restore from a backup or a local drop.
 
-An entry queued under an old key when the key changes is sent as it is. Its
-author is still a member, and members keep old keys to read history. The cost is
-that whoever has the old key can read it too (see [Encryption](#encryption)).
+A queued entry can still be sent under its original key after a key change.
+Whoever has that key can read it too (see [Encryption](#encryption)). A note
+that was refused for lack of space is sealed again under the new key, in
+the same place. The old seal may already be with the server.
 
 A CRDT is not needed. Entries never change, so one server assigning order is
 enough, and an offline machine only queues.
@@ -199,7 +216,9 @@ SQLite in `$XDG_DATA_HOME/duet/threads/<id>/` (else `~/.local/share/...`),
 directory `0700`, files `0600`, as for recordings:
 
 - `entries`: the replica, in `seq` order.
-- `waiting`: redacted entries not yet encrypted. They wait while this machine catches up
+- `waiting` keeps local text until it reaches the log or is dropped. It includes
+  sealed notes awaiting space, stopped notes and their followers, and any left
+  local by close. New notes wait unsealed while this machine catches up
   to where the server says its log is, while a full batch is encrypted and not yet in
   the log, and on the owner's machine from when a removal or key change is queued until the
   log shows that it is done, however often it is refused. For a removal or a cancelled
@@ -207,8 +226,9 @@ directory `0700`, files `0600`, as for recordings:
   would be sealed under a key that one of them holds. They count toward the outbox's limit.
 - `hold`: on the owner's machine, the removal or key change that is not done, and who was in
   the thread when the removal was queued. Whoever joins later is removed too.
-- `outbox`: encrypted entries not yet acknowledged, each with the harness's own
-  id for the event it came from, so a hook that runs twice records once.
+- `outbox` keeps signed entries until the log shows them, including hashes and
+  bodyless headers of refused content. Stopped sources free batch space but
+  their notes still count against local storage limits.
 - `cursors`: per agent session, how far that agent has read, plus ranges it
   skipped.
 - `bindings`: which harness sessions record to this thread.

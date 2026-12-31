@@ -276,7 +276,9 @@ valid:
 - After a crash between the accepted `member_key` and the opened record, the joiner
   carries on without the link.
 - A server gives receipts for entries that it does not show: the client seals nothing more. A
-  server gives no receipts, or refuses everything: the client stops after one batch.
+  server giving no receipts gets one batch. Retrying the same texts counts once.
+  After eight refused seals stop a source, another source can use the batch space.
+  All original seals are still recognized if they arrive later.
 - **A server shows one member a history without a removal**, with a receipt for each entry and
   each entry in its place: that member goes on sealing, batch after batch, the removed one
   reads it, and nothing marks what the removed one writes. The log hash at the removal's
