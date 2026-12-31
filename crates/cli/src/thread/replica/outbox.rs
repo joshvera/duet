@@ -27,8 +27,8 @@ pub(super) const CONTROL: &str = "duet:control";
 const MAX_WAITING: u64 = 5_000;
 const MAX_WAITING_BYTES: u64 = 16 << 20;
 
-/// Refused entries that are remembered for one place. If the log shows one
-/// that was forgotten, it counts as someone else's.
+/// Keep every seal of a waiting text. At this limit stop sealing it,
+/// since even the oldest refusal can still be the entry in the log.
 const MAX_REFUSED: usize = 8;
 
 /// Something to record.
@@ -233,8 +233,8 @@ impl Replica {
     }
 
     /// Whether what waits here cannot be sealed for now, for a reason that
-    /// this connection alone does not end: a whole batch was refused, or the
-    /// thread's current key is not here.
+    /// this connection alone does not end: a full batch, exhausted retries
+    /// or a missing thread key.
     pub(crate) fn is_stuck(&mut self) -> anyhow::Result<bool> {
         self.write(|tx, state| {
             let on_its_way: bool = tx.query_row(
@@ -249,7 +249,7 @@ impl Replica {
             let (count, bytes) = beyond(tx, None)?;
             let is_full = count >= BATCH_ENTRIES as u64
                 || bytes + duet_protocol::thread::limits::MAX_ENVELOPE as u64 > BATCH_BYTES as u64;
-            Ok(!on_its_way && (!has_key || is_full))
+            Ok(!on_its_way && (!has_key || is_full || next_text(tx)?.is_none()))
         })
     }
 
@@ -323,19 +323,14 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
         // The invite had an older key: wait for the owner's machine.
         return Ok(false);
     }
-    let next: Option<(i64, String, i64, String)> = tx
-        .query_row(
-            "SELECT id, source, turn, body FROM waiting
-             WHERE id NOT IN
-                 (SELECT item FROM outbox WHERE item IS NOT NULL AND refused IS NULL)
-             ORDER BY id LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )
-        .optional()?;
-    let Some((item, source, turn, body)) = next else {
+    let Some(item) = next_text(tx)? else {
         return Ok(false);
     };
+    let (source, turn, body): (String, i64, String) = tx.query_row(
+        "SELECT source, turn, body FROM waiting WHERE id = ?1",
+        [item],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
     if !fits_the_batch(tx, item, body.len())? {
         return Ok(false);
     }
@@ -349,6 +344,26 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
     };
     seal_one(tx, state, draft)?;
     Ok(true)
+}
+
+/// A stopped text also blocks its successors, which cannot take its
+/// producer number. Earlier texts and other sources can still make progress.
+fn next_text(tx: &Transaction<'_>) -> rusqlite::Result<Option<i64>> {
+    tx.query_row(
+        "WITH stopped AS (
+             SELECT source, item FROM outbox
+             WHERE item IS NOT NULL AND refused IS NOT NULL
+             GROUP BY source, item HAVING count(*) >= ?1
+         )
+         SELECT id FROM waiting
+         WHERE id NOT IN (SELECT item FROM outbox WHERE item IS NOT NULL AND refused IS NULL)
+           AND NOT EXISTS (SELECT 1 FROM stopped
+                           WHERE source = waiting.source AND item <= waiting.id)
+         ORDER BY id LIMIT 1",
+        [int(MAX_REFUSED as u64)],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 /// Duty 3, second half: at most one batch of texts is sealed beyond this
@@ -528,7 +543,7 @@ fn refused(tx: &Transaction<'_>, entry: &Hash, why: &str) -> anyhow::Result<()> 
         "DELETE FROM outbox WHERE id IN (
              SELECT id FROM (
                  SELECT id, row_number() OVER (PARTITION BY producer, n ORDER BY id DESC) AS age
-                 FROM outbox WHERE source = ?1 AND refused IS NOT NULL)
+                 FROM outbox WHERE source = ?1 AND item IS NULL AND refused IS NOT NULL)
              WHERE age > ?2)",
         params![source, int(MAX_REFUSED as u64)],
     )?;

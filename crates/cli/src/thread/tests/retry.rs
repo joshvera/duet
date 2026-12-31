@@ -310,16 +310,72 @@ fn every_entry_that_changes_the_key_makes_a_new_one() {
 #[test]
 fn a_server_that_refuses_for_ever_does_not_fill_the_disk() {
     let dir = Dir::new();
-    let (paper, _, mut bob) = alice_and_bob(&dir);
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
     note(&mut bob, "one", START).unwrap();
-    for _ in 0..50 {
+    for _ in 0..8 {
         let sent = sealed(&mut bob);
         assert_eq!(sent.len(), 1);
         refuse_all(&mut bob, &sent);
     }
+    note(&mut bob, "two", START).unwrap();
+    assert!(sealed(&mut bob).is_empty(), "no ninth seal or skipped slot");
+    assert!(bob.is_stuck().unwrap());
+    assert_eq!(bob.unsent().unwrap(), 2);
+    let other = duet_protocol::thread::body::Content::Note {
+        at: None,
+        text: "other".into(),
+    };
+    let event = Event {
+        source: "other".into(),
+        n: None,
+        turn: 0,
+        body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
+    };
+    bob.record(&event, START).unwrap();
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["other"]);
     let file = rusqlite::Connection::open(bob.dir().join("thread.db")).unwrap();
     let count = "SELECT count(*) FROM outbox";
     let rows: i64 = file.query_row(count, [], |row| row.get(0)).unwrap();
-    assert!(rows <= 10, "{rows}");
-    drop(paper);
+    assert_eq!(rows, 8);
+}
+
+#[test]
+fn the_oldest_refused_seal_still_identifies_the_erased_note() {
+    for attempts in [8, 9] {
+        let dir = Dir::new();
+        let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+        note(&mut bob, "original", START).unwrap();
+        let first = sealed(&mut bob).remove(0);
+        for attempt in 1..=attempts {
+            let sent = sealed(&mut bob);
+            if attempt <= 8 {
+                assert_eq!(sent.len(), 1);
+            }
+            for entry in &sent {
+                assert_eq!(header(entry).id, header(&first).id);
+            }
+            refuse_all(&mut bob, &sent);
+        }
+
+        // Only the first seal was logged. Bob first sees it without its body.
+        assert!(matches!(paper.take(&first).outcome, Outcome::Stored { .. }));
+        paper.show(&mut alice);
+        let seq = alice.state().seq();
+        alice.redact(seq, START).unwrap();
+        paper.sync(&mut alice);
+        let original = &mut paper.log[seq as usize - 1];
+        *original = Envelope::parse(original).unwrap().bytes_without_body();
+        let mut bob = Replica::open(&bob.dir(), bob.thread()).unwrap();
+        paper.show(&mut bob);
+        assert!(notes(&bob).is_empty());
+        paper.sync(&mut bob);
+        paper.show(&mut alice);
+        assert_eq!(
+            notes(&alice),
+            Vec::<String>::new(),
+            "after {attempts} attempts"
+        );
+        assert_eq!(bob.unsent().unwrap(), 0);
+    }
 }

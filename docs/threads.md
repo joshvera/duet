@@ -114,7 +114,10 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   from 1 for that producer. Each gets a receipt, such as
   `{"n":7,"seq":412,"status":"stored"}`, or `duplicate` or `refused`, or `waiting` for
   one that is on this machine and not in the log yet. What the server refuses stays
-  here with the reason and is tried again later, so no text is lost.
+  here with the reason. After eight refused seals of one note, this machine
+  stops retrying it and holds later notes from that producer until one of
+  those seals appears in the log. This keeps every seal recognizable even
+  if the server logs the first one after refusing the last.
 
 The agent's tools in `duet mcp` are `thread_create`, `thread_join` (a thread
 id this machine has already joined, never a link), `thread_read`,
