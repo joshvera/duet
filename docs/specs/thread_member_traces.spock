@@ -1,0 +1,85 @@
+// What recorded runs of real clients are checked against
+// (crates/cli/src/thread/tests/members), with a server that is the attacker of
+// thread_members.spock. Every rule is on, and what must hold is what holds there. It is
+// only checked along a run: with this many notes, a search of all states would take too
+// long.
+const LEAKED: Bool;
+const FORKS: Bool;
+
+use thread_members as rules {
+    const NOTES = 250;
+    const TRIES = 9;
+    const CHANGES = 9;
+    const BATCH = 100;
+    const WRITERS = {Owner, Bob, Carol};
+    const CANCELS = 9;
+    const CAROL = true;
+    const LEAKED = LEAKED;
+    const FORKS = FORKS;
+    const FORGE = true;
+    const KEY_INSIDE = true;
+    const FRESH_KEY = true;
+    const CANCEL_INVITES = true;
+    const HOLD = true;
+    const HOLD_BY_NAME = true;
+    const LIMIT_AHEAD = true;
+    const KEY_AS_SEEN = true;
+    const CHECK_MEMBER = true;
+    const CHECK_SEEN = true;
+    const CHECK_LISTS = true;
+    const COMPARE_AFTER = true;
+    const DROPS = Late;
+}
+
+// Carol has the invite, and Mallory does not.
+model removal {
+    const LEAKED = false;
+    const FORKS = true;
+    init = rules::State::init;
+    next = rules::State::next;
+    invariants = [
+        rules::State::removal_shuts_out,
+        rules::State::removal_shuts_out_guest,
+        rules::State::owner_is_safe,
+        rules::State::cancelled_link_is_dead,
+        rules::State::compared_is_safe,
+        rules::State::removed_is_silent,
+        rules::State::split_is_silent,
+        rules::State::nobody_thrown_out,
+        rules::State::guest_is_carol,
+    ];
+    deadlock = false;
+}
+
+// Mallory has the invite's link too, and may join with it.
+model leaked_link {
+    ..removal;
+    const LEAKED = true;
+    invariants = [
+        rules::State::removal_shuts_out,
+        rules::State::only_early_guests,
+        rules::State::owner_is_safe,
+        rules::State::cancelled_link_is_dead,
+        rules::State::compared_is_safe,
+        rules::State::removed_is_silent,
+        rules::State::split_is_silent,
+        rules::State::nobody_thrown_out,
+    ];
+}
+
+// The server only withholds: there is one history.
+model one_history {
+    ..removal;
+    const FORKS = false;
+    invariants = [
+        rules::State::one_batch,
+        rules::State::removal_shuts_out_guest,
+        rules::State::owner_is_safe,
+        rules::State::cancelled_link_is_dead,
+        rules::State::compared_is_safe,
+        rules::State::removed_is_silent,
+        rules::State::split_is_silent,
+        rules::State::nobody_thrown_out,
+        rules::State::guest_is_carol,
+    ];
+}

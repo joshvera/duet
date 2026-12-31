@@ -1,6 +1,6 @@
 # Shared thread format
 
-Status: draft, reviewed three times, [open points listed](#for-the-reviewer), nothing implemented.
+Status: draft, reviewed three times, [open points listed](#for-the-reviewer), implemented (T1).
 Date: 2026-12-30. Version 1.
 
 This fixes the bytes behind [shared threads](threads.md): what an entry is, what
@@ -837,15 +837,15 @@ A length is checked against its cap before anything is allocated.
 
 ## Crates
 
-None is added yet. Features were read in the published sources, whose checksums match
+All are added. Features were read in the published sources, whose checksums match
 `Cargo.lock` or the crates.io index, and the set below was built together once, for the
 first draft of the [test vectors](threads-vectors.md).
 
 | Crate | For | State |
 |---|---|---|
 | `p256` 0.14.0, `ecdsa` | Signatures | In the workspace with that feature. `Signer` uses RFC 6979. No independent audit, by its README |
-| `ecdsa` 0.17.1 or later | Behind `p256` | **`Cargo.lock` has 0.17.0, which is withdrawn.** Update it before T1 |
-| `sha2` 0.11.3 or later, `getrandom` 0.4, `secrecy` 0.10 | Hashes, randomness, secrets in memory | In the workspace. **`Cargo.lock` has `sha2` 0.11.2, which is withdrawn.** Update it before T1 |
+| `ecdsa` 0.17.1 or later | Behind `p256` | In `Cargo.lock` since T1. 0.17.0 is withdrawn |
+| `sha2` 0.11.3 or later, `getrandom` 0.4, `secrecy` 0.10 | Hashes, randomness, secrets in memory | In the workspace. `sha2` 0.11.2 is withdrawn, and `Cargo.lock` has had 0.11.3 since T1 |
 | `hkdf` 0.13.0 | Derivation | New to the workspace, already in `Cargo.lock` through `sheprd-tunnel` |
 | `chacha20poly1305` 0.11.0, `alloc`, `zeroize`, no defaults | XChaCha20-Poly1305 | New. `Cargo.lock` has only 0.10.1, through `snow`. One audit by NCC Group, by its README, of an earlier release |
 | `hpke` 0.15.3, `alloc`, `getrandom`, `nistp`, `chacha`, no defaults | Wrapping keys | New. Uses the same `p256`, `hkdf` and `chacha20poly1305` lines. `nistp` also builds `p384` and `p521`, so lock `p521` 0.14.1 or later. No paid audit; its README cites a review of 0.8 by Cloudflare |
@@ -866,9 +866,11 @@ first draft of the [test vectors](threads-vectors.md).
 
 Two independent reviews shaped this text. The second found no new attack on the format and
 asked for corrections to the redaction rule, the hold after a refused removal and T1's
-tests. A third review, of the design, then asked for duty 8, for a body that does not fit
+tests. The review of T1's code changed duties 3 and 4 and added the check of one's own keys in
+the log. A third review, of the design, then asked for duty 8, for a body that does not fit
 to count as missing, and for the plain account of [a hidden removal](#a-hidden-removal).
-All of these are in.
+All of these are in. A second review of T1 checked what the third one asked for again, in
+the text and in the code, and found it done.
 
 **A human cryptographer must review the format and its implementation before version 1 is
 released or used for any real thread.** T1 can be merged without that. **Until then the

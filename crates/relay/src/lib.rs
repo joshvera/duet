@@ -22,6 +22,7 @@ mod metrics;
 pub mod owner;
 mod room;
 mod session;
+pub mod thread;
 mod token;
 mod tools;
 mod web;
