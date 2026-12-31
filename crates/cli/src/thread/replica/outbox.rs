@@ -305,10 +305,14 @@ pub(super) fn is_behind_a_receipt(tx: &Transaction<'_>, state: &State) -> anyhow
 
 /// Seal the next waiting text, if there is one and it may be sealed now.
 fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bool> {
+    let me = meta(tx)?.me;
     if may_record(tx, state, now).is_err()
         || is_behind_a_receipt(tx, state)?
         || owner::held(tx)?.is_some()
-        || state.signing_key(meta(tx)?.me).is_none()
+        // Another process may have given up the removal since owner duties
+        // ran. That does not settle a join in the applied log.
+        || (me == MemberId::OWNER && state.key_is_older_than_a_join())
+        || state.signing_key(me).is_none()
     {
         return Ok(false);
     }

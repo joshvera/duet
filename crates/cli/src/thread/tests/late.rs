@@ -433,3 +433,27 @@ async fn whoever_used_a_cancelled_invite_is_out_with_the_next_sync() {
     world.sync(&mut bob).await.unwrap();
     assert_eq!(notes(&bob), ["after"]);
 }
+
+#[test]
+fn give_up_between_duties_and_seal_still_requires_the_new_key() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _, link) = start(&dir);
+    alice.remove(BOB, START).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    paper.show(&mut alice);
+    note(&mut alice, "held", START).unwrap();
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    let asked = other.unlogged().unwrap().unwrap();
+    alice.owner_duties(START).unwrap();
+    other.give_up(&asked).unwrap();
+    assert!(alice.state().key_is_older_than_a_join());
+    assert_eq!(
+        alice.seal(&|| START).unwrap(),
+        0,
+        "the join still needs a key"
+    );
+    paper.sync(&mut alice);
+    assert!(!alice.state().key_is_older_than_a_join());
+    assert!(paper.has(BOB));
+    assert_eq!(notes(&alice), ["held"]);
+}
