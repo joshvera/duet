@@ -1,11 +1,13 @@
 # Shared thread format
 
-Status: draft, reviewed twice, [open points listed](#for-the-reviewer), nothing implemented.
+Status: draft, reviewed three times, [open points listed](#for-the-reviewer), nothing implemented.
 Date: 2026-12-30. Version 1.
 
 This fixes the bytes behind [shared threads](threads.md): what an entry is, what
 is signed, hashed and encrypted, and how keys are made, shared and changed.
-Changing any of it after T1 means a new version, so it is reviewed first.
+The [test vectors](threads-vectors.md) and the tests it needs have their own page.
+It may still change until [a human cryptographer has reviewed it](#for-the-reviewer), which
+has to happen before release. After that, any change means a new version.
 [threads.md](threads.md) says what threads do and why. Where the two differ on
 the format, this document wins.
 
@@ -31,8 +33,11 @@ positions, receipts, sync), only the entries and key records they carry.
 - `‖` joins bytes. Integers are unsigned and big-endian: `u8`, `u16`, `u32`, `u64`.
 - `L(p)` is the ASCII text `duet/thread/v1/`, then `p`, then one zero byte. No
   label is a prefix of another. Every hash, signature, derivation and associated
-  data that this format defines starts with its own. HPKE uses the labels of RFC 9180
-  inside, and ours in its `info`.
+  data that this format defines starts with one. Each label has one use, except `body`,
+  `previous` and `invite-wrap`: each of these is in the `info` of the HKDF that derives a
+  key, and also begins the associated data of what is sealed with that key. The two go
+  into different functions, so neither can stand in for the other. HPKE uses the labels
+  of RFC 9180 inside, and ours in its `info`.
 - `H(x)` is SHA-256.
 - `T` is the thread id, 16 random bytes, written as 32 lowercase hex digits.
 - `KDF(ikm, p, c)` is HKDF-SHA256 (RFC 5869) with no salt, input key `ikm`,
@@ -113,6 +118,9 @@ log hash s   = H(L("log") ‖ T ‖ u64 s ‖ log hash s-1 ‖ entry hash of s)
 
 - Signing `L("entry") ‖ header` with ECDSA-SHA256 is the same operation, and is how
   `p256`'s `Signer` is called.
+- **People compare all 32 bytes of a log hash**, shown as 64 hex digits and never cut. A
+  short one could be matched on purpose: a member who helps the server can sign as many
+  entries as it takes.
 - An entry without a body has a sealed body of zero length. Its `body_hash` is then
   the constant `H(L("sealed"))`, so "has no body" and "its body was erased" can
   always be told apart. On the wire and in storage, an erased or withheld body is
@@ -150,6 +158,10 @@ in `duet-protocol`. For the format, only this matters:
 - It is untrusted text for every reader, also after it verifies.
 - Trailing spaces are allowed. Version 1 does not pad, but a later client can hide
   sizes this way and older ones will read it.
+- **A body in which any object has the same name twice is unreadable**, at every depth,
+  names compared after their escapes are undone, and whether or not the reader knows the
+  name. JSON parsers differ in which value they take, so two members could read two texts
+  under one signature. This holds for every kind of body, for all of version 1.
 - A body that does not open or parse stays in the log and is shown as unreadable.
   The server cannot check this, so it is not a reason to refuse an entry.
 
@@ -177,8 +189,8 @@ A **known** type here means one of the eight in [Types](#types), for as long as 
 lasts. Types `0x02` to `0x0f` are judged by these ten rules alone, for ever, also by a
 later duet that knows what they are.
 
-1. The envelope is at most 65,536 bytes and `P` at most 3,785. It parses with nothing
-   left over, and `P` is exactly what a known type needs.
+1. `P` is at most 3,785, and exactly what a known type needs. The header and the
+   signature are there in full.
 2. `version` is 1 and `thread` is `T`.
 3. `type` is `created` exactly when `s` is 1.
 4. `member` is `keyed`. Two exceptions: `created` is by member 1, and `member_key` is by
@@ -191,8 +203,17 @@ later duet that knows what they are.
 8. `key` was the current key number at `seen_seq`. For `created` it is 1.
 9. If the thread is closed, the type is `redacted` or `member_removed`.
 10. For content, `created` and `member_added`, `body_hash` is not `H(L("sealed"))`. For the
-    other known types it is. A body that is **present** matches `body_hash` and is at
-    least 40 bytes, and at most 1,064 for `created` and `member_added`.
+    other known types it is.
+
+**The body itself is not among them.** The log hash does not cover it, so if a bad one made
+an entry invalid, two clients with the same log hash could disagree on whether the log is
+valid, and one damaged body would stop everyone who fetches it. What follows the signature
+**fits** if the length is that of the bytes after it, the envelope is at most 65,536 bytes,
+and the body matches `body_hash` and has at least 40 bytes, and at most 1,064 for `created`
+and `member_added`. [Below](#what-each-side-does-with-them) is what happens if it does not.
+
+The signature is outside the log hash too, but it stays a rule: without it, nothing says who
+wrote the entry. So a damaged signature does stop the clients that receive it.
 
 `turn` is not checked, since only the server could say what it should be.
 
@@ -219,18 +240,19 @@ later duet that knows what they are.
 
 ### What each side does with them
 
-**The server checks all of it before it stores anything**, and also refuses an entry
-that should have a body and comes without one. Its own limits, a thread that has ended,
-and types it does not know are further reasons not to store an entry. They never make a
-stored one invalid.
+**The server checks all of it before it stores anything**, and also refuses an entry whose
+body does not fit, or that should have one and comes without. Its own limits, a thread
+that has ended, and types it does not know are further reasons not to store an entry. They
+never make a stored one invalid.
 
 So with an honest server nothing can fail on a client. A client that sees an invalid
 entry stops applying the log there, stops sending, keeps recording locally, and
 tells its person that this server showed an invalid or a second history. It never
 skips the entry and goes on, because every later right and key depends on it.
 
-**A missing body is not an invalid entry.** The log goes on, and the body counts as
-"withheld by the server" until a `redacted` entry for it arrives.
+**A missing body is not an invalid entry, and one that does not fit is a missing one.**
+A client drops it unread. The log goes on, and the body counts as "withheld by the server"
+until a `redacted` entry for it arrives. A client may fetch it again.
 
 **On connecting**, each side names its last `seq` and log hash. If the hashes at the lower
 of the two differ, there are two histories. If they agree and the server is behind, it
@@ -254,36 +276,70 @@ These are duties of the writing client. Nobody can check them from the log.
    outbox insert, since several processes share a replica.
 2. **Nothing is sent before it is on disk**, with every key it depends on. That holds for
    `created` above all: key 1 is wrapped for nobody.
-3. **Once a receipt names a `seq`, nothing more is sealed** until the log is applied up to
-   there and has that entry at that place. Otherwise a server could take a member's
-   entries and never show them the removal that came before.
+3. **Nothing is sealed until the log is applied up to where the server says it is**: the
+   `seq` it names on connecting, and every `seq` a receipt names, with that entry at that
+   place. Otherwise text written offline goes out under a key that someone who was removed
+   since still holds, or under the one in a used invite. It also stops a server
+   from giving receipts for a log that it does not show.
    **At most one batch of content is sealed beyond the machine's newest entry in the
    log**, 100 entries or 1 MiB, so a server that sends no receipts gets no more than that.
    Refused entries count, but sealing the same text again does not.
-4. **Once the owner's machine has queued a `member_removed` or `key_changed`, it seals no
-   other body.** Until that entry is in the log, rule 8 allows only the old key, which the
-   removed member holds. The hold is on disk, and ends when the log shows:
-   - for a removal, everyone it removes as `removed`, by this entry or another;
-   - for a key change, or a removal that only cancels invites, any later key as current.
+   **Neither limits a server that shows this member a history of its own**, with the
+   removal left out and every receipt kept. See [a hidden removal](#a-hidden-removal).
+   Nor one that holds a removal back from everyone, the owner too: until it is in the
+   owner's log, the others keep writing under the old key.
+4. **Once the owner's machine has queued a removal, it seals no other body**, and the same
+   goes for a `key_changed`. A removal is queued when the person confirms it, before
+   anything is sent: the wish and the hold are one database transaction, whether or not the
+   entry can be sealed yet. Until it is in the log, rule 8 allows only the old key, which
+   the removed member holds. The hold ends when the log shows:
+   - for a removal, everyone it removes and every invite it cancels as `removed`, by this
+     entry or another. An open invite can hold a key that the hold is there to leave
+     behind, and whoever used it meanwhile [is removed too](#removing-a-member);
+   - for that and for a key change, also any later key as current;
+   - in a closed thread, which takes no key change, only that everyone named is `removed`.
 
+   **Until then the machine goes on trying, and does not only hold.** The entry is sent, and
+   sealed again after each refusal, against the log as it is by then. That holds for a
+   removal that only cancels invites as well: it is finished only when each invite **and
+   whoever used it** is gone. Another key change does not end it.
    **A refusal never ends it.** Only the person can, by giving the removal up.
+   **With the hold, the machine stores who was `keyed` when the removal was queued**, and
+   which invites it cancels. A restart must not forget it.
 5. What waits under 3 or 4 stays on the machine unsealed, within the outbox's limits.
 6. Each machine writes control entries under a producer of their own, so a refused one
    holds back no content.
 7. The clock is read before each entry is sealed and before each is sent. After
    [the end](#the-end-of-a-thread) neither happens.
+8. **What is sealed after a refusal takes the refused entry's place**: the same producer and
+   the same `n`. Everything sealed after the refused one is sealed again too, each at the
+   `n` it had, since each names the entry before it in `prev`. **The producer changes only
+   once the log shows another entry at that `n`** that this machine did not seal.
 
-**A refusal proves nothing.** A refused entry does not use up its `n`, and the next may
-take it. But a signed entry can still appear later, since a dishonest server may have
-kept it. So a retry has to be safe if both exist: it uses a new thread key, and names
-at least every removed member that the refused one named. The owner's machine can open
-either, since each key is wrapped for the owner too. A removal that was given up can still
-take effect in the same way, and the person is told so.
+**A refusal proves nothing.** A dishonest server may have kept the signed entry, and it can
+still appear in the log. Duty 8 makes sure that **only one of the two ever does**: rule 5
+gives each `n` of a producer to one entry. Under a new producer both would be valid. The
+server could then wait until the second was redacted, log the refused one, and so bring the
+erased text back, on every machine and for good.
+
+Either may still be the one that is logged. So the second one has [a key of its
+own](#changing-the-key). Otherwise whoever sees the one would write under a key that the
+other gave to someone else. A removal that is sealed again names at least every removed
+member that the refused one named, and [whoever joined since](#removing-a-member). The
+owner's machine can open either, since each key is wrapped for the owner too. If the
+refused entry is the one that appears, what was sealed in its place is dead, and what
+followed is sealed again after the one that is there. Giving a removal up drops every
+control entry of this machine that is not in the log, also an invite or `closed`, since
+each names the one before it. The person is told which before they agree. A removal that
+was given up can take effect in the same way until this machine's next control entry is
+in the log, and the person is told so.
 
 **Entries sent again.** The same entry hash is answered with `duplicate` and changes
 nothing. Above all, the body is not stored again if it was redacted. A different entry
 hash for a known member, producer and `n` is refused. A replica restored from a backup
-can run into that. The machine then syncs and goes on under a new producer.
+can run into that. The machine then syncs, finds the other entry there, and goes on under a
+new producer. What still waited in that backup may have been logged since, and redacted
+since. The machine cannot tell, and shares it again.
 
 Rule 8 catches a client that uses an old key by mistake. An entry queued before its
 author saw a change is still valid, under the key of its time. A member who lies
@@ -356,8 +412,9 @@ except on loopback. Version 1 has no other way to reach a server. No entry names
 
 ### Joining
 
-Reading takes joining. The admission token alone never gives the key or a body, so a
-stolen link cannot be used without leaving a `member_key`.
+With an honest server, reading takes joining. The admission token alone never gives the key
+or a body, so a stolen link cannot be used there without leaving a `member_key`. Whoever
+also has the server's data [needs no join](#a-leaked-invite).
 
 1. The joiner connects with the admission token and says which address it dialled. A
    server that was not started with that name refuses here, before the invite is used
@@ -381,7 +438,9 @@ stolen link cannot be used without leaving a `member_key`.
 
 After a crash or a lost receipt the joiner sends the same `member_key` again, never new
 keys. If the token no longer works, it tries its signing key. If that is not known
-either, someone else used the invite: "already used, tell the owner".
+either, someone else used the invite: "already used, tell the owner". If the server
+refuses the entry for another reason, such as a full thread, the joiner keeps it and its
+keys and can send it again later.
 
 A joiner whose invite holds the current key reads and writes at once, whether or not
 the owner is ever online again. One whose invite has an older key reads up to the
@@ -403,6 +462,9 @@ H(L("fingerprint") ‖ T ‖ u16 member ‖ signing key ‖ ECDH key)
 
 People are shown its first 16 bytes, as eight groups of four lowercase hex digits, and
 never less. It is the only defence against a leaked link together with a dishonest server.
+So a machine shows its own from the keys on its disk, never from the log. **If the log has
+a `member_key` with other keys for its own member id, it stops there** and tells its person
+that someone else used the invite.
 
 **No proof that the joiner holds its private keys** is asked for. Someone who sends another
 person's public keys gains nothing: every signature covers the author's member id, every
@@ -422,7 +484,10 @@ challenge on. It picks the nonce at random for each attempt and accepts it once.
 
 ### Changing the key
 
-The new key's number is the header's `key` plus one.
+The new key's number is the header's `key` plus one. The key itself is random. **Every
+`key_changed` and `member_removed` that is queued makes its own, and never takes one from an
+earlier entry of either type, refused or only waiting.** The server can have given the
+earlier one to someone whom this entry removes.
 
 ```
 key change = commitment to the new key (32)
@@ -442,11 +507,15 @@ a new key. HPKE in base mode does not say who sent the key. The owner's signatur
 the whole header does.
 
 A member opens its copy, checks the commitment, then follows "previous key" back
-to key 1, checking each. One that cannot open its copy stops recording and says so.
+to key 1, checking each. One that cannot open its copy stops recording and says so. If a
+previous key does not open or match, it is not used, and the person is told that earlier
+entries stay unreadable. Recording goes on, since the current key is good.
 
 The owner's machine changes the key at its next sync whenever a `member_key` is
 newer than the last change. It does so before it sends `closed`, and never after, when
-a `key_changed` can only be refused.
+a `key_changed` can only be refused. **While a removal or a cancelled invite is
+[not finished](#writing-entries), it seals no `key_changed`**, whatever join calls for one:
+that would give a key to whoever used the invite. The removal brings the new key.
 
 ### Removing a member
 
@@ -460,12 +529,35 @@ everyone in either from then on, and deletes the records of the cancelled invite
 - An invite that is cancelled, or found expired and unused when the owner's machine
   syncs, goes in the first list. An expiry that only the server knows of does not
   bind a dishonest one. The key changes here too, for the same reason.
-- **Someone who joins at that moment is not thrown out.** They are `keyed` and no longer
-  `invited`, so the entry is refused. The owner's machine syncs, sends the removal again
-  at once without that person, and asks its own person only about them. The removal does
-  not wait for the answer, and [the hold](#writing-entries) lasts until it is in the log.
-  If the entry named nobody else, the key change that the join calls for takes its place.
-  Each invite can cause this only once.
+- **Whoever joins after the removal was queued is removed too.** They are `keyed` and no
+  longer `invited`, so the entry is refused. The owner's machine syncs and sends the
+  removal again at once, with a new key and with them in the second list. It can be the
+  removed member, with a leaked link and new keys. The same goes for whoever uses an invite
+  after its cancellation was queued, also if nobody else is being removed. That entry has a
+  removed member, so it cancels the other open invites as well.
+  Each invite can cause this only once, and [the hold](#writing-entries) lasts until the
+  log shows them all out.
+- **Whoever was there before is never removed for that.** What counts is who was `keyed` in
+  the log of the owner's machine when the first removal was queued, member by member. A
+  removal that was given up and is asked for again starts anew.
+- **That can hit an honest person**, long after they joined if the owner's machine had not
+  seen it. So it syncs before it asks its person to confirm, if it can reach the server. The
+  person is told who else was dropped, and is offered a new invite for them. An id is never
+  used again.
+- **It does not help if the link was used before the removal was queued.** Such a guest
+  counts as the invited person, gets every new key and reads on. The fingerprint is the only
+  defence there. A dishonest server cannot make a late guest an early one, but it can make
+  an early one late.
+
+What this protects, and what it does not, is [below](#a-removed-member), and was checked
+with [a model](#the-model-of-joining-and-removal).
+
+### Leaving
+
+**There is no entry for leaving.** `duet thread leave` only stops one machine from sharing and
+fetching. The log does not show it, and to everyone else that member is still `keyed`: they
+count toward the cap, every new key is wrapped for them, and their machine can come back.
+Whoever holds that machine's keys can read on. That ends only when the owner removes them.
 
 ### When the owner is gone
 
@@ -561,11 +653,12 @@ Not the text, names, labels, or what a content entry is. It does see:
 
 | It can | What limits it |
 |---|---|
-| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. Members who have not seen a removal go on writing under the old key. [Writing](#writing-entries), 3, limits it to one batch from each member: to go on, a member must be shown its own entry in the log, and with it the removal before it. Otherwise it sees an outage. Others see that it "had not seen the removal" |
-| Show members different histories | The two can never be joined: an entry whose author had seen past the split fails rule 7 on the other side. A server that keeps the sides apart for good looks like silence. Only comparing log hashes over another channel shows it, so `duet thread status` prints the log hash, at any `seq` two people agree on |
+| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. If the server gives no receipts, or shows the log only up to some entry, a member seals one more batch at most ([Writing](#writing-entries), 3) and sees an outage. **After a removal, "one batch" needs both: a server that keeps one history, and the removal already in the owner's log.** Otherwise the server can hold the removal back from everyone, and the others keep writing under the old key. Only the owner's machine then says that it waits |
+| Show members different histories, **each going on for as long as it likes** | The two can never be joined: an entry whose author had seen past the split fails rule 7 on the other side. But each is valid, with a receipt for every entry, and to a member it looks as if the others were silent. **Only comparing log hashes over another channel shows it**, so `duet thread status` prints the log hash, at any `seq` two people agree on. The worst case is [a hidden removal](#a-hidden-removal) |
 | Choose the order of entries by different authors | Not before something the author had seen, and not within one producer |
-| Say an entry was refused when it was not | Nothing. If the author then signs another with the same `n`, both are valid, and each can be shown to a different side. That is two histories, as above |
-| Drop bodies | Shown as "withheld" |
+| Say an entry was refused when it was not | One log can hold only the refused entry or its retry, [never both](#writing-entries). Each can be shown to a different side. That is two histories, as above |
+| Drop or damage bodies | Shown as "withheld" |
+| Damage a header or a signature | The client stops there, for good |
 | Keep what it was told to delete | Nothing. Erasure relies on an honest server |
 | **Move or end turns, mark entries `late`, and invent read positions** | Nothing. These are its word and are not signed. It can stop any agent's turn, as a teammate can |
 | Keep a thread open after its end | Clients stop by their own clocks, and nothing new is sealed |
@@ -586,17 +679,91 @@ too, and say so. That is intended, and the way on is a new thread.
   they arrive. Nothing sealed under a later key.
 - **With a dishonest server**: can also have its own entries placed just before the
   removal, but only after the `seen_seq` that the removal names, and only for
-  readers who have not applied the removal yet. Those entries are marked "arrived while
-  m3 was being removed". And as above, the removal can be hidden from some members.
+  readers who have not applied the removal yet. **Those readers see no mark at first.**
+  "Arrived while m3 was being removed" can be shown only once the removal itself is in
+  their log, and by then an agent may have acted on the entry.
+- **With a dishonest server that hides the removal**: goes on as a member, as below.
+- **It reads nothing by someone who has seen the removal**, whatever the server does, from
+  that person's next entry on. There is one exception: the removed member had also joined
+  as the guest before it was queued. To everyone, that looks like the invited person
+  joining, and only the fingerprint tells.
+- **It reads nothing that the owner's machine seals once the removal is queued**, with the
+  same exception, and only until the removal is given up. What was sealed before that, sent
+  or not, is under the old key.
+- **A cancelled link opens nothing that the owner's machine seals once the cancellation is
+  queued**, also if someone uses it before that is in the log, unless it is given up.
 - It cannot sign as anyone else. Knowing a thread key is never enough to write.
+
+### A hidden removal
+
+**A dishonest server can keep a removal from a teammate until the thread ends.** It splits
+the log just before the `member_removed`. The owner gets the one side. The teammate gets the
+other, which goes on with the teammate's own entries and those of the removed member. Every
+entry in it is valid, every receipt holds, and every duty of the writer is kept. So:
+
+- the removed member **reads everything that teammate writes** from then on, under the old
+  key, and not just one batch of it;
+- the teammate, and their agent, get what the removed member writes, as from a member and
+  **without any mark**;
+- the owner and whoever is on their side get none of it, and see that teammate as silent.
+
+It lasts until [the thread ends](#the-end-of-a-thread), or until two people on different
+sides compare log hashes. The same goes for a hidden `key_changed` after a leaked invite,
+and for a hidden `redacted`, which leaves the text with whoever is on the other side.
+
+- **After a removal the owner's client prints its `seq` and log hash**, once, and each
+  teammate compares them with `duet thread status THREAD --at SEQ`, over a channel that is
+  not the thread. Another hash, or no such entry on a machine that is connected, means that
+  this teammate may still be sharing with whoever was removed.
+- **Compare at that `seq` or a later one.** At an earlier one the hashes are the same on both
+  sides, and prove nothing. If they are the same at the removal, that teammate has it, and
+  what they write from then on is safe as above. What they wrote before may not be.
+- `duet thread status` says how old the owner's newest entry is, since the other side can
+  show nothing newer of the owner's. It is a hint and no more: an owner may have had
+  nothing to say. A client counts no entry as newer than the moment it fetched it.
+  Version 1 has no regular check-in by the owner. It is
+  [planned for v2](threads.md#milestones).
+- **Removing whoever runs the server protects very little.** They can do all of this alone,
+  and keep every ciphertext. Start a new thread on another server instead.
+
+### The model of joining and removal
+
+[thread_members.spock](specs/thread_members.spock) has the owner, two others and Mallory, who
+is removed. The server is Mallory's. It keeps everything that anyone signed, and shows each
+person any of it that passes the rules on their side, in any order, or never. With
+[spock](https://github.com/leostera/spock) 0.21.0:
+
+```bash
+spock check --max-memory 16G docs/specs/thread_members.spock
+```
+
+- What must hold is what is said above of whoever has seen the removal, of the owner, of
+  one batch, and of comparing.
+- Each `bug_` model leaves out one rule, and then something of that breaks: the key change
+  inside the removal, a new key each time, cancelling the invites, the hold after a removal
+  and after a cancellation, what ends it, the limit of one batch, the key of the log as
+  seen, rules 4 and 7, the two lists, comparing at the removal and not before it, removing
+  whoever joins after a removal or a cancellation was queued, and keeping whoever was there.
+- The `gap_` models are what stays open: a hidden removal, one that is held back from
+  everyone, a link that was used before the removal was queued, [a stolen
+  link](#a-leaked-invite), and an honest person who is removed for joining late.
+- **It does not show** that anything ever finishes, or that a key change without a removal
+  needs its hold or the check of its key number. It has one removed member and one invite.
+  Redaction, receipts, a removal that is given up, a machine that forgets, the end and the
+  cryptography are not in it.
 
 ### A leaked invite
 
 | | Honest server | Dishonest server, or its data was copied in time |
 |---|---|---|
-| Not used yet | Whoever comes first joins as that member, and reads everything until removed. The owner is shown the join, and the real person is told "already used". Without joining, only headers can be read | The same, and the history opens without joining, which nobody can see |
-| Used | Nothing. The record goes only to the member who joined, and is then deleted | Opens everything up to that key change, and entries queued before their author saw it |
+| Not used yet | Whoever comes first joins as that member, and reads everything until removed. The owner is shown the join, and the real person is told "already used". Without joining, only headers can be read | The same. And without joining, which nobody can see, the link opens all that is written under the key in its record or an earlier one, **also after the invite was made**, until the next key change |
+| Used | Nothing. The record goes only to the member who joined, and is then deleted | Opens everything up to that key change, and what is written by anyone from whom [the key change is hidden](#a-hidden-removal) |
 | Expired or cancelled | Nothing | As if used, up to the key change that the removal brings |
+
+**The record has the key that was current when the invite was made**, and everyone goes on
+writing under that key. So as long as an invite is open, what anyone writes can be read
+through the link, given the record and the ciphertext. Cancelling it changes the key, which
+protects what is written from then on and nothing from before.
 
 "Up to the key change" means up to [the end](#the-end-of-a-thread) **if the owner is
 gone**, so at most 30 days from the thread's creation. With a dishonest server, an invite
@@ -621,8 +788,9 @@ Comparing the fingerprint finds this. Nothing else does for certain.
 
 ## Limits
 
-The format's caps are part of version 1 and [its rules](#rules-for-every-entry), and every
-reader must refuse more. The server's are the starting values of
+The format's caps are part of version 1 and [its rules](#rules-for-every-entry), and no
+reader lets more pass: a public part over its cap makes the entry invalid, and a body over
+its own counts as missing. The server's are the starting values of
 [threads.md](threads.md#limits), can be tuned, and never make a log invalid.
 
 | What | Format | Server |
@@ -671,13 +839,13 @@ A length is checked against its cap before anything is allocated.
 
 None is added yet. Features were read in the published sources, whose checksums match
 `Cargo.lock` or the crates.io index, and the set below was built together once, for the
-first draft of the [test vectors](#test-vectors).
+first draft of the [test vectors](threads-vectors.md).
 
 | Crate | For | State |
 |---|---|---|
 | `p256` 0.14.0, `ecdsa` | Signatures | In the workspace with that feature. `Signer` uses RFC 6979. No independent audit, by its README |
 | `ecdsa` 0.17.1 or later | Behind `p256` | **`Cargo.lock` has 0.17.0, which is withdrawn.** Update it before T1 |
-| `sha2` 0.11, `getrandom` 0.4, `secrecy` 0.10 | Hashes, randomness, secrets in memory | In the workspace |
+| `sha2` 0.11.3 or later, `getrandom` 0.4, `secrecy` 0.10 | Hashes, randomness, secrets in memory | In the workspace. **`Cargo.lock` has `sha2` 0.11.2, which is withdrawn.** Update it before T1 |
 | `hkdf` 0.13.0 | Derivation | New to the workspace, already in `Cargo.lock` through `sheprd-tunnel` |
 | `chacha20poly1305` 0.11.0, `alloc`, `zeroize`, no defaults | XChaCha20-Poly1305 | New. `Cargo.lock` has only 0.10.1, through `snow`. One audit by NCC Group, by its README, of an earlier release |
 | `hpke` 0.15.3, `alloc`, `getrandom`, `nistp`, `chacha`, no defaults | Wrapping keys | New. Uses the same `p256`, `hkdf` and `chacha20poly1305` lines. `nistp` also builds `p384` and `p521`, so lock `p521` 0.14.1 or later. No paid audit; its README cites a review of 0.8 by Cloudflare |
@@ -694,291 +862,31 @@ first draft of the [test vectors](#test-vectors).
   below both CLI and relay, in `duet-protocol`. That adds `p256` there. Sealing and
   private keys stay in the CLI.
 
-## Test vectors
-
-Made with a Python program that uses only its standard library and was first checked
-against RFC 6979 A.2.5, RFC 5869 A.1, RFC 9180 A.5.1 and the XChaCha draft's A.3.1.
-Every value was then recomputed with the OpenSSL 4.1 command line and was equal, and
-OpenSSL opened the three HPKE wraps. The crates above did the same for the first draft.
-**They have not been run on these vectors since the bytes changed**, which T1 does first.
-
-They show that the text is complete and consistent, not that the design is sound. They
-change if a review changes the format.
-
-Every secret and random value is `H("duet thread test vector: " ‖ name)`, cut to its size
-from the front. **Never use them.** The names are the ones printed below, and also:
-
-- `producer 1` for control entries of member 1, `producer 2` for those of member 2, and
-  `producer 3` for the note;
-- `nonce created`, `nonce member_added` and `nonce content` for the three bodies,
-  `nonce invite` for the sealed key, and `nonce previous 2` and `nonce previous 3`;
-- `ephemeral key 2 member 1`, `ephemeral key 2 member 2` and `ephemeral key 3 member 1`,
-  used directly as HPKE's private key `skE`.
-
-The end in entry 1 is 1800000000, which is 2027-01-15 08:00 UTC.
-
-```
-thread id
-  67d8d1db397865fe54be157a34e0d7e8
-thread key 1
-  bffed119edee83b43a845ce5772d89c91f721c26dfa04f9c1a308dae93803d02
-thread key 2
-  16149e000d8b238e7ddadfb29cd6ebdbddf86f7e34e37e4f370be2b5c43f46ec
-thread key 3
-  9102d15e46c69a5c0befcd654cbf92780f5ab7671b9528cf220e2c805792d3ea
-invite secret
-  0de504d7eeec832a125a527600121c0d9cf7ab562b0989af347ad479fe8064f3
-member 1 signing key
-  3ce14bce783caddde2e81893fdf0358ebb63d9093b278116552a4b8f4c7bddbb
-member 1 ecdh key
-  42b0f09d8d53a74cda5fafce54f49b9a76bff362ade92e6a8f8fe6a4a44e7c60
-member 2 signing key
-  e7c41190cc9ef076d7c126deb8bb4957ea6b5b4c991ad33b97a04e17ab49a400
-member 2 ecdh key
-  e91d179b464a3f90d314d2a70429222c0c9c4185190ed1858ffcbabe59c4ae8d
-H(L("sealed")), the body hash of an entry without a body
-  0d2dd2c6b57d717ce4df8937c2f7f3c731bfddbe54e44e83177cb0aa813a29a2
-admission token
-  2600056012901257a8e652e907865aabd43a9ec96d08b2507a4262ed9109733c
-token hash
-  906001ca9851fe6cb8cff8d5afcbc9972b71053c97716dccc131a970e83dc5d9
-invite signing key
-  01319f805d03d0d662728533059116bdfa9778ee419aa3da409a8954b278be15
-invite wrapping key
-  7fe8487ef7bd545a0f2690757fb075dac5adfa68f4d2056d157661ad0997944c
-sealed key in the invite record, for member 2 and key 1
-  f8765f06345f7a421826f76c882d3d1401c8e7d645b116da752b6fde8bd7e19943af20e01add
-  d584171ea91cd0514617adb0c1404d6170c8e187d444a091009d15a43deb9f93ed63
-body key 1
-  17b91381c82aa9d00a75a85b2ff97ed26129518eb14a3ce80afe1773ab5af11d
-body key 2
-  62ac648aabc0f04d0b7263eb4cee1f00b13e8a076a19c2eeda73588dee09de53
-key that seals the previous key, in key 2
-  7c6249d9a9109b516800b0177c1a50d0a7998eda98af28c1f3417c02f107b227
-key that seals the previous key, in key 3
-  0c1b9c8dabea4bcd8b9d54bb39a2ce215be16acea78c62881f81324de62deb80
-commitment to key 1
-  13e6820c10aaf3358f8ba41f21b506efbed27736ddae33133ace7d4e8e5793f9
-commitment to key 2
-  a7a8c43d0d519f2c737357fe973734f876857abda11c0488711b37f2346c0dd1
-commitment to key 3
-  5f466ad3fe7674d73101ab6003fbb706ff271f2236daffb5a010d2b754675413
-fingerprint of member 2
-  e56c6d057e1bb28cd1cfb431019e3a1bc83f6fba7560d4f38c4959ec932571a1
-the same, as shown to a person
-  e56c 6d05 7e1b b28c d1cf b431 019e 3a1b
-challenge nonce
-  567ced4af000bba9cce20d74f9a69e4efb20046b99248e4d0eda44648e89d4f6
-its signature by member 2, for threads.example:443
-  b681ba734698e09cc6b103a9bc75d61246399ca8c354b3493613626aa5933451e09561a7440a
-  ef32cd0f7d27dce544362e8c30122a055e44aab4f8a63fb6e65f
-log hash 0
-  d3dc74755bb1ff355cff2d9bfd15d477ab68fb7c3baf890f9581dcd9b527f420
-```
-
-Seven entries follow. The author of each had seen all before it, and `turn` is 0.
-
-```
-entry 1: created, by member 1
- plaintext
-  {"label":"demo","name":"Bob"}
- header
-  011067d8d1db397865fe54be157a34e0d7e80001059b793188d1b89c0f29012f6edeaaf00000
-  0000000000010000000000000000000000000000000000000000000000000000000000000000
-  0000000000000000d3dc74755bb1ff355cff2d9bfd15d477ab68fb7c3baf890f9581dcd9b527
-  f42000000001000000000000000000aa04579b08ad4cde394ec7d946773b3e18f0983a217268
-  56fd2ee905c631b74f38e0cf9a705bd47ef3d99c059cac9641f586b2b79ceab66af225fcd335
-  8602ed91c10485851ad5c421f812be22ff53c0da309cb7142e81fa329614e74e9c0b6a5c808e
-  4fc7c26f15555e825f75b6e3cd0b8f4234ae48fb7dcd02700d0a81c583c018f713e6820c10aa
-  f3358f8ba41f21b506efbed27736ddae33133ace7d4e8e5793f9000000006b49d200fb3a19d4
-  2f70e8b61050eebd7d6cae614100907a3cb6567d6e9ea3083c9a7f3a
- signature
-  d3572dbd171b634a6869a8abe9f59949072d053dc452d41f6890d0c8ff4c0850075851f0c16e
-  be67db6a3754416741f4735e2b86bc6a7827ce7e87f47d36cf5b
- sealed body
-  7aa21444211f5ad5726c78f89aee27b4c8ebf87029571061857a269686d22a4c23267652180a
-  223a9ebf7af83d982abbba0f3135b33f0cf0b44743cd8d9959dff9bc863c62
- entry hash
-  4a3831e63f81d71e562c9c76adbbc3591606ee95576a874ae9de7707dd73f77d
- log hash
-  5147d1da0c0b08daeaad7430c90293db2be2bf2eb02dceb49db9c30459ad5bd9
-entry 2: member_added, member 2, by member 1
- plaintext
-  {"name":"Alice"}
- header
-  011167d8d1db397865fe54be157a34e0d7e80001059b793188d1b89c0f29012f6edeaaf00000
-  0000000000024a3831e63f81d71e562c9c76adbbc3591606ee95576a874ae9de7707dd73f77d
-  00000000000000015147d1da0c0b08daeaad7430c90293db2be2bf2eb02dceb49db9c30459ad
-  5bd90000000100000000000000000043000204104d16dd6b729227cdacb5d0b43772170057a8
-  cd2c142138035608659476d84ead17b3f5a87096e80a3696533e65344612ac88fa14a6c66889
-  2deb9102638dce54b95e2e2a16dc63365ec4c4568683d4ad3658696d0b4824619a6e8328f929
-  a7
- signature
-  9ce2bb67787965f0dfdc50e82de54a50013170248d40a8f7f656af99df5571055b579e640b82
-  ec2f94612e4e41e525b869bbb73bd3c7b2275e3b407398db7b72
- sealed body
-  61a33cbe6a8bfc588d2f044bac4c7fb9a5d6d7703c2cbb87dd0596fe00a9d84638bb374c63a9
-  c801c7c31df0dfd23d59e373b35eab39b565
- entry hash
-  de1409cef5ba633512be44a6eb7169d6f4abd4ef6391fed6f242d54a4763b2c4
- log hash
-  a7ae257f65aeac19d3ba4a355e4d3e5cabe23715d3c41a6222686b0c761d0636
-entry 3: member_key, by member 2
- header
-  011267d8d1db397865fe54be157a34e0d7e800024f2a6ad5722c486d3f2b7ef13d606e950000
-  0000000000010000000000000000000000000000000000000000000000000000000000000000
-  0000000000000002a7ae257f65aeac19d3ba4a355e4d3e5cabe23715d3c41a6222686b0c761d
-  06360000000100000000000000000082045275c763454b87a8434eb31d5c588d76ab45d408ec
-  09c7e708331673d577ea59c68697536273554edba051e366bed1c81e7c5000d7a0fb3578e174
-  c24cd75ada0405a699013ef50ca4f1dde4322bd465b5d6a846696ee49eee8fae113c87513eff
-  caabb87b06387a01da1aff7008255b33dbd3c25767e28e2d6802a27a33449e800d2dd2c6b57d
-  717ce4df8937c2f7f3c731bfddbe54e44e83177cb0aa813a29a2
- signature
-  831dfdd907666f84f4f981395318c86692982a9c177374a6cd939036d7d34e22143b63880ace
-  cb2a7815180ac84fdb9682a7400252d077497767dc03bfe902f8
- entry hash
-  14a5b00693f962244585bd7832115c5934044f3cc924b6fc7d1ad6190e3b694d
- log hash
-  094e3d48bc03bf6015d3c363f11bee081422477d7b61420464bddf31b58189f0
-entry 4: key_changed, to key 2, for members 1 and 2
- header
-  011467d8d1db397865fe54be157a34e0d7e80001059b793188d1b89c0f29012f6edeaaf00000
-  000000000003de1409cef5ba633512be44a6eb7169d6f4abd4ef6391fed6f242d54a4763b2c4
-  0000000000000003094e3d48bc03bf6015d3c363f11bee081422477d7b61420464bddf31b581
-  89f0000000010000000000000000014fa7a8c43d0d519f2c737357fe973734f876857abda11c
-  0488711b37f2346c0dd19dd2e23ff3899489e429fa76bd87bec5a5f9e5c9b2d4446fef16efce
-  584784ed173357a4dc7b9b415c4c2ffd4a53121dc79bfa50b01393248e6d050d4186c8d6c607
-  67ee119b2ba302000104ccfc6c97f1864b831f48198cca6b49195161de829eb1b85b9e6d986a
-  baeff9648a87119af57de78df899cf33fa59e24008aa90b9812c2ca7715607be8fc4b62fabad
-  2caf1141412737e3449de2d5896f7afcb1b7b4ce01a91610fe94de9c68fca4751bd32d2faacd
-  e7c96b5648d5584800020479de911268f4569f9777f8c74546f1ced37ccd7c1981018c3fc357
-  c78c7c7be8677e8e7509f17a05e92d125ac1eceb3ae3c6305082c8af8b5cd5527a31c17233f8
-  cfffaa4988404f68b285046eb175d369335173099caf6725276c1d6732f6f4788e42533fa7dd
-  cf2178ce2edffe53620d2dd2c6b57d717ce4df8937c2f7f3c731bfddbe54e44e83177cb0aa81
-  3a29a2
- signature
-  0110a339d479140f06ef1994cf5867c69e915df19bf5bb54924a41a369880c56dd7d5c048c9d
-  a03ead297ed6cdd746fca7493ca39836decf39a10126e8f36b09
- entry hash
-  4cb0329c48abca92877e5106ce6200ebfa3c0676e596d1151e6b1e3b9c703cf0
- log hash
-  1e3a9e8fac0716ebe5b81082800576dd0437ee5eb03791fa2a853b68d5ef5f93
-entry 5: content, a note by member 2, under key 2
- plaintext
-  {"kind":"note","text":"parse.rs is fixed"}
- header
-  010167d8d1db397865fe54be157a34e0d7e80002881c6bd5ddd606ed9d9beae16199c7000000
-  0000000000010000000000000000000000000000000000000000000000000000000000000000
-  00000000000000041e3a9e8fac0716ebe5b81082800576dd0437ee5eb03791fa2a853b68d5ef
-  5f930000000200000000000000000000eba226f8fe78f9e27ada57201c4ee4725aa12a1f129c
-  97079f9a3a13836c0ba4
- signature
-  e7da7ddd05dd490f7b64662b3759b2abb71046252ba9e67f6ff36a91d95ce97f9f43019a49ce
-  083314126ee58a9c7fb5baf50452ed0ed5615b60cafb56ad335a
- sealed body
-  2053acea575d9bc0ff32f13b3f5ddef5864e4057422563411453108b718071542b398df74a97
-  a7e9732e86ea2dbf840f8347db1e56aeabc6c1aab578e0ee37704771beb57d381998c40713c4
-  703a566ed7c1
- entry hash
-  3ad6f2a329642bbdd015ff50c95d034b3a9c70a5710f00e98d1aa027c5a97f56
- log hash
-  61a87f1d37828fa6d1f4ada8c83141a37a2cba026a16da546aafd380fac532ba
-entry 6: redacted, entry 5, by member 2
- header
-  011567d8d1db397865fe54be157a34e0d7e800024f2a6ad5722c486d3f2b7ef13d606e950000
-  00000000000214a5b00693f962244585bd7832115c5934044f3cc924b6fc7d1ad6190e3b694d
-  000000000000000561a87f1d37828fa6d1f4ada8c83141a37a2cba026a16da546aafd380fac5
-  32ba000000020000000000000000003a0002881c6bd5ddd606ed9d9beae16199c70000000000
-  00000001eba226f8fe78f9e27ada57201c4ee4725aa12a1f129c97079f9a3a13836c0ba40d2d
-  d2c6b57d717ce4df8937c2f7f3c731bfddbe54e44e83177cb0aa813a29a2
- signature
-  d3f0bcc7f9470ddf99cefa4582700c1da81249829314a9ee4bfb8f921726028184166a182462
-  69732a017e8feed56c01235006802060b7582b6ebee76ee372fa
- entry hash
-  491d458d02d8abc07702275b982d130fde663da3313b8725be5073075a3f6d1f
- log hash
-  46d51daf20468291373dc933fababd992279c8efff50fcb65a11dbfbf23a66d9
-entry 7: member_removed, member 2, no invites, to key 3 for member 1
- header
-  011367d8d1db397865fe54be157a34e0d7e80001059b793188d1b89c0f29012f6edeaaf00000
-  0000000000044cb0329c48abca92877e5106ce6200ebfa3c0676e596d1151e6b1e3b9c703cf0
-  000000000000000646d51daf20468291373dc933fababd992279c8efff50fcb65a11dbfbf23a
-  66d900000002000000000000000000e0000100025f466ad3fe7674d73101ab6003fbb706ff27
-  1f2236daffb5a010d2b754675413909c19cc3b8550e4eade5098843eacd950dbba2192b1b47b
-  2d58f8531179156f5427b99fd8b5d23f7e11301c6bc21dd4d537775c0522a6690d9e0aa349e9
-  d93fcea46f0af3b70346010001041e4eeccd2bebb51457d854dd66b7024bc8a960b2c53200e4
-  a1d02666ec3895c2e4b45b245f300553513ab09f3072f0560c295cdb8d0b9073437b350cc83e
-  a36e319cbf64d303799b37906ca5c59d7f1e41b38731b5f54fcb78567e52122918e16c36245e
-  8f58320c5c8cb690e2fd7cf90d2dd2c6b57d717ce4df8937c2f7f3c731bfddbe54e44e83177c
-  b0aa813a29a2
- signature
-  becc34a7551b50c74985e8761883aef0190f54b8ff4f3dec6b78299e173c9227fe0fb45ada9d
-  6b1404217662870d1ce18ccb79b1136ea43dd6b9e06a20b6e83d
- entry hash
-  b9f8ab1c798a568f73bf4d074d90051b5961ee762e6ff2c3ec8e261361a9330c
- log hash
-  319d0ac989b5f00fa01057bea6094f8a295b834b2d550c30fce73ab7ee53a997
-```
-
-**T1 must add**, with the real types: `closed`, the owner's redaction of someone else's
-entry, an entry sent after a key change that its author had not seen, a member who goes
-on writing with no owner, and an invite cancelled while another member stays.
-
-And for **every numbered rule and every condition of a type**, an entry that breaks only
-that one and is refused by server and client alike. Among them:
-
-- points: compressed, off the curve, a coordinate at or above the prime, also in `enc`;
-- one byte too many, `P` one over the cap, a present body of 39 bytes, content with the
-  hash of no body;
-- `seen_seq` 0 after entry 1, a wrong `seen_log`, unknown type `0x02` after `closed`;
-- a second `member_key`, a used key, a skipped or repeated member id;
-- lists with a duplicate, out of order, too short or too long; a removal of id 0, of an
-  id never given or already removed, of member 1, or one that leaves an invite open; a
-  cancelled invite that has just joined;
-- each owner-only type by another member, and a key change that missed a join.
-
-And cases that must **not** be refused: a body withheld without a redaction, two members
-with the same producer id, the other valid `s`, which is the same entry, and an unknown
-`0x02` entry with a body, without one, and then the redaction of the one with a body. A
-resend after a redaction is answered `duplicate` and leaves no body behind. A key that
-does not match its commitment is not used, though its entry is valid.
-
-And for **the end**, with a clock the test controls: a client seals, sends, fetches, claims
-and joins one second before it and not at it, with a server that carries on regardless. An
-entry that arrived after it is still valid. An end of 0, of 2^64 - 1, and one 60 days ahead
-are valid entries, though the server creates no thread with them. A client that meets one
-of the last two stops 30 days after it stored `created`.
-
-And for **what the log cannot show**, where a mistake is silent because every entry stays
-valid:
-
-- With the admission token alone, the server gives no body, no invite record and no later
-  entry. The record goes to the new signing key and to no other member. A wrong server
-  name is refused with the invite still unused.
-- After a crash between the accepted `member_key` and the opened record, the joiner
-  carries on without the link.
-- A server gives receipts and hides a removal: the client seals nothing more. A server
-  gives no receipts, or refuses everything: the client stops after one batch.
-- The owner's machine seals no body while a removal is pending, after it is refused, and
-  after a restart in either state. If the refusal came from someone joining, the removal is
-  sent again without them and without waiting for an answer, and the hold ends when it
-  is in the log.
-
 ## For the reviewer
 
 Two independent reviews shaped this text. The second found no new attack on the format and
 asked for corrections to the redaction rule, the hold after a refused removal and T1's
-tests. Those are in, and have not been reviewed again. A human cryptographer should still
-look at these, hardest first:
+tests. A third review, of the design, then asked for duty 8, for a body that does not fit
+to count as missing, and for the plain account of [a hidden removal](#a-hidden-removal).
+All of these are in.
+
+**A human cryptographer must review the format and its implementation before version 1 is
+released or used for any real thread.** T1 can be merged without that. **Until then the
+format may still change, and threads made earlier may stop working.** What to look at,
+hardest first:
 
 1. **[Joining](#joining)**, as rewritten: the admission token gives headers,
    `member_key` is sent before the thread key is seen, and the record goes to the new
    signing key only.
-2. **[The rules](#state-and-checks).** Are they complete, and can two readers still
-   disagree? Are they enough when the server is dishonest and helped by a removed member
-   or a leaked invite?
-3. **[The duties when writing](#writing-entries).** They limit late removals and are the
-   only protection that cannot be checked from the log.
+2. **[The rules](#state-and-checks).** Are they complete, and can two readers with one log
+   hash still disagree, now that only the signature is judged and not covered by it? Are
+   they enough when the server is dishonest and helped by a removed member or a leaked
+   invite?
+3. **[The duties when writing](#writing-entries).** They cannot be checked from the log.
+   Duties 3 and 4 limit what is sealed under an old key when a server stalls, and **do
+   nothing against [one that forks the log](#a-hidden-removal)**. Is the attacker of
+   [the model](#the-model-of-joining-and-removal) strong enough? Does duty 8 leave any way
+   for a refused entry to come back beside its retry?
 4. **Redaction.** Does a kept header with `body_hash` hide the erased text from someone who
    has the thread key, with ChaCha20 and SHA-256 taken together?
 5. **The combination**: HPKE base mode under an outer ECDSA signature, a public
@@ -988,6 +896,7 @@ look at these, hardest first:
 6. **[The end](#the-end-of-a-thread)**, which is new. It rests on each client's clock and
    on the client keeping to it. Is it right that no reader can see it being broken?
 7. **What is accepted rather than solved**: [no way to shut anyone out before the end
-   once the owner is gone](#when-the-owner-is-gone), late removals, turns on the
+   once the owner is gone](#when-the-owner-is-gone), [removals that a server can hide until
+   the end](#a-hidden-removal), turns on the
    server's word, exact sizes, no forward secrecy, nothing post-quantum. Is it said
    strongly enough?
