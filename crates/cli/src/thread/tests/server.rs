@@ -528,3 +528,29 @@ async fn a_full_member_can_redact_and_send_the_waiting_note() {
     assert_eq!(notes(&alice), [waiting, "after".into()]);
     assert_eq!(bob.unsent().unwrap(), 0);
 }
+
+#[tokio::test]
+async fn close_leaves_an_over_quota_note_here_even_after_interruption() {
+    let world = World::with(Limits {
+        member_bytes: 3_000,
+        ..small()
+    })
+    .await;
+    for interrupted in [false, true] {
+        let mut alice = world.create().await;
+        note(&mut alice, &"x".repeat(4_000), START).unwrap();
+        world.sync(&mut alice).await.unwrap();
+        let pending = alice.pending_text().unwrap();
+        assert_eq!(pending.len(), 1);
+        if interrupted {
+            alice.close_confirmed(START, &pending).unwrap();
+        }
+        let mut session = Session::open(&mut alice, &world.remote(), &world.clock())
+            .await
+            .unwrap();
+        session.close_thread(START, &pending).await.unwrap();
+        session.close().await;
+        assert!(alice.state().is_closed());
+        assert!(notes(&alice).is_empty());
+    }
+}

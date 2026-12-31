@@ -185,8 +185,17 @@ impl Session<'_> {
         // Catch up and finish any key change without publishing the notes
         // the person agreed to leave here.
         self.controls_only = true;
+        // Catch-up itself can send (or displace) a previous close. Follow
+        // that request instead of silently signing a replacement.
+        let queued = self.replica.queued_close()?;
         self.catch_up().await?;
-        let entry = self.replica.close_confirmed(now, confirmed)?;
+        if self.replica.state().is_closed() {
+            return Ok(());
+        }
+        let entry = match queued {
+            Some(entry) => entry,
+            None => self.replica.close_confirmed(now, confirmed)?,
+        };
         self.logged(entry).await?;
         self.replica.refresh()?;
         anyhow::ensure!(

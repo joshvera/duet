@@ -583,3 +583,14 @@ fn a_stopped_follower_can_retry_when_its_predecessor_is_known() {
     assert_eq!(notes(&bob), ["first", "second", "third"]);
     assert_eq!(bob.unsent().unwrap(), 0);
 }
+
+#[test]
+fn close_after_interruption_resumes_the_queued_close() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    let queued = alice.close(START).unwrap();
+    let mut again = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    assert_eq!(again.close(START).unwrap(), queued);
+    paper.sync(&mut again);
+    assert!(paper.state.is_closed());
+}

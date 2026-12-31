@@ -130,7 +130,8 @@ pub(super) fn settle_hold(tx: &Transaction<'_>, state: &State) -> anyhow::Result
         refused(
             tx,
             &close,
-            "someone joined before closing. Sync and request close again",
+            "a join displaced the queued close. A close already sent may still be logged. \
+             Sync and check status before closing again",
         )?;
     }
     let Some(mut held) = held(tx)? else {
@@ -489,6 +490,10 @@ impl Replica {
         self.close_confirmed(now, &[])
     }
 
+    pub(crate) fn queued_close(&mut self) -> anyhow::Result<Option<Hash>> {
+        self.write(|tx, _| pending_close(tx))
+    }
+
     /// Queue `closed`. The key is changed first if someone joined since the
     /// last change, because afterwards it can never be.
     pub(crate) fn close_confirmed(&mut self, now: u64, confirmed: &[i64]) -> anyhow::Result<Hash> {
@@ -503,8 +508,8 @@ impl Replica {
             if pending_text(tx)? != confirmed {
                 bail!("the local entries changed. Check status and confirm close again");
             }
-            if pending_close(tx)?.is_some() {
-                bail!("the thread is already closing");
+            if let Some(queued) = pending_close(tx)? {
+                return Ok(queued);
             }
             seal_one(tx, state, control(Public::Closed))
         })

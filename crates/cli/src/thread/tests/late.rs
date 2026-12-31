@@ -503,3 +503,20 @@ fn a_join_displaces_close_but_keeps_a_later_removal() {
     assert!(!sender.state().key_is_older_than_a_join());
     assert!(sender.held().unwrap().is_none());
 }
+
+#[test]
+fn a_displaced_close_in_flight_can_still_be_logged() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _, link) = start(&dir);
+    let close = alice.close(START).unwrap();
+    let sent = alice.outgoing(START).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    paper.show(&mut other);
+    let receipt = paper.take(&sent[0]);
+    let message = alice.refusal(&close).unwrap().unwrap();
+    assert!(message.contains("may still"), "{message}");
+    alice.receipts(&[receipt]).unwrap();
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+}
