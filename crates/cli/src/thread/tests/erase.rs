@@ -251,3 +251,30 @@ fn an_older_checkpoint_cannot_clear_a_newer_erasure() {
         "newer erasure was forgotten"
     );
 }
+
+#[test]
+fn an_old_writer_cannot_reuse_a_cleanup_generation() {
+    let dir = Dir::new();
+    let (_, alice) = paper::Paper::with_alice(&dir.0.join("alice"));
+    let old = rusqlite::Connection::open(alice.dir().join("thread.db")).unwrap();
+    old.execute("UPDATE thread SET unclean = 1", []).unwrap();
+    alice
+        .clean_with(|conn| {
+            assert!(duet_relay::thread::sqlite::truncate_log(conn)?);
+            old.execute("UPDATE thread SET unclean = 0", [])?;
+            old.execute("UPDATE thread SET unclean = 1", [])?;
+            Ok(true)
+        })
+        .unwrap();
+    let due = || {
+        old.query_row("SELECT unclean > 0 FROM thread", [], |row| {
+            row.get::<_, bool>(0)
+        })
+        .unwrap()
+    };
+    assert!(due(), "old writer lost its newer erasure");
+    old.execute("UPDATE thread SET unclean = 0", []).unwrap();
+    assert!(due(), "a stale legacy checkpoint cleared the marker");
+    let _again = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    assert!(!due());
+}

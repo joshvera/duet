@@ -290,6 +290,18 @@ impl Replica {
             SCHEMA => {},
             _ => bail!("this copy of thread {thread} is from a newer duet: update this one"),
         }
+        // An older process may already have the file open. Its boolean
+        // writes must neither clear a newer erasure nor reuse generation 1.
+        // Only a generation-aware checkpoint can mark the copy clean.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS legacy_cleanup
+             AFTER UPDATE OF unclean ON thread
+             WHEN OLD.unclean <> 0 AND NEW.unclean IN (0, 1)
+             BEGIN
+                UPDATE thread SET unclean = CASE NEW.unclean
+                    WHEN 0 THEN OLD.unclean ELSE abs(OLD.unclean) + 1 END;
+             END;",
+        )?;
         tx.commit()?;
         Ok(Self {
             thread,
