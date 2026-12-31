@@ -139,6 +139,127 @@ pub(crate) fn detect() -> Option<Found> {
     None
 }
 
+/// The agent that this process runs under, however far up and through any
+/// program, for commands that only a person may give. An error means that it
+/// could not be found out, which is no better than an agent.
+pub(crate) fn agent_above() -> anyhow::Result<Option<&'static str>> {
+    let table = Table::read()?;
+    table.agent_above(std::process::id())
+}
+
+/// Programs that are agents, beyond those duet has adapters for.
+const AGENTS: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "pi",
+    "agy",
+    "gemini",
+    "aider",
+    "amp",
+    "cursor-agent",
+    "goose",
+    "copilot",
+    "droid",
+    "crush",
+    "qwen",
+];
+
+/// The same, by where a script or a versioned binary of theirs is.
+const AGENT_PATHS: &[(&str, &str)] = &[
+    ("/claude/versions/", "claude"),
+    ("@anthropic-ai/claude-code", "claude"),
+    ("@openai/codex", "codex"),
+    ("@google/gemini-cli", "gemini"),
+    ("pi-coding-agent", "pi"),
+];
+
+/// The agent that a program name or path belongs to.
+fn agent(program: &str) -> Option<&'static str> {
+    let program = program.trim().trim_start_matches('-').to_lowercase();
+    let name = Path::new(&program).file_name()?.to_string_lossy();
+    let stem = [".exe", ".js", ".mjs", ".cjs", ".py"]
+        .iter()
+        .find_map(|end| name.strip_suffix(end))
+        .unwrap_or(&name);
+    AGENTS
+        .iter()
+        .find(|agent| **agent == stem)
+        .copied()
+        .or_else(|| {
+            AGENT_PATHS
+                .iter()
+                .find(|(part, _)| program.contains(part))
+                .map(|(_, agent)| *agent)
+        })
+}
+
+/// Where systems keep `ps`.
+const PS: [&str; 3] = ["/bin/ps", "/usr/bin/ps", "/run/current-system/sw/bin/ps"];
+
+/// The system's own `ps`, with nothing from this process's environment: the
+/// agent it is asked about may have chosen both PATH and the rest.
+fn ps() -> anyhow::Result<std::process::Command> {
+    let path = PS.iter().find(|path| Path::new(path).is_file());
+    let path = path.ok_or_else(|| anyhow::anyhow!("this system has no ps where one belongs"))?;
+    let mut command = std::process::Command::new(path);
+    command.env_clear();
+    Ok(command)
+}
+
+/// Every process there is, as one look at the system showed them.
+struct Table(std::collections::HashMap<u32, Process>);
+
+impl Table {
+    fn read() -> anyhow::Result<Self> {
+        let ps = |fields: &str| -> anyhow::Result<String> {
+            let output = ps()?.args(["-A", "-ww", "-o", fields]).output()?;
+            anyhow::ensure!(output.status.success(), "ps failed");
+            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        };
+        let mut table = std::collections::HashMap::new();
+        for line in ps("pid=,ppid=,comm=")?.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(pid), Some(ppid)) = (fields.next(), fields.next()) else {
+                continue;
+            };
+            let process = Process {
+                ppid: ppid.parse()?,
+                comm: fields.collect::<Vec<_>>().join(" "),
+                args: Vec::new(),
+            };
+            table.insert(pid.parse()?, process);
+        }
+        for line in ps("pid=,args=")?.lines() {
+            let mut fields = line.split_whitespace();
+            let pid = fields.next().and_then(|pid| pid.parse::<u32>().ok());
+            if let Some(process) = pid.and_then(|pid| table.get_mut(&pid)) {
+                process.args = fields.map(str::to_owned).collect();
+            }
+        }
+        Ok(Self(table))
+    }
+
+    fn agent_above(&self, me: u32) -> anyhow::Result<Option<&'static str>> {
+        let unfinished = || anyhow::anyhow!("could not find out which programs started this one");
+        let mut pid = self.0.get(&me).ok_or_else(unfinished)?.ppid;
+        // More steps than processes would be a circle.
+        for _ in 0..=self.0.len() {
+            if pid == 0 {
+                return Ok(None);
+            }
+            let process = self.0.get(&pid).ok_or_else(unfinished)?;
+            // A script shows its interpreter as its program.
+            let names = std::iter::once(&process.comm).chain(process.args.iter().take(3));
+            if let Some(agent) = names.map(String::as_str).find_map(agent) {
+                return Ok(Some(agent));
+            }
+            pid = process.ppid;
+        }
+        Err(unfinished())
+    }
+}
+
 /// The name of the program that started `duet mcp`.
 pub(crate) fn parent_name() -> Option<String> {
     let process = Process::read(std::os::unix::process::parent_id())?;
@@ -159,10 +280,7 @@ impl Process {
     fn read(pid: u32) -> Option<Self> {
         let pid = pid.to_string();
         let ps = |field: &str| {
-            let output = std::process::Command::new("ps")
-                .args(["-o", field, "-p", &pid])
-                .output()
-                .ok()?;
+            let output = ps().ok()?.args(["-o", field, "-p", &pid]).output().ok()?;
             output
                 .status
                 .success()
@@ -268,5 +386,61 @@ mod tests {
     #[test]
     fn reads_this_process_tree() {
         assert!(Process::read(std::process::id()).is_some_and(|p| p.ppid > 0));
+    }
+
+    fn table(processes: &[(u32, u32, &str)]) -> Table {
+        let process = |(pid, ppid, args): &(u32, u32, &str)| {
+            let args: Vec<String> = args.split(' ').map(str::to_owned).collect();
+            let comm = args[0].clone();
+            let ppid = *ppid;
+            (*pid, Process { ppid, comm, args })
+        };
+        Table(processes.iter().map(process).collect())
+    }
+
+    #[test]
+    fn an_agent_is_found_however_far_up_and_through_any_program() -> anyhow::Result<()> {
+        for (program, agent) in [
+            ("claude", "claude"),
+            ("/opt/x/codex exec hi", "codex"),
+            ("node /x/@openai/codex/bin/run.js", "codex"),
+            ("/me/.local/share/claude/versions/2.1.0", "claude"),
+            ("python3 -m /x/aider.py", "aider"),
+        ] {
+            let deep = table(&[
+                (1, 0, "launchd"),
+                (10, 1, program),
+                (11, 10, "zsh"),
+                (12, 11, "make all"),
+                (13, 12, "script -q"),
+                (14, 13, "vim"),
+                (15, 14, "bash"),
+                (16, 15, "expect"),
+                (17, 16, "duet thread invite"),
+            ]);
+            assert_eq!(deep.agent_above(17)?, Some(agent), "{program}");
+        }
+        let person = table(&[
+            (1, 0, "launchd"),
+            (10, 1, "Terminal"),
+            (11, 10, "-zsh"),
+            (12, 11, "duet thread invite codex"),
+        ]);
+        assert_eq!(person.agent_above(12)?, None, "its own words do not count");
+        Ok(())
+    }
+
+    #[test]
+    fn a_walk_that_cannot_finish_is_an_error() {
+        let cut = table(&[(11, 10, "zsh"), (12, 11, "duet")]);
+        assert!(cut.agent_above(12).is_err(), "an ancestor is missing");
+        let circle = table(&[(10, 11, "zsh"), (11, 10, "zsh"), (12, 11, "duet")]);
+        assert!(circle.agent_above(12).is_err());
+        assert!(circle.agent_above(99).is_err(), "not even itself");
+    }
+
+    #[test]
+    fn this_machine_can_be_walked() -> anyhow::Result<()> {
+        agent_above().map(|_| ())
     }
 }

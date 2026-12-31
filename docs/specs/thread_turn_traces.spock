@@ -1,0 +1,60 @@
+// What recorded runs of the real server and client are checked against
+// (crates/cli/src/thread/tests/conform). Every rule is on, and what must hold is
+// the same as for `takeover` in thread_turns.spock. It is only checked along a run:
+// with this many prompts, a search of all states would take too long.
+type Session;
+
+use thread_turn_rules as rules {
+    type Session = Session;
+    const PROMPTS = 6;
+    const STOPS = 2;
+    const CLOCK = true;
+    const CHECK_SEEN = true;
+    const CHECK_CONTINUED = true;
+    const RELEASE_BY_PROMPT = true;
+    const REMEMBER_ENDED = true;
+    const REMEMBER_CLOSED = true;
+    const REMEMBER_GRANTS = true;
+    const HEED_WITHDRAWN = true;
+    const RENEW_ON_WORK = true;
+    const HOLD_UNTIL_START = true;
+    const AUTO_YIELDS = true;
+    const REFUSE_QUEUED = true;
+    const SOON_YIELDS = true;
+    const SOON_HOLDS = true;
+    const COUNT_FROM_END = true;
+    const STOP_ANY_END = true;
+    const FRESH_CLAIM = true;
+    const STOPPED_RESTS = true;
+    const REACH_TURNLESS = true;
+    const ASK_AGAIN = true;
+    const CAN_STOP = true;
+}
+
+model recorded {
+    type Session = {alice, bob, carol};
+    init = rules::State::init;
+    next = rules::State::next;
+    invariants = [
+        rules::State::one_believer,
+        rules::State::holder_prompted,
+        rules::State::one_turn_each,
+        rules::State::ended_rightly,
+        rules::State::over_stays_over,
+        rules::State::withdrawn_stays_out,
+        rules::State::no_blind_takeover,
+        rules::State::no_unasked_takeover,
+        rules::State::no_unaware_takeover,
+        rules::State::refused_stays_private,
+        rules::State::stopped_rests,
+        rules::State::works_openly,
+        rules::State::claims_can_win,
+    ];
+    step_properties = [
+        rules::State::turns_go_up,
+        rules::State::grants_stay,
+    ];
+    deadlock = false;
+    // Half of a lease is over: the code only knows when all of it is.
+    hidden = [rules::State::tick];
+}

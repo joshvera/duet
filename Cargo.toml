@@ -34,12 +34,17 @@ sheprd-tunnel = { git = "https://github.com/sheprd-labs/sheprd", rev = "48b13525
 thiserror    = "2.0.21"
 axum               = { version = "0.8.9", features = ["ws"] }
 base64             = "0.23.1"
+# Seals the bodies of thread entries (docs/threads-format.md).
+chacha20poly1305   = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 crossterm          = "0.29.0"
 futures-util       = "0.3.34"
 getrandom          = "0.4.3"
 hex                = "0.4.3"
+hkdf               = "0.13.0"
 # Proves the on-demand local relay is its user's own (`duet_relay::owner`).
 hmac               = "0.13.0"
+# Wraps a thread key to each member.
+hpke               = { version = "0.15.3", default-features = false, features = ["alloc", "chacha", "getrandom", "nistp"] }
 p256               = { version = "0.14.0", default-features = false, features = ["ecdsa", "std"] }
 portable-pty       = "0.9.0"
 # Named only for the connection a guest keeps; sheprd-relay picks its features.
@@ -67,4 +72,8 @@ unicode-segmentation = "1.13.3"
 unicode-width      = "0.2.3"
 ureq               = "3.5.2"
 url                = "2.5.9"
+# A certificate and a TLS server, for tests only.
+rcgen              = { version = "0.14.10", default-features = false, features = ["ring"] }
+spock_trace        = "0.21.0"
+tokio-rustls       = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 vt100              = "0.18.1"

@@ -12,6 +12,10 @@ pub(crate) mod apply;
 mod git;
 mod secrets;
 
+#[cfg(test)]
+pub(crate) use self::secrets::holds_secret;
+pub(crate) use self::secrets::{KEY_PREFIXES, is_secret_path};
+
 use std::fmt::Write as _;
 
 use duet_protocol::{

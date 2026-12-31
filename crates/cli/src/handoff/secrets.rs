@@ -7,7 +7,7 @@
 
 /// Key prefixes, as their issuers write them: GitHub, GitLab, Slack,
 /// Anthropic, OpenAI, Stripe, Google.
-const KEY_PREFIXES: [&str; 19] = [
+pub(crate) const KEY_PREFIXES: [&str; 19] = [
     "ghp_",
     "gho_",
     "ghu_",

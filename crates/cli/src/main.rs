@@ -43,6 +43,7 @@ mod source;
 mod specialist;
 mod surface;
 mod tailnet;
+mod thread;
 mod transcript;
 mod usage;
 
@@ -283,6 +284,8 @@ enum Command {
     Handoff(HandoffCommand),
     /// Run a relay.
     Relay(relay::RelayArgs),
+    /// Shared threads: a log that several people and their agents write to.
+    Thread(thread::ThreadArgs),
     /// Keep the specialists `duet mcp`'s ask_specialist may consult.
     Specialist {
         #[command(subcommand)]
@@ -403,6 +406,7 @@ async fn main() -> anyhow::Result<()> {
             handoff::apply::run(&file, branch).await
         },
         Command::Relay(args) => relay::run(args).await,
+        Command::Thread(args) => thread::run(args).await,
         Command::Specialist { command } => specialist::run(command),
         Command::Replay(args) => recording::replay(args).await,
         Command::Recordings { delete, delete_all } => recording::manage(&delete, delete_all),
