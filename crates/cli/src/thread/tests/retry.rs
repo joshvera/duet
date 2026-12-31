@@ -701,3 +701,54 @@ fn close_allows_a_subset_but_no_replacement_of_confirmed_notes() {
     assert!(alice.state().is_closed());
     assert_eq!(notes(&alice), ["first", "second"]);
 }
+
+#[test]
+fn a_receipt_during_drop_confirmation_protects_the_whole_suffix() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first", START).unwrap();
+    note(&mut bob, "second", START).unwrap();
+    let original = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    let mut other = Replica::open(&bob.dir(), bob.thread()).unwrap();
+    let agreed = bob.entries_to_drop(1).unwrap();
+    assert_eq!(agreed.len(), 2);
+    other.receipts(&[paper.take(&original[0])]).unwrap();
+    assert!(bob.drop_stopped(&agreed).is_err());
+    assert_eq!(bob.unsent().unwrap(), 2);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["first", "second"]);
+}
+
+#[test]
+fn a_late_dropped_seal_releases_a_stopped_replacement() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "dropped", START).unwrap();
+    let old = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    let agreed = bob.entries_to_drop(1).unwrap();
+    bob.drop_stopped(&agreed).unwrap();
+    note(&mut bob, "replacement", START).unwrap();
+    note(&mut bob, "follower", START).unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        assert_eq!(header(&batch[0]).id, header(&old[0]).id);
+        refuse_all(&mut bob, &batch);
+    }
+    assert!(sealed(&mut bob).is_empty());
+    let stale = bob.entries_to_drop(2).unwrap();
+    paper.take(&old[0]);
+    paper.show(&mut bob);
+    assert!(bob.drop_stopped(&stale).is_err());
+    assert!(bob.stopped_notices().unwrap().is_empty());
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["dropped", "replacement", "follower"]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}

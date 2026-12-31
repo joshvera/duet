@@ -341,8 +341,9 @@ impl Replica {
 fn entries_to_drop(tx: &Transaction<'_>, item: i64) -> anyhow::Result<Vec<i64>> {
     let source: String = tx
         .query_row(
-            "SELECT source FROM outbox WHERE item = ?1 AND refused IS NOT NULL
-         GROUP BY source HAVING count(*) >= ?2",
+            "SELECT source FROM outbox JOIN producers USING (source, producer)
+             WHERE item = ?1 AND refused IS NOT NULL
+             GROUP BY source HAVING count(*) >= ?2",
             params![item, int(MAX_REFUSED as u64)],
             |row| row.get(0),
         )
@@ -475,12 +476,12 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
     Ok(true)
 }
 
-/// First stopped text per source. Count all its seals, even those made
-/// before another source advanced the local log.
+/// First stopped text per source. A producer is abandoned only once
+/// the log rules out the competing seals and their entire suffix.
 const STOPPED: &str = "
     WITH stopped AS (
         SELECT source, min(item) AS item FROM (
-            SELECT source, item FROM outbox
+            SELECT source, item FROM outbox JOIN producers USING (source, producer)
             WHERE item IS NOT NULL AND refused IS NOT NULL
             GROUP BY source, item HAVING count(*) >= ?1
         ) GROUP BY source
@@ -561,6 +562,14 @@ pub(super) fn seal_one(
     let signature = sign(&my_keys(tx)?.signing, &unsigned.signed_bytes())?;
     let envelope = unsigned.sign(signature);
     let hash = Envelope::parse(&envelope)?.hash();
+    if let Some(item) = draft.item {
+        // Keep the old producer's impossible seals charged to the batch
+        // until this text takes their place. Preserve receipt evidence.
+        tx.execute(
+            "DELETE FROM outbox WHERE item = ?1 AND producer <> ?2 AND seq IS NULL",
+            params![item, producer.0],
+        )?;
+    }
     tx.execute(
         "INSERT INTO outbox (item, source, producer, n, hash, envelope, record, bytes)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",

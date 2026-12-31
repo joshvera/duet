@@ -326,6 +326,9 @@ These are duties of the writing client. Nobody can check them from the log.
    the original `n`, since each names the entry before it in `prev`. **The producer
    changes only once the log shows another entry at that `n`** that this machine
    does not recognize. A local drop can leave such an entry in flight.
+   If it takes the place of a stopped replacement, the competing seals and
+   their followers are ruled out. Retry those texts under the new producer,
+   retaining their batch charges until they are sealed again.
    For content refused as `Full`, retry the same bytes, including followers
    refused because the preceding entry did not fit. Count refused batches
    toward the three tries per connection. If the thread key changed, seal

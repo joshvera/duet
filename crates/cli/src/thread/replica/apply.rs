@@ -466,7 +466,7 @@ fn mine_is_logged(tx: &Transaction<'_>, entry: &Envelope, seq: u64) -> anyhow::R
     // The source of others for this place, and whether one of them waits.
     let others: Option<(String, bool)> = tx
         .query_row(
-            "SELECT source, max(refused IS NULL) FROM outbox
+            "SELECT source, max(refused IS NULL) FROM outbox JOIN producers USING (source, producer)
              WHERE producer = ?1 AND n = ?2 AND hash <> ?3 GROUP BY source",
             params![producer.0, int(n), hash.0],
             |row| Ok((row.get(0)?, row.get(1)?)),
