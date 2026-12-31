@@ -316,9 +316,11 @@ These are duties of the writing client. Nobody can check them from the log.
    **A refusal never ends it.** Only the person can, by giving the removal up.
    **With the hold, the machine stores who was `keyed` when the removal was queued**, and
    which invites it cancels. A restart must not forget it.
-5. What waits under 3 or 4 stays on the machine unsealed, within the outbox's limits.
-6. Each machine writes control entries under a producer of their own, so a refused one
-   holds back no content.
+5. New texts waiting under 3 or 4 stay on the machine unsealed, within the
+   outbox's limits. Previously sealed texts can still wait here under 8.
+6. Each machine writes control entries under a producer of their own. A
+   refused control entry takes no place in a content producer's sequence.
+   A hold under 4 still blocks content.
 7. The clock is read before each entry is sealed and before each is sent. After
    [the end](#the-end-of-a-thread) neither happens.
 8. **What is sealed after a refusal takes the refused entry's place**: the same producer and
