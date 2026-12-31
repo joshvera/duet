@@ -51,7 +51,8 @@ invite, or share end cancels pairing. See [pairing](pairing.md).
 
 Pairing shares one agent. A proposed second mode, where each person keeps
 their own agent and all of them record to one encrypted log, is in
-[shared threads](threads.md). Nothing of it is implemented.
+[shared threads](threads.md). Its log, server and commands (`duet thread`)
+are implemented and reviewed, but not released. No agent uses them yet.
 
 ## Relay
 
@@ -2301,9 +2302,9 @@ sequenceDiagram
 
 | Crate          | Role                                         |
 |----------------|----------------------------------------------|
-| `duet-protocol` | Wire types and access policy                 |
-| `duet` (cli)    | `share`, `acp`, `join`, `mcp`, `install`, `doctor`, `handoff`, `relay`, `specialist` |
-| `duet-relay`    | axum, WSS for hosts, HTTP MCP, local session |
+| `duet-protocol` | Wire types and access policy; `thread/`: entries and the rules for them |
+| `duet` (cli)    | `share`, `acp`, `join`, `mcp`, `install`, `doctor`, `handoff`, `relay`, `specialist`, `thread` |
+| `duet-relay`    | axum, WSS for hosts, HTTP MCP, local session; `thread/`: the thread server, which keeps ciphertext in SQLite |
 
 Dependencies include `tokio`, `portable-pty`, `vt100`, `axum`, and
 `agent-client-protocol` for the ACP message types (`duet acp` does its own
@@ -2322,6 +2323,8 @@ line-level proxying rather than use the SDK's connection).
 7. **M6** `duet join`, a web viewer for humans, and approving from the
    phone (done).
 8. **E2E** shares over Sheprd's relays (done).
+9. **Threads** the log, server and commands of [shared threads](threads.md#milestones)
+   (done and reviewed, not released); Claude Code and Codex next.
 
 ## Packaging and checks
 

@@ -1,6 +1,7 @@
 # Shared thread test vectors
 
 Part of the [shared thread format](threads-format.md), on a page of its own for its length.
+Two tests read the values from this page.
 
 ## Test vectors
 
@@ -8,7 +9,8 @@ Made with a Python program that uses only its standard library and was first che
 against RFC 6979 A.2.5, RFC 5869 A.1, RFC 9180 A.5.1 and the XChaCha draft's A.3.1. Every
 value was then recomputed with the OpenSSL 4.1 command line and was equal, and OpenSSL
 opened the three HPKE wraps. The [crates](threads-format.md#crates) did the same for the
-first draft. The bytes have changed since, so T1 starts by running them on those below.
+first draft. T1 ran them again on the bytes below, and [a
+test](../crates/cli/tests/thread_vectors.rs) does.
 
 They show that the text is complete and consistent, not that the design is sound. They
 change if a review changes the format.
@@ -283,7 +285,9 @@ valid:
   also after a restart, and the owner is told and can invite them again. Whoever was there
   before stays, however often it is tried, and a second guest who is late does not.
 - **Each rule that [the model of joining and removal](threads-format.md#the-model-of-joining-and-removal)
-  needs** has a test that fails without it.
+  needs** has a test that fails without it, and recorded runs of real clients conform to that
+  model, with a server that delays, refuses and forks. Where a client refuses an entry, the
+  model refuses it too.
 - An entry is refused, sealed again, logged and redacted. The refused one is then invalid, and
   so is each entry that followed it. If the refused one is logged instead, its text is there
   once, and what followed is sealed again after it.

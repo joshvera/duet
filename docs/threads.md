@@ -1,6 +1,7 @@
 # Shared threads
 
-Status: proposed, nothing implemented. Date: 2026-12-30.
+Status: T1 of the [milestones](#milestones) is implemented and reviewed, but not
+released: the log, the server and the commands, with no agent. Date: 2026-12-30.
 
 ## Summary
 
@@ -66,7 +67,7 @@ enter her agent's context without a further question (see
 ```bash
 duet thread serve --listen 127.0.0.1:7979 --name threads.example --data /var/lib/duet-threads
 duet thread token NAME --data DIR      # on the server: let NAME create threads
-duet thread create [--server URL] [--name LABEL] [--ttl-days N]
+duet thread create [--server URL] [--name LABEL] [--ttl-days N] [--token-file FILE]
 duet thread invite THREAD NAME         # owner
 duet thread join                       # asks for the link, without echoing it
 duet thread append THREAD --producer ID  # notes as JSON Lines on stdin
@@ -74,12 +75,12 @@ duet thread read THREAD [--after SEQ] [--max-bytes N]
 duet thread watch THREAD [--json]
 duet thread status [THREAD] [--at SEQ]  # --at: the log hash there, to compare
 duet thread stop THREAD                # end the current turn without prompting
-duet thread leave THREAD               # this machine only: the owner still has to remove it
+duet thread leave THREAD [--undo]      # this machine only: the owner still has to remove it
 duet thread remove THREAD MEMBER       # owner: drop a member, change the key
 duet thread remove THREAD --give-up    # owner: give up all that is not in the log, once named
 duet thread redact THREAD SEQ          # your own entry, or any as owner
 duet thread close THREAD               # owner: no more appends or joins
-duet thread delete THREAD [--server]   # local copy, or the server's too
+duet thread delete THREAD [--server]   # local copy, or the server's
 ```
 
 - `--name` is the address people dial, as `HOST` or `HOST:PORT`, and may be repeated. A
@@ -91,10 +92,13 @@ duet thread delete THREAD [--server]   # local copy, or the server's too
 - There is no default server. `create` refuses until one is named with
   `--server` or `DUET_THREAD_SERVER`.
 - Creating a thread also needs that server's token, from
-  `DUET_THREAD_SERVER_TOKEN` or a `0600` file, never the command line.
+  `DUET_THREAD_SERVER_TOKEN` or a `0600` file (`--token-file`), never the command line.
+- `invite` writes the link to a `0600` file, which the owner's machine deletes once the
+  invite is used, cancelled or over.
 - `invite`, `remove`, `close`, `delete --server` and redacting someone else's
   entry are the owner's, and need an interactive terminal. So do `join`,
-  `stop`, `redact` of your own entry and `delete` of the local copy. Each asks there
+  `stop`, `redact` of your own entry, `delete` of the local copy and `leave --undo`,
+  since an agent must not turn sharing on again. Each asks there
   before acting, and refuses when input or output is piped or when any ancestor
   of the process is a known agent.
 - **Deleting the owner's local copy ends the owner's role for good**, since nobody is left
@@ -102,12 +106,15 @@ duet thread delete THREAD [--server]   # local copy, or the server's too
 - `create` in a terminal makes an empty thread and records no session. An agent
   then joins it by id. `thread_create` does both, after asking on a duet surface.
 - `read` and `watch` print to a terminal for a person. Piped, their output is
-  framed as untrusted, as `duet replay` does.
+  framed as untrusted, as `duet replay` does. `watch --json` is for programs: one object
+  per line, not framed, each with `"untrusted": true` and control characters escaped.
 - `append` takes notes only in v1, so a script needs no turn. The caller picks
   a producer id and keeps it. A record is
   `{"v":1,"n":7,"entry":{"kind":"note","text":"..."}}`, where `n` counts up
   from 1 for that producer. Each gets a receipt, such as
-  `{"n":7,"seq":412,"status":"stored"}`, or `duplicate` or `refused`.
+  `{"n":7,"seq":412,"status":"stored"}`, or `duplicate` or `refused`, or `waiting` for
+  one that is on this machine and not in the log yet. What the server refuses stays
+  here with the reason and is tried again later, so no text is lost.
 
 The agent's tools in `duet mcp` are `thread_create`, `thread_join` (a thread
 id this machine has already joined, never a link), `thread_read`,
@@ -120,10 +127,11 @@ be able to issue one by accident.
 **A terminal alone proves nothing.** Codex's own `exec_command` can run a command
 in a real terminal and `write_stdin` can answer its question. So duet also
 refuses when an agent is among the process's ancestors, walking all the way up,
-through any program. [`harness.rs`](../crates/cli/src/harness.rs) looks up only
-four levels and only through shells and launchers today. If the walk cannot
-finish, duet refuses. A person typing in a shell their agent opened is refused
-too, and uses another terminal.
+through any program (`agent_above` in [`harness.rs`](../crates/cli/src/harness.rs)).
+It knows more agents than duet has adapters for. If the walk cannot
+finish, duet refuses. It runs the system's own `ps` by its full path with an empty
+environment, never one found through `PATH`. A person typing in a shell their agent
+opened is refused too, and uses another terminal.
 
 This stops an agent that simply runs the command, in either harness. It does not
 stop one that detaches first (a new tmux window, `launchctl`, a background
@@ -203,8 +211,9 @@ directory `0700`, files `0600`, as for recordings:
 - `bindings`: which harness sessions record to this thread.
 
 Sessions on one machine share the replica. Any duet process with the thread
-open may send any producer's outbox, under a file lock and in `n` order for each
-producer. The bytes are already signed, so it does not matter who sends them.
+open may send any producer's outbox, in `n` order for each producer. The bytes are
+already signed, so it does not matter who sends them, or if two do: the server answers
+the second `duplicate`.
 With no daemon, entries left by a closed session wait for the next such process.
 
 The replica is plaintext so agents can read it. Disk encryption is the
@@ -313,6 +322,7 @@ to 2 hours. A session left open does not hold a turn.
 | Claimed, but the turn never starts (Esc while hooks run, or another hook blocks the prompt) | No later hook arrives, so renewal stops after 10 minutes. The prompt is never uploaded. The teammate's turn it took over stays stopped |
 | The turn ends but no finish hook runs (Claude Code's Ctrl+Enter) | The prompt that follows continues the same turn. If none does, renewal stops as above |
 | Agent or machine dies | The lease expires. The next claimant records nothing for it |
+| The server restarts | Whoever held the turn has a whole lease to report in. One that had run out stays out |
 | Lease expires while the agent still works (sleep, lost network, a long quiet spell) | At the next hook or on reconnect it resumes the same turn if nobody has claimed since, else it is stopped as taken over |
 | Holder is offline when taken over | It works on until it reconnects, then is stopped. Its entries are `late` |
 | Server unreachable at the prompt | After 2 s the prompt goes ahead without a turn, and the person is told. Its entries are queued as `late`. The hook leaves a withdrawal for its claim, which `duet mcp` sends before anything else on reconnect, so a claim still on its way takes over nothing once the withdrawal has arrived |
@@ -368,6 +378,13 @@ With [spock](https://github.com/leostera/spock) 0.21.0:
 ```bash
 spock check --max-memory 16G docs/specs/thread_turns.spock
 ```
+
+**The code is held to the same rules.** [Tests](../crates/cli/src/thread/tests/conform/runs.rs)
+record runs of the real server and client connection and check them with `spock_trace` against
+[thread_turn_traces.spock](specs/thread_turn_traces.spock). The server tells each step as a
+`tracing` event. Until T2, a small stand-in plays the adapter. A repeated or refused message
+and a restart are no steps of the model, so they may change nothing. The check sees a wrong
+step, not one that is missing, and no timing: ordinary tests cover those.
 
 ## Components
 
@@ -492,24 +509,26 @@ included. A match becomes `[redacted: <kind>]`.
 | Rule | Catches |
 |---|---|
 | Secret file read or written | The whole input except the path, and the whole output, when `is_secret_path` matches a path in the input. Shell commands are split into words first, quoted commands and redirections included, so `cat .env` and `sh -c "cat .env"` match. `Write`, `Edit` and each file in an `apply_patch` count |
-| Environment dump | The whole output of `env`, `printenv`, `set` or `export -p` |
+| Environment dump | The whole output of `env`, `printenv`, `set` or `export -p`, also through `sudo`, `timeout`, `ssh`, `docker exec`, `sh -c` and the like, of `/proc/*/environ`, and of one-line programs that read the environment |
 | Known keys | What the handoff filter knows, plus `ASIA...`, `ya29...` and `hf_...` |
 | Private keys | From the armor's first line to its last, or to the end of the piece. A last line with no first redacts from the start of the piece, since a tail can begin inside a key |
-| Tokens | JWTs, and what follows `Bearer` or `Basic` |
+| Tokens | JWTs, what follows `Bearer` or `Basic` unless it is one short word, the value of an `Authorization` header and of cookies, and passwords given as `curl -u`, `mysql -p` or `--password X` |
 | Credentials in URLs | The part between `://` and `@` |
-| Assignments | The value after a name containing `key`, `token`, `secret`, `password`, `passwd`, `credential` or ending in `pass`, in shell, JSON or YAML form, if it has at least six characters |
+| Assignments | The value after a name containing `key`, `token`, `secret`, `password`, `passwd`, `credential` or ending in `pass`, in shell, JSON or YAML form (blocks too), if it has at least six characters |
 | duet's own links | Join, host, tailnet, Sheprd and thread links |
 
-The handoff filter alone misses most of these: it was a backstop for patches a
-person reviews first, and here nobody does. The assignment rule is loose on
-purpose: tried on the source of duet and spock, it matched 0.4% and 0.2% of
-lines, almost all harmless, such as `password: SecretString`. That costs a
-teammate's agent a few details. The six-character minimum keeps it there, and
-lets shorter passwords through.
+The handoff filter alone misses most of these: it was a backstop for patches a person
+reviews first, and here nobody does. The assignment rule is loose on purpose: on duet's
+own source all rules together match 0.7% of lines, almost all harmless, such as `password:
+SecretString`. That costs a teammate's agent a few details. The six-character minimum
+keeps it there, and lets shorter passwords through.
 
 They will also miss secrets with no telling name or shape, and reads that hide
-the file name, such as `cat .e*`, `F=.env; cat $F` or a script that opens it. The
-consent text says so.
+the file name, such as `cat .e*`, `F=.env; cat $F` or a script that opens it. So
+does what a password manager or cloud tool prints (`op read`, `pass show`, `vault kv get`,
+`kubectl get secret`, `security find-generic-password -w`), unless its shape is known, and
+`docker inspect`, `ps e`, `systemctl show-environment` and Digest logins. The consent text
+says so.
 
 `redact` erases an entry afterwards: your own, or any for the owner. The signed
 `redacted` entry names its target by member, producer, `n` and ciphertext hash. `seq` is
@@ -638,8 +657,9 @@ seen it, with the new keys' fingerprint, eight groups of four hex digits, to com
 of band.
 
 A short [format specification](threads-format.md) is drafted and had three independent
-reviews. **A human cryptographer must review the format and the implementation before v1
-is released or used for any real thread.** T1 can be merged without that. The format lists
+reviews. What the third asked for has been checked again. **A human cryptographer must
+review the format and the implementation before v1 is released or used for any real
+thread.** T1 can be merged without that. The format lists
 [what to look at](threads-format.md#for-the-reviewer). It may still change until then, and
 threads made earlier may stop working.
 
@@ -688,7 +708,8 @@ and by clients where they apply.
 | Members | 8 | Invite refused |
 | Connections per member | 8 | Newest refused |
 | Appends per member | 120 a minute, burst 240 | Told when to retry |
-| Watcher's queue | 256 entries | Disconnected, resumes from its `seq` |
+| Messages about the turn per member | 120 a minute, burst 240 | They wait, and none is lost |
+| Watcher's queue | None: each connection reads on from its own `seq` in the database, a batch at a time | A slow one falls behind and costs no memory |
 | Outbox, `waiting` included | 5,000 entries or 16 MiB | Recording pauses, then a `gap` entry |
 | One member's share of a thread | 32 MiB | Their appends refused |
 | One creation token | 20 threads and 1 GiB | `create` and its threads' appends refused |
@@ -749,16 +770,29 @@ text. Agents read the thread when told of it, and what they read steers them.
 ## Milestones
 
 1. **T0, prototypes.** Done, except for the [open list](threads-prototypes.md#still-open).
-2. **T1, log and server.** Starts with the format specification and its review. Then
-   types, encryption, replica, `serve` and the commands, with the terminal and ancestor
-   checks, and no agent. First, update `ecdsa` in `Cargo.lock` to 0.17.1, since 0.17.0
-   is withdrawn, and run the format's test vectors. Tests: every rule and case listed
-   [there](threads-vectors.md), resend after a lost receipt, crash between
+2. **T1, log and server.** Implemented and reviewed, not released. Starts with the format specification
+   and its review. Then types, encryption, replica, `serve` and the commands, with the
+   terminal and ancestor checks, and no agent. First, update `ecdsa` in `Cargo.lock` to
+   0.17.1, since 0.17.0 is withdrawn, and run the format's test vectors. Tests: every rule
+   and case listed [there](threads-vectors.md), resend after a lost receipt, crash between
    steps, two claims at once, a retried claim, a withdrawn claim, a takeover while the
    holder is offline or works without a turn, expired lease, a thread's end on a server
-   that ignores it, forged, missing and reordered entries, every limit, erased content
-   in raw files, an owner-only command run by an agent in a real terminal, and each
-   secret rule against the cases the handoff filter misses.
+   that ignores it, forged, missing and reordered entries, every limit, erased content in
+   raw files, an owner-only command run by an agent in a real terminal, and each secret
+   rule against the cases the handoff filter misses. **Required before merging: recorded
+   runs of the real turn code conform to [the model](#turns)**, for a takeover, two claims
+   at once, a retried and a withdrawn claim, late and repeated messages, a stop, an
+   expired lease and a restart. Each of the model's 19 `bug_` rules is broken on purpose
+   in a copy, and the check has to reject it. T1 has ten: `claim_without_seen`,
+   `continue_without_turn`, `release_by_turn`, `renew_after_end`, `claim_after_release`,
+   `retry_claims_again`, `claim_after_withdrawal`, `automatic_takes_over`,
+   `queued_takes_known_turn` and, for stops, `turnless_out_of_reach`. The other nine are
+   rules of the adapter, so T2 and T3 must do the same for them. **Required too: recorded
+   runs of the real clients conform to [the model of joining and
+   removal](threads-format.md#the-model-of-joining-and-removal)**, with a server that delays,
+   refuses and forks, and the check rejects 14 of its 15 `bug_` rules broken in a copy. The
+   other, `bug_key_apart`, cannot be written in this code: a removal and its key change are one
+   type.
 3. **T2, Claude Code.** Starts by testing what happens to a queued message (first in the
    [open list](threads-prototypes.md#still-open)), since a rule in [Turns](#turns) depends
    on it. Then hook install and checks, recording, takeover, tools, watch pane, and Escape
