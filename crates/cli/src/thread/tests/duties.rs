@@ -490,3 +490,28 @@ fn whoever_joined_is_new_until_a_person_was_told() {
     alice.greeted(MemberId(2)).unwrap();
     assert!(alice.new_members().unwrap().is_empty(), "told once");
 }
+
+#[test]
+fn close_cannot_overtake_a_note_released_by_removal() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    alice.remove(MemberId(2), START).unwrap();
+    note(&mut alice, "held", START).unwrap();
+    assert_eq!(all(&mut alice), 0);
+    paper.collect(&mut alice);
+    paper.show(&mut alice);
+    assert!(!alice.owner_duties(START).unwrap());
+    assert!(alice.held().unwrap().is_none());
+    assert_eq!(alice.unsent().unwrap(), 1);
+    assert!(alice.close(START).is_err(), "the note has not been sealed");
+    assert_eq!(all(&mut alice), 1);
+    assert!(alice.close(START).is_err(), "the note has not been logged");
+    paper.sync(&mut alice);
+    alice.close(START).unwrap();
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    assert!(note(&mut other, "too late", START).is_err());
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+    assert_eq!(notes(&alice), ["held"]);
+    assert_eq!(alice.unsent().unwrap(), 0);
+}

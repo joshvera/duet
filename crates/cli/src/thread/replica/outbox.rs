@@ -102,6 +102,9 @@ impl Replica {
             if n < next {
                 return Ok(Recorded::Duplicate { n });
             }
+            if owner::pending_close(tx)?.is_some() {
+                bail!("the owner is closing the thread, so nothing more is recorded");
+            }
             if n > next {
                 bail!("{n} leaves a gap: the next number is {next}");
             }

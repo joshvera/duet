@@ -182,6 +182,7 @@ impl Session<'_> {
     }
 
     pub(crate) async fn close_thread(&mut self, now: u64) -> anyhow::Result<()> {
+        self.replica.check_pending_text()?;
         self.catch_up().await?;
         let entry = self.replica.close(now)?;
         self.logged(entry).await

@@ -17,7 +17,7 @@ use duet_protocol::thread::{
     state::{Member, State},
 };
 use duet_relay::thread::sqlite::{int, uint};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -143,23 +143,42 @@ pub(super) fn settle_hold(tx: &Transaction<'_>, state: &State) -> anyhow::Result
     Ok(())
 }
 
-/// Whether a key change of ours is on its way, sealed and not refused.
-fn is_on_its_way(tx: &Transaction<'_>) -> anyhow::Result<bool> {
+/// The first live control entry matching this kind, in producer order.
+fn pending_control(
+    tx: &Transaction<'_>,
+    matches: impl Fn(&Public) -> bool,
+) -> anyhow::Result<Option<Hash>> {
     let mut rows = tx.prepare_cached(
         "SELECT envelope FROM outbox
-         WHERE source = ?1 AND refused IS NULL AND envelope IS NOT NULL",
+         WHERE source = ?1 AND refused IS NULL AND envelope IS NOT NULL ORDER BY id",
     )?;
     let mut rows = rows.query([CONTROL])?;
     while let Some(row) = rows.next()? {
         let entry = Envelope::parse(&row.get::<_, Vec<u8>>(0)?)?;
-        if matches!(
-            entry.header.public,
-            Public::KeyChanged(_) | Public::MemberRemoved { .. }
-        ) {
-            return Ok(true);
+        if matches(&entry.header.public) {
+            return Ok(Some(entry.hash()));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn is_on_its_way(tx: &Transaction<'_>) -> anyhow::Result<bool> {
+    Ok(pending_control(tx, |public| {
+        matches!(public, Public::KeyChanged(_) | Public::MemberRemoved { .. })
+    })?
+    .is_some())
+}
+
+pub(super) fn pending_close(tx: &Transaction<'_>) -> anyhow::Result<Option<Hash>> {
+    pending_control(tx, |public| matches!(public, Public::Closed))
+}
+
+fn no_waiting_text(conn: &Connection) -> anyhow::Result<()> {
+    let count: i64 = conn.query_row("SELECT count(*) FROM waiting", [], |row| row.get(0))?;
+    if count > 0 {
+        bail!("{count} local entries still wait for the log. Sync them before closing the thread");
+    }
+    Ok(())
 }
 
 fn control(public: Public) -> Draft<'static> {
@@ -446,6 +465,11 @@ impl Replica {
         })
     }
 
+    /// Check before the close command starts a sync that could publish notes.
+    pub(crate) fn check_pending_text(&self) -> anyhow::Result<()> {
+        no_waiting_text(&self.conn)
+    }
+
     /// Queue `closed`. The key is changed first if someone joined since the
     /// last change, because afterwards it can never be.
     pub(crate) fn close(&mut self, now: u64) -> anyhow::Result<Hash> {
@@ -456,6 +480,11 @@ impl Replica {
             }
             if is_behind_a_receipt(tx, state)? {
                 bail!("this machine is still catching up with the thread");
+            }
+            // Another handle may have recorded a note during catch-up.
+            no_waiting_text(tx)?;
+            if pending_close(tx)?.is_some() {
+                bail!("the thread is already closing");
             }
             seal_one(tx, state, control(Public::Closed))
         })
