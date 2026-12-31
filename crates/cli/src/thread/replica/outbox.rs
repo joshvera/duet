@@ -714,15 +714,35 @@ pub(super) fn refused(tx: &Transaction<'_>, entry: &Hash, why: &str) -> anyhow::
     let Some((id, source, item)) = row else {
         return Ok(());
     };
-    tx.execute(
-        "UPDATE outbox SET refused = ?2, envelope = NULL, record = NULL WHERE id = ?1",
-        params![id, why],
+    // Keep the predecessor in each signed content header, never the body.
+    // A later log entry can then rule out all but its actual followers.
+    let mut entries = tx.prepare_cached(
+        "SELECT id, envelope FROM outbox
+         WHERE source = ?1 AND id >= ?2 AND refused IS NULL",
     )?;
-    tx.execute(
-        "UPDATE outbox SET refused = 'it follows a refused entry', envelope = NULL, record = NULL
-         WHERE source = ?1 AND id > ?2 AND refused IS NULL",
-        params![source, id],
+    let mut retired = Vec::new();
+    for row in entries.query_map(params![source, id], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (at, bytes) = row?;
+        let head = if item.is_some() {
+            Some(Envelope::parse(&bytes)?.bytes_without_body())
+        } else {
+            None
+        };
+        retired.push((at, head));
+    }
+    let mut retire = tx.prepare_cached(
+        "UPDATE outbox SET refused = ?2, envelope = ?3, record = NULL WHERE id = ?1",
     )?;
+    for (at, head) in retired {
+        let reason = if at == id {
+            why
+        } else {
+            "it follows a refused entry"
+        };
+        retire.execute(params![at, reason, head])?;
+    }
     tx.execute(
         "DELETE FROM outbox WHERE id IN (
              SELECT id FROM (

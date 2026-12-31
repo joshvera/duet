@@ -565,3 +565,21 @@ fn a_stopped_note_and_its_followers_explain_how_to_resume() {
         );
     }
 }
+
+#[test]
+fn a_stopped_follower_can_retry_when_its_predecessor_is_known() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    for text in ["first", "second", "third"] {
+        note(&mut bob, text, START).unwrap();
+    }
+    let first = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    paper.take(&first[0]);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["first", "second", "third"]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}

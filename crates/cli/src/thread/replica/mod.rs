@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS outbox (     -- sealed and signed, not in the log yet
     producer BLOB NOT NULL,
     n        INTEGER NOT NULL,
     hash     BLOB NOT NULL,
-    envelope BLOB,                      -- NULL once refused
+    envelope BLOB,                      -- on refusal only the content header and signature
     record   BLOB,                      -- goes with `member_added`
     bytes    INTEGER NOT NULL,
     seq      INTEGER,                   -- from its receipt

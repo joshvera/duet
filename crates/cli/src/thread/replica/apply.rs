@@ -496,6 +496,24 @@ fn mine_is_logged(tx: &Transaction<'_>, entry: &Envelope, seq: u64) -> anyhow::R
         )?;
         tx.execute("DELETE FROM waiting WHERE id = ?1", [item])?;
     }
+    // A refused follower naming another predecessor cannot occur in this
+    // log. Keep every other hash, including legacy rows without headers.
+    let mut followers = tx.prepare_cached(
+        "SELECT id, envelope FROM outbox WHERE producer = ?1 AND n = ?2 + 1
+         AND item IS NOT NULL AND refused IS NOT NULL AND envelope IS NOT NULL AND seq IS NULL",
+    )?;
+    let mut dead = Vec::new();
+    for row in followers.query_map(params![producer.0, int(n)], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (id, head) = row?;
+        if Envelope::parse(&head)?.header.prev != hash {
+            dead.push(id);
+        }
+    }
+    for id in dead {
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+    }
     // With every other copy of the same text, sealed again after a refusal.
     tx.execute(
         "DELETE FROM outbox WHERE id = ?1 OR item = ?2",
