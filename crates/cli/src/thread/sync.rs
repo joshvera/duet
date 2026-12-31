@@ -30,7 +30,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// refuses one only when someone joined, which each open invite can do once.
 const MAX_CHANGES: usize = 40;
 
-/// How often one connection seals the same texts again after a refusal. They
+/// How many refused batches of content one connection tries. The texts
 /// are kept, and the next connection tries again.
 const MAX_REFUSALS: usize = 3;
 
@@ -49,8 +49,9 @@ pub(crate) struct Session<'a> {
     resume_at: Option<Instant>,
     /// How much of the thread's quota is used, in percent.
     pub(crate) used: u8,
-    /// Batches of which the server refused something for good.
+    /// Refused batches, including those that ran out of space.
     refusals: usize,
+    pub(super) controls_only: bool,
     /// Removals and key changes sealed on this connection.
     changes: usize,
     pub(crate) turn: Turn,
@@ -191,6 +192,7 @@ impl<'a> Session<'a> {
             resume_at: None,
             used,
             refusals: 0,
+            controls_only: false,
             changes: 0,
             turn: Turn::default(),
         })
@@ -211,7 +213,7 @@ impl<'a> Session<'a> {
         // What waits was written after everything that the server has. Until
         // that is here, it would be sealed under a key that someone who was
         // removed since still holds.
-        if self.refusals < MAX_REFUSALS && self.is_current()? {
+        if !self.controls_only && self.refusals < MAX_REFUSALS && self.is_current()? {
             self.replica.seal(&|| clock.now())?;
         }
         self.send_waiting().await?;
@@ -367,7 +369,11 @@ impl<'a> Session<'a> {
         if self.replica.state().signing_key(me).is_none() {
             return Ok(());
         }
-        let mut batch = self.replica.outgoing(self.clock.now())?;
+        let mut batch = self.replica.outgoing_for(
+            self.clock.now(),
+            self.target,
+            !self.controls_only && self.refusals < MAX_REFUSALS,
+        )?;
         let count = batch.len();
         let message = match batch.first_mut().map(|first| first.record.take()) {
             None => return Ok(()),

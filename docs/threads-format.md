@@ -276,23 +276,33 @@ These are duties of the writing client. Nobody can check them from the log.
    outbox insert, since several processes share a replica.
 2. **Nothing is sent before it is on disk**, with every key it depends on. That holds for
    `created` above all: key 1 is wrapped for nobody.
-3. **Nothing is sealed until the log is applied up to where the server says it is**: the
+3. **No content is sealed until the log is applied up to where the server says it is**: the
    `seq` it names on connecting, and every `seq` a receipt names, with that entry at that
    place. Otherwise text written offline goes out under a key that someone who was removed
-   since still holds, or under the one in a used invite. It also stops a server
-   from giving receipts for a log that it does not show.
-   **At most one batch of content is sealed beyond the machine's newest entry in the
-   log**, 100 entries or 1 MiB, so a server that sends no receipts gets no more than that.
-   Refused entries count, but sealing the same text again does not.
-   **Neither limits a server that shows this member a history of its own**, with the
+   since still holds, or under the one in a used invite. The connection target
+   belongs to that session. Receipts are shared across the replica's processes.
+   An owner can queue a removal offline after a failed sync and sign it if
+   no receipt is outstanding.
+   **At most one batch of content is sealed beyond the machine's newest
+   entry in the log**, 100 entries or 1 MiB across all sources. Each text
+   counts once, even after repeated refusals or a stop under duty 8. Otherwise
+   a server hiding a removal could collect another batch under the old key
+   simply by refusing the first. One stopped batch can block every source.
+   Each drop confirmed by a person frees the space charged to the discarded
+   texts, allowing that much more to be sealed even under the same key.
+   **These limits do not stop a server that shows this member a history of its own**, with the
    removal left out and every receipt kept. See [a hidden removal](#a-hidden-removal).
    Nor one that holds a removal back from everyone, the owner too: until it is in the
    owner's log, the others keep writing under the old key.
-4. **Once the owner's machine has queued a removal, it seals no other body**, and the same
-   goes for a `key_changed`. A removal is queued when the person confirms it, before
-   anything is sent: the wish and the hold are one database transaction, whether or not the
-   entry can be sealed yet. Until it is in the log, rule 8 allows only the old key, which
-   the removed member holds. The hold ends when the log shows:
+4. **Once the owner's machine has queued a removal, it seals no other body
+   and selects no content for sending.** The same goes for a `key_changed`.
+   Controls still go out. This holds even for a note already sealed and
+   waiting for space. A batch already handed to a sender cannot be recalled.
+   After the person confirms, the machine records the wish and the hold in
+   one database transaction, whether or not the entry can
+   be sealed yet. The removal is queued when that transaction commits.
+   Until it is in the log, rule 8 allows only the old key, which the removed
+   member holds. The hold ends when the log shows:
    - for a removal, everyone it removes and every invite it cancels as `removed`, by this
      entry or another. An open invite can hold a key that the hold is there to leave
      behind, and whoever used it meanwhile [is removed too](#removing-a-member);
@@ -306,15 +316,33 @@ These are duties of the writing client. Nobody can check them from the log.
    **A refusal never ends it.** Only the person can, by giving the removal up.
    **With the hold, the machine stores who was `keyed` when the removal was queued**, and
    which invites it cancels. A restart must not forget it.
-5. What waits under 3 or 4 stays on the machine unsealed, within the outbox's limits.
-6. Each machine writes control entries under a producer of their own, so a refused one
-   holds back no content.
+5. New texts waiting under 3 or 4 stay on the machine unsealed, within the
+   outbox's limits. Previously sealed texts can still wait here under 8.
+6. Each machine writes control entries under a producer of their own. A
+   refused control entry takes no place in a content producer's sequence.
+   A hold under 4 still blocks content.
 7. The clock is read before each entry is sealed and before each is sent. After
    [the end](#the-end-of-a-thread) neither happens.
 8. **What is sealed after a refusal takes the refused entry's place**: the same producer and
-   the same `n`. Everything sealed after the refused one is sealed again too, each at the
-   `n` it had, since each names the entry before it in `prev`. **The producer changes only
-   once the log shows another entry at that `n`** that this machine did not seal.
+   the same `n`. Retrying anything sealed after it also requires sealing again at
+   the original `n`, since each names the entry before it in `prev`. **The producer
+   changes only once the log shows another entry at that `n`** that this machine
+   does not recognize. A local drop can leave such an entry in flight.
+   If it takes the place of a stopped replacement, the competing seals and
+   their followers are ruled out. Retry those texts under the new producer,
+   retaining their batch charges until they are sealed again.
+   For content refused as `Full`, retry the same bytes, including followers
+   refused because the preceding entry did not fit. Count refused batches
+   toward the three tries per connection. If the thread key changed, seal
+   again under the current key, keeping the old hash.
+   **Stop before a ninth possible seal of a waiting text.** Keep the hashes
+   of all eight, even after a restart. Hold later texts from that source.
+   When the log settles a place, a seal at the next place with a different
+   `prev` can no longer be valid. Discard it and retry if there is room.
+   Older copies can lack those headers, so an unknown predecessor still counts.
+   Only a person may drop a stopped text. Discard its already sealed followers
+   with it so none can be retried at a different place. Keep the local event
+   numbers to recognize repeated input.
 
 **A refusal proves nothing.** A dishonest server may have kept the signed entry, and it can
 still appear in the log. Duty 8 makes sure that **only one of the two ever does**: rule 5
@@ -512,8 +540,10 @@ previous key does not open or match, it is not used, and the person is told that
 entries stay unreadable. Recording goes on, since the current key is good.
 
 The owner's machine changes the key at its next sync whenever a `member_key` is
-newer than the last change. It does so before it sends `closed`, and never after, when
-a `key_changed` can only be refused. **While a removal or a cancelled invite is
+newer than the last change. A join seen before sending `closed` displaces the
+queued close so the key can change first. An already sent close can still reach
+the log. After that, a `key_changed` can only be refused.
+**While a removal or a cancelled invite is
 [not finished](#writing-entries), it seals no `key_changed`**, whatever join calls for one:
 that would give a key to whoever used the invite. The removal brings the new key.
 
@@ -653,7 +683,7 @@ Not the text, names, labels, or what a content entry is. It does see:
 
 | It can | What limits it |
 |---|---|
-| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. If the server gives no receipts, or shows the log only up to some entry, a member seals one more batch at most ([Writing](#writing-entries), 3) and sees an outage. **After a removal, "one batch" needs both: a server that keeps one history, and the removal already in the owner's log.** Otherwise the server can hold the removal back from everyone, and the others keep writing under the old key. Only the owner's machine then says that it waits |
+| Withhold the newest entries, from everyone or from some. A removal, key change or redaction is then late | Nothing inside the format. Even with repeated refusals the server gets at most one more batch unless a person drops stopped texts. Each confirmed drop allows that much more ([Writing](#writing-entries), 3). **The one-batch limit after removal assumes a single history and the removal already in the owner's log.** If the server withholds the removal even from the owner, the others keep writing under the old key. Only the owner's machine then says that it waits |
 | Show members different histories, **each going on for as long as it likes** | The two can never be joined: an entry whose author had seen past the split fails rule 7 on the other side. But each is valid, with a receipt for every entry, and to a member it looks as if the others were silent. **Only comparing log hashes over another channel shows it**, so `duet thread status` prints the log hash, at any `seq` two people agree on. The worst case is [a hidden removal](#a-hidden-removal) |
 | Choose the order of entries by different authors | Not before something the author had seen, and not within one producer |
 | Say an entry was refused when it was not | One log can hold only the refused entry or its retry, [never both](#writing-entries). Each can be shown to a different side. That is two histories, as above |
@@ -668,8 +698,9 @@ It cannot read a body, write or change an entry, add a member, use an entry in
 another thread, or point a redaction elsewhere. The exceptions need
 [a leaked invite](#a-leaked-invite) or a member who helps it.
 
-A server restored from an old backup has lost entries that its clients have. They stop
-too, and say so. That is intended, and the way on is a new thread.
+After a server restore, clients that detect missing entries or a different history
+stop and say so. They need a new thread. A client still on the restored prefix
+can receive content again if the backup predates its redaction.
 
 ### A removed member
 
@@ -738,7 +769,8 @@ spock check --max-memory 16G docs/specs/thread_members.spock
 ```
 
 - What must hold is what is said above of whoever has seen the removal, of the owner, of
-  one batch, and of comparing.
+  one batch, and of comparing. The model does not cover a person's
+  decision to drop stopped texts and free batch space.
 - Each `bug_` model leaves out one rule, and then something of that breaks: the key change
   inside the removal, a new key each time, cancelling the invites, the hold after a removal
   and after a cancellation, what ends it, the limit of one batch, the key of the log as

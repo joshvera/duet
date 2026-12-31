@@ -17,12 +17,12 @@ use duet_protocol::thread::{
     state::{Member, State},
 };
 use duet_relay::thread::sqlite::{int, uint};
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 
 use super::{
     Replica, meta,
-    outbox::{CONTROL, Draft, is_behind_a_receipt, seal_one},
+    outbox::{CONTROL, Draft, is_behind_a_receipt, refused, seal_one},
     stored, thread_key,
 };
 use crate::thread::{crypto::Invite, link::Link, secret::Secret};
@@ -118,6 +118,22 @@ fn hold(tx: &Transaction<'_>, held: &Held) -> anyhow::Result<()> {
 /// by whichever entry, and a later key. A closed thread takes no key change
 /// alone, and no content that one could protect.
 pub(super) fn settle_hold(tx: &Transaction<'_>, state: &State) -> anyhow::Result<()> {
+    // A join can arrive after close was queued. Retire the close and
+    // its dependent controls in the same transaction that learns the join,
+    // before another handle can send them. A removal keeps its durable hold.
+    // Wait for promised entries first, since close may already be logged.
+    if !state.is_closed()
+        && state.key_is_older_than_a_join()
+        && !is_behind_a_receipt(tx, state)?
+        && let Some(close) = pending_close(tx)?
+    {
+        refused(
+            tx,
+            &close,
+            "a join displaced the queued close. A close already sent may still be logged. \
+             Sync and check status before closing again",
+        )?;
+    }
     let Some(mut held) = held(tx)? else {
         return Ok(());
     };
@@ -143,23 +159,40 @@ pub(super) fn settle_hold(tx: &Transaction<'_>, state: &State) -> anyhow::Result
     Ok(())
 }
 
-/// Whether a key change of ours is on its way, sealed and not refused.
-fn is_on_its_way(tx: &Transaction<'_>) -> anyhow::Result<bool> {
+/// The first live control entry matching this kind, in producer order.
+fn pending_control(
+    tx: &Transaction<'_>,
+    matches: impl Fn(&Public) -> bool,
+) -> anyhow::Result<Option<Hash>> {
     let mut rows = tx.prepare_cached(
         "SELECT envelope FROM outbox
-         WHERE source = ?1 AND refused IS NULL AND envelope IS NOT NULL",
+         WHERE source = ?1 AND refused IS NULL AND envelope IS NOT NULL ORDER BY id",
     )?;
     let mut rows = rows.query([CONTROL])?;
     while let Some(row) = rows.next()? {
         let entry = Envelope::parse(&row.get::<_, Vec<u8>>(0)?)?;
-        if matches!(
-            entry.header.public,
-            Public::KeyChanged(_) | Public::MemberRemoved { .. }
-        ) {
-            return Ok(true);
+        if matches(&entry.header.public) {
+            return Ok(Some(entry.hash()));
         }
     }
-    Ok(false)
+    Ok(None)
+}
+
+fn is_on_its_way(tx: &Transaction<'_>) -> anyhow::Result<bool> {
+    Ok(pending_control(tx, |public| {
+        matches!(public, Public::KeyChanged(_) | Public::MemberRemoved { .. })
+    })?
+    .is_some())
+}
+
+pub(super) fn pending_close(tx: &Transaction<'_>) -> anyhow::Result<Option<Hash>> {
+    pending_control(tx, |public| matches!(public, Public::Closed))
+}
+
+fn pending_text(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT id FROM waiting ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }
 
 fn control(public: Public) -> Draft<'static> {
@@ -446,9 +479,24 @@ impl Replica {
         })
     }
 
+    /// Keep the ids in order. Another writer can replace a logged note
+    /// with a new one while the person is deciding.
+    pub(crate) fn pending_text(&self) -> anyhow::Result<Vec<i64>> {
+        Ok(pending_text(&self.conn)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&mut self, now: u64) -> anyhow::Result<Hash> {
+        self.close_confirmed(now, &[])
+    }
+
+    pub(crate) fn queued_close(&mut self) -> anyhow::Result<Option<Hash>> {
+        self.write(|tx, _| pending_close(tx))
+    }
+
     /// Queue `closed`. The key is changed first if someone joined since the
     /// last change, because afterwards it can never be.
-    pub(crate) fn close(&mut self, now: u64) -> anyhow::Result<Hash> {
+    pub(crate) fn close_confirmed(&mut self, now: u64, confirmed: &[i64]) -> anyhow::Result<Hash> {
         self.write(|tx, state| {
             must_be_open(tx, state, now)?;
             if held(tx)?.is_some() || state.key_is_older_than_a_join() {
@@ -456,6 +504,17 @@ impl Replica {
             }
             if is_behind_a_receipt(tx, state)? {
                 bail!("this machine is still catching up with the thread");
+            }
+            // A confirmed note may have reached the log during catch-up.
+            // Every remaining id must be in the original ordered snapshot.
+            if pending_text(tx)?
+                .iter()
+                .any(|id| confirmed.binary_search(id).is_err())
+            {
+                bail!("the local entries changed. Check status and confirm close again");
+            }
+            if let Some(queued) = pending_close(tx)? {
+                return Ok(queued);
             }
             seal_one(tx, state, control(Public::Closed))
         })

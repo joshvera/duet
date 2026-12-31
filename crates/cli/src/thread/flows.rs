@@ -149,7 +149,7 @@ pub(crate) async fn join(home: &Home, link: &Link, clock: &Clock) -> anyhow::Res
 }
 
 impl Session<'_> {
-    /// Wait until the log shows `entry`, or the server refused it.
+    /// Wait until the log shows `entry`, or it was refused or withdrawn.
     async fn logged(&mut self, entry: Hash) -> anyhow::Result<()> {
         let mut refused = None;
         self.until(|session| {
@@ -158,7 +158,7 @@ impl Session<'_> {
         })
         .await?;
         match refused {
-            Some(why) => bail!("the thread server refused it: {}", clean(&why)),
+            Some(why) => bail!("the entry was refused or withdrawn: {}", clean(&why)),
             None => Ok(()),
         }
     }
@@ -181,10 +181,28 @@ impl Session<'_> {
         Ok((member, link))
     }
 
-    pub(crate) async fn close_thread(&mut self, now: u64) -> anyhow::Result<()> {
+    pub(crate) async fn close_thread(&mut self, now: u64, confirmed: &[i64]) -> anyhow::Result<()> {
+        // Catch up and finish any key change without publishing the notes
+        // the person agreed to leave here.
+        self.controls_only = true;
+        // Catch-up itself can send (or displace) a previous close. Follow
+        // that request instead of silently signing a replacement.
+        let queued = self.replica.queued_close()?;
         self.catch_up().await?;
-        let entry = self.replica.close(now)?;
-        self.logged(entry).await
+        if self.replica.state().is_closed() {
+            return Ok(());
+        }
+        let entry = match queued {
+            Some(entry) => entry,
+            None => self.replica.close_confirmed(now, confirmed)?,
+        };
+        self.logged(entry).await?;
+        self.replica.refresh()?;
+        anyhow::ensure!(
+            self.replica.state().is_closed(),
+            "close did not reach the log"
+        );
+        Ok(())
     }
 
     pub(crate) async fn redact(&mut self, seq: u64, now: u64) -> anyhow::Result<()> {

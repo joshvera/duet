@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS thread (
     halted    TEXT,
     trouble   TEXT,
     away      INTEGER NOT NULL DEFAULT 0,
-    unclean   INTEGER NOT NULL DEFAULT 0  -- erased, but still in the WAL
+    unclean   INTEGER NOT NULL DEFAULT 0  -- erasure generation, positive while due
 ) STRICT;
 CREATE TABLE IF NOT EXISTS keys (
     number INTEGER PRIMARY KEY,
@@ -102,7 +102,7 @@ CREATE TABLE IF NOT EXISTS outbox (     -- sealed and signed, not in the log yet
     producer BLOB NOT NULL,
     n        INTEGER NOT NULL,
     hash     BLOB NOT NULL,
-    envelope BLOB,                      -- NULL once refused
+    envelope BLOB,                      -- on refusal only the content header and signature
     record   BLOB,                      -- goes with `member_added`
     bytes    INTEGER NOT NULL,
     seq      INTEGER,                   -- from its receipt
@@ -290,12 +290,29 @@ impl Replica {
             SCHEMA => {},
             _ => bail!("this copy of thread {thread} is from a newer duet: update this one"),
         }
+        // An older process may already have the file open. Its boolean
+        // writes must neither clear a newer erasure nor reuse generation 1.
+        // Only a generation-aware checkpoint can mark the copy clean.
+        tx.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS legacy_cleanup
+             AFTER UPDATE OF unclean ON thread
+             WHEN OLD.unclean <> 0 AND NEW.unclean IN (0, 1)
+             BEGIN
+                UPDATE thread SET unclean = CASE NEW.unclean
+                    WHEN 0 THEN OLD.unclean ELSE abs(OLD.unclean) + 1 END;
+             END;",
+        )?;
         tx.commit()?;
         Ok(Self {
             thread,
             conn,
             state: State::new(thread),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn skip_busy_wait(&self) -> rusqlite::Result<()> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)
     }
 
     #[cfg(test)]
@@ -394,16 +411,25 @@ impl Replica {
     /// After an erasure: empty the write-ahead log. If a reader is in the
     /// way, whoever opens the copy next tries again.
     fn clean(&self) -> anyhow::Result<()> {
-        let unclean: bool =
+        self.clean_with(truncate_log)
+    }
+
+    pub(super) fn clean_with(
+        &self,
+        checkpoint: impl FnOnce(&Connection) -> rusqlite::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let generation: i64 =
             self.conn
                 .query_row("SELECT coalesce(max(unclean), 0) FROM thread", [], |row| {
                     row.get(0)
                 })?;
-        if !unclean {
-            return Ok(());
-        }
-        if truncate_log(&self.conn)? {
-            self.conn.execute("UPDATE thread SET unclean = 0", [])?;
+        if generation > 0 && checkpoint(&self.conn)? {
+            // A writer can commit another erasure after truncation. Mark
+            // only this generation clean and never reuse its number.
+            self.conn.execute(
+                "UPDATE thread SET unclean = -unclean WHERE unclean = ?1",
+                [generation],
+            )?;
         }
         Ok(())
     }
@@ -467,7 +493,7 @@ fn set_trouble(conn: &Connection, trouble: &str) -> rusqlite::Result<()> {
 }
 
 fn set_unclean(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute("UPDATE thread SET unclean = 1", [])?;
+    conn.execute("UPDATE thread SET unclean = abs(unclean) + 1", [])?;
     Ok(())
 }
 

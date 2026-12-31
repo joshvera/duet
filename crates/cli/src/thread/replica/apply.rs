@@ -98,6 +98,7 @@ impl Replica {
                     Err(Stop::Error(error)) => return Err(error),
                 }
             }
+            super::outbox::retire_stale_retries(tx, state)?;
             owner::settle_hold(tx, state)?;
             Ok(Applied {
                 seq: state.seq(),
@@ -465,7 +466,7 @@ fn mine_is_logged(tx: &Transaction<'_>, entry: &Envelope, seq: u64) -> anyhow::R
     // The source of others for this place, and whether one of them waits.
     let others: Option<(String, bool)> = tx
         .query_row(
-            "SELECT source, max(refused IS NULL) FROM outbox
+            "SELECT source, max(refused IS NULL) FROM outbox JOIN producers USING (source, producer)
              WHERE producer = ?1 AND n = ?2 AND hash <> ?3 GROUP BY source",
             params![producer.0, int(n), hash.0],
             |row| Ok((row.get(0)?, row.get(1)?)),
@@ -494,6 +495,24 @@ fn mine_is_logged(tx: &Transaction<'_>, entry: &Envelope, seq: u64) -> anyhow::R
             params![item, int(seq)],
         )?;
         tx.execute("DELETE FROM waiting WHERE id = ?1", [item])?;
+    }
+    // A refused follower naming another predecessor cannot occur in this
+    // log. Keep every other hash, including legacy rows without headers.
+    let mut followers = tx.prepare_cached(
+        "SELECT id, envelope FROM outbox WHERE producer = ?1 AND n = ?2 + 1
+         AND item IS NOT NULL AND refused IS NOT NULL AND envelope IS NOT NULL AND seq IS NULL",
+    )?;
+    let mut dead = Vec::new();
+    for row in followers.query_map(params![producer.0, int(n)], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })? {
+        let (id, head) = row?;
+        if Envelope::parse(&head)?.header.prev != hash {
+            dead.push(id);
+        }
+    }
+    for id in dead {
+        tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     }
     // With every other copy of the same text, sealed again after a refusal.
     tx.execute(

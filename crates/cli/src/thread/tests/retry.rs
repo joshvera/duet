@@ -310,16 +310,463 @@ fn every_entry_that_changes_the_key_makes_a_new_one() {
 #[test]
 fn a_server_that_refuses_for_ever_does_not_fill_the_disk() {
     let dir = Dir::new();
-    let (paper, _, mut bob) = alice_and_bob(&dir);
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
     note(&mut bob, "one", START).unwrap();
-    for _ in 0..50 {
+    for _ in 0..8 {
         let sent = sealed(&mut bob);
         assert_eq!(sent.len(), 1);
         refuse_all(&mut bob, &sent);
     }
+    note(&mut bob, "two", START).unwrap();
+    assert!(sealed(&mut bob).is_empty(), "no ninth seal or skipped slot");
+    assert!(bob.is_stuck().unwrap());
+    assert_eq!(bob.unsent().unwrap(), 2);
+    let other = duet_protocol::thread::body::Content::Note {
+        at: None,
+        text: "other".into(),
+    };
+    let event = Event {
+        source: "other".into(),
+        n: None,
+        turn: 0,
+        body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
+    };
+    bob.record(&event, START).unwrap();
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["other"]);
     let file = rusqlite::Connection::open(bob.dir().join("thread.db")).unwrap();
     let count = "SELECT count(*) FROM outbox";
     let rows: i64 = file.query_row(count, [], |row| row.get(0)).unwrap();
-    assert!(rows <= 10, "{rows}");
-    drop(paper);
+    assert_eq!(rows, 8);
+}
+
+#[test]
+fn the_oldest_refused_seal_still_identifies_the_erased_note() {
+    for attempts in [8, 9] {
+        let dir = Dir::new();
+        let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+        note(&mut bob, "original", START).unwrap();
+        let first = sealed(&mut bob).remove(0);
+        for attempt in 1..=attempts {
+            let sent = sealed(&mut bob);
+            if attempt <= 8 {
+                assert_eq!(sent.len(), 1);
+            }
+            for entry in &sent {
+                assert_eq!(header(entry).id, header(&first).id);
+            }
+            refuse_all(&mut bob, &sent);
+        }
+
+        // Only the first seal was logged. Bob first sees it without its body.
+        assert!(matches!(paper.take(&first).outcome, Outcome::Stored { .. }));
+        paper.show(&mut alice);
+        let seq = alice.state().seq();
+        alice.redact(seq, START).unwrap();
+        paper.sync(&mut alice);
+        let original = &mut paper.log[seq as usize - 1];
+        *original = Envelope::parse(original).unwrap().bytes_without_body();
+        let mut bob = Replica::open(&bob.dir(), bob.thread()).unwrap();
+        paper.show(&mut bob);
+        assert!(notes(&bob).is_empty());
+        paper.sync(&mut bob);
+        paper.show(&mut alice);
+        assert_eq!(
+            notes(&alice),
+            Vec::<String>::new(),
+            "after {attempts} attempts"
+        );
+        assert_eq!(bob.unsent().unwrap(), 0);
+    }
+}
+
+fn full(replica: &mut Replica, sent: &Outgoing) {
+    use duet_protocol::thread::wire::{Problem, ProblemCode};
+    replica
+        .receipts(&[Receipt {
+            entry: hash_of(sent),
+            outcome: Outcome::Refused {
+                problem: Problem {
+                    code: ProblemCode::Full,
+                    message: "no space".into(),
+                    retry_after: None,
+                },
+            },
+        }])
+        .unwrap();
+}
+
+#[test]
+fn full_reuses_the_seal_until_there_is_space() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "waiting", START).unwrap();
+    note(&mut bob, "follower", START).unwrap();
+    let original = sealed(&mut bob);
+    let first = &original[0];
+    for _ in 0..12 {
+        full(&mut bob, first);
+        refuse_all(&mut bob, &original[1..]);
+        bob = Replica::open(&bob.dir(), bob.thread()).unwrap();
+        let batch = sealed(&mut bob);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[1].entry, original[1].entry);
+        assert_eq!(hash_of(&batch[0]), hash_of(first), "Full changed the seal");
+        assert_eq!(batch[0].entry, first.entry);
+    }
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["waiting", "follower"]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
+
+#[test]
+fn full_retries_under_a_new_key_in_the_same_place() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+    let (_, link, _) = alice.invite_member("Carol", START).unwrap();
+    paper.sync(&mut alice);
+    paper.show(&mut bob);
+    note(&mut bob, "waiting", START).unwrap();
+    let first = sealed(&mut bob).remove(0);
+    full(&mut bob, &first);
+    assert_eq!(bob.outgoing(START).unwrap().len(), 1);
+    let mut carol = paper.join(&dir.0.join("carol"), &link);
+    paper.hand_over(&mut carol);
+    paper.sync(&mut alice);
+    paper.show(&mut bob);
+    let retry = sealed(&mut bob).remove(0);
+    assert_eq!(header(&retry).id, header(&first).id);
+    assert!(header(&retry).key > header(&first).key);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["waiting"]);
+}
+
+#[test]
+fn dropping_a_stopped_text_keeps_only_unsealed_followers() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    for text in ["first", "already sealed"] {
+        note(&mut bob, text, START).unwrap();
+    }
+    let first = sealed(&mut bob);
+    assert!(bob.entries_to_drop(1).is_err());
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    note(&mut bob, "unsealed", START).unwrap();
+    let items = bob.entries_to_drop(1).unwrap();
+    assert_eq!(items, [1, 2]);
+    assert!(bob.drop_stopped(&[1]).is_err());
+    bob.drop_stopped(&items).unwrap();
+    assert!(bob.drop_stopped(&items).is_err());
+    assert_eq!(
+        bob.report("script", 1).unwrap(),
+        Some(crate::thread::replica::Report::Dropped)
+    );
+    assert_eq!(bob.unsent().unwrap(), 1);
+    let next = sealed(&mut bob);
+    assert_eq!(header(&next[0]).id, header(&first[0]).id);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["unsealed"]);
+    assert!(judged(&paper, &first[0]).is_err());
+}
+
+#[test]
+fn close_with_the_confirmed_number_of_local_notes() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    note(&mut alice, "over quota", START).unwrap();
+    let sent = sealed(&mut alice);
+    full(&mut alice, &sent[0]);
+    let pending = alice.pending_text().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(alice.close(START).is_err());
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    note(&mut other, "new arrival", START).unwrap();
+    assert!(alice.close_confirmed(START, &pending).is_err());
+    let pending = alice.pending_text().unwrap();
+    assert_eq!(pending.len(), 2);
+    alice.close_confirmed(START, &pending).unwrap();
+    assert_eq!(other.seal(&|| START).unwrap(), 0);
+    let batch = other.outgoing(START).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(header(&batch[0]).public, Public::Closed));
+    paper.sync(&mut other);
+    paper.sync(&mut alice);
+    assert!(paper.state.is_closed());
+    assert!(notes(&alice).is_empty());
+    assert!(alice.is_stuck().unwrap());
+}
+
+#[test]
+fn a_stopped_batch_still_limits_all_sources_until_a_person_drops_text() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+    let (carol, link, _) = alice.invite_member("Carol", START).unwrap();
+    paper.sync(&mut alice);
+    let mut guest = paper.join(&dir.0.join("carol"), &link);
+    paper.hand_over(&mut guest);
+    paper.sync(&mut alice);
+    paper.show(&mut bob);
+    // Only Bob is kept behind the removal.
+    alice.remove(carol, START).unwrap();
+    paper.sync(&mut alice);
+    let old = bob.state().current_key().unwrap().number;
+    assert!(paper.state.current_key().unwrap().number > old);
+    for _ in 0..100 {
+        note(&mut bob, "first source", START).unwrap();
+    }
+    let first = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        assert_eq!(batch.len(), 100);
+        refuse_all(&mut bob, &batch);
+    }
+    let other = duet_protocol::thread::body::Content::Note {
+        at: None,
+        text: "other".into(),
+    };
+    let event = Event {
+        source: "other".into(),
+        n: None,
+        turn: 0,
+        body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
+    };
+    bob.record(&event, START).unwrap();
+    bob.record(&event, START).unwrap();
+    let mut bob = Replica::open(&bob.dir(), bob.thread()).unwrap();
+    assert!(
+        sealed(&mut bob).is_empty(),
+        "more than one batch under the old key"
+    );
+    assert!(bob.is_stuck().unwrap());
+
+    // Releasing just the last slot allows just one more old-key seal.
+    let last = bob.entries_to_drop(100).unwrap();
+    bob.drop_stopped(&last).unwrap();
+    let extra = sealed(&mut bob);
+    assert_eq!(extra.len(), 1);
+    assert_eq!(header(&extra[0]).key, old);
+    for entry in first.into_iter().take(99) {
+        assert!(matches!(paper.take(&entry).outcome, Outcome::Stored { .. }));
+    }
+    paper.show(&mut bob);
+    assert_eq!(
+        bob.unsent().unwrap(),
+        2,
+        "the oldest seals are still recognized"
+    );
+    paper.sync(&mut bob);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
+
+#[test]
+fn a_stopped_note_and_its_followers_explain_how_to_resume() {
+    let dir = Dir::new();
+    let (_, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first", START).unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    note(&mut bob, "second", START).unwrap();
+    let status = crate::thread::show::status(&mut bob, START).unwrap();
+    assert!(
+        status.contains("stopped") && status.contains("thread drop"),
+        "{status}"
+    );
+    for n in [1, 2] {
+        let Some(crate::thread::replica::Report::Waiting(Some(why))) =
+            bob.report("script", n).unwrap()
+        else {
+            panic!("no reason for {n}")
+        };
+        assert!(
+            why.contains("stopped") && why.contains("eight") && why.contains("thread drop"),
+            "{why}"
+        );
+    }
+}
+
+#[test]
+fn a_stopped_follower_can_retry_when_its_predecessor_is_known() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    for text in ["first", "second", "third"] {
+        note(&mut bob, text, START).unwrap();
+    }
+    let first = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    paper.take(&first[0]);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["first", "second", "third"]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
+
+#[test]
+fn close_after_interruption_resumes_the_queued_close() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    let queued = alice.close(START).unwrap();
+    let mut again = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    assert_eq!(again.close(START).unwrap(), queued);
+    paper.sync(&mut again);
+    assert!(paper.state.is_closed());
+}
+
+#[test]
+fn a_removal_holds_already_sealed_content_waiting_for_space() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+    note(&mut alice, "waiting for room", START).unwrap();
+    let first = sealed(&mut alice).remove(0);
+    full(&mut alice, &first);
+    let mut sender = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    alice.remove(MemberId(2), START).unwrap();
+    let batch = sender.outgoing(START).unwrap();
+    assert_eq!(batch.len(), 1, "content overtook the removal");
+    assert!(matches!(
+        header(&batch[0]).public,
+        Public::MemberRemoved { .. }
+    ));
+    paper.collect(&mut sender);
+    paper.show(&mut sender);
+    let after = sealed(&mut sender);
+    assert_eq!(after.len(), 1);
+    assert!(header(&after[0]).key > header(&first).key);
+    paper.sync(&mut sender);
+    paper.show(&mut bob);
+    assert_eq!(notes(&sender), ["waiting for room"]);
+    assert!(notes(&bob).is_empty());
+}
+
+#[test]
+fn drop_previews_each_signed_text_and_its_source_before_asking() {
+    let dir = Dir::new();
+    let (_, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first line\n\u{1b}[2Jsecond line", START).unwrap();
+    note(
+        &mut bob,
+        &format!("following {}end marker", "ä".repeat(300)),
+        START,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    note(&mut bob, "kept unsealed", START).unwrap();
+    let items = bob.entries_to_drop(1).unwrap();
+    let prompt = crate::thread::show::drop_question(&bob, &items).unwrap();
+    let (preview, _) = prompt.split_once("Drop local entry").unwrap();
+    assert!(
+        preview.contains("script") && preview.contains("first line"),
+        "{prompt}"
+    );
+    assert!(preview.contains("following ä"));
+    assert!(preview.lines().all(|line| line.contains("script")));
+    assert!(!preview.contains("end marker"));
+    assert!(!preview.contains("kept unsealed"));
+    assert!(!preview.contains('\u{1b}'));
+    assert_eq!(preview.lines().count(), 2);
+}
+
+#[test]
+fn close_allows_a_subset_but_no_replacement_of_confirmed_notes() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    note(&mut alice, "first", START).unwrap();
+    note(&mut alice, "second", START).unwrap();
+    let agreed = alice.pending_text().unwrap();
+    let first = sealed(&mut other);
+    paper.take(&first[0]);
+    paper.show(&mut other);
+    note(&mut other, "replacement", START).unwrap();
+    assert_eq!(alice.pending_text().unwrap().len(), agreed.len());
+    assert!(
+        alice.close_confirmed(START, &agreed).is_err(),
+        "equal count, different ids"
+    );
+    let agreed = alice.pending_text().unwrap();
+    paper.take(&first[1]);
+    paper.show(&mut other);
+    assert_eq!(alice.pending_text().unwrap().len(), 1);
+    alice.close_confirmed(START, &agreed).unwrap();
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+    assert_eq!(notes(&alice), ["first", "second"]);
+}
+
+#[test]
+fn a_receipt_during_drop_confirmation_protects_the_whole_suffix() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first", START).unwrap();
+    note(&mut bob, "second", START).unwrap();
+    let original = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    let mut other = Replica::open(&bob.dir(), bob.thread()).unwrap();
+    let agreed = bob.entries_to_drop(1).unwrap();
+    assert_eq!(agreed.len(), 2);
+    other.receipts(&[paper.take(&original[0])]).unwrap();
+    assert!(bob.drop_stopped(&agreed).is_err());
+    assert_eq!(bob.unsent().unwrap(), 2);
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["first", "second"]);
+}
+
+#[test]
+fn a_late_dropped_seal_releases_a_stopped_replacement() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "dropped", START).unwrap();
+    let old = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    let agreed = bob.entries_to_drop(1).unwrap();
+    bob.drop_stopped(&agreed).unwrap();
+    note(&mut bob, "replacement", START).unwrap();
+    note(&mut bob, "follower", START).unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        assert_eq!(header(&batch[0]).id, header(&old[0]).id);
+        refuse_all(&mut bob, &batch);
+    }
+    assert!(sealed(&mut bob).is_empty());
+    let stale = bob.entries_to_drop(2).unwrap();
+    paper.take(&old[0]);
+    paper.show(&mut bob);
+    assert!(bob.drop_stopped(&stale).is_err());
+    assert!(bob.stopped_notices().unwrap().is_empty());
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["dropped", "replacement", "follower"]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
+
+#[test]
+fn status_explains_why_a_full_note_waits() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "local note", START).unwrap();
+    let batch = sealed(&mut bob);
+    full(&mut bob, &batch[0]);
+    let status = crate::thread::show::status(&mut bob, START).unwrap();
+    assert!(status.contains("waiting for space"), "{status}");
+    assert!(status.contains("1 entry is not in the log"), "{status}");
+    bob.receipts(&[paper.take(&batch[0])]).unwrap();
+    assert!(
+        !crate::thread::show::status(&mut bob, START)
+            .unwrap()
+            .contains("waiting for space")
+    );
 }

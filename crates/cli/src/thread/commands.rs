@@ -128,6 +128,7 @@ impl Cli {
                 _ => self.give_up(thread),
             },
             ThreadCommand::Redact { thread, seq } => self.redact(thread, seq).await,
+            ThreadCommand::Drop { thread, item } => self.drop_stopped(thread, item),
             ThreadCommand::Close { thread } => self.close(thread).await,
             ThreadCommand::Delete { thread, server } => self.delete(thread, server).await,
         }
@@ -483,12 +484,28 @@ impl Cli {
         Ok(())
     }
 
+    fn drop_stopped(&self, thread: ThreadId, item: i64) -> anyhow::Result<()> {
+        let person = Person::here("dropping stopped entries")?;
+        let mut replica = self.home.replica(thread)?;
+        let items = replica.entries_to_drop(item)?;
+        person.confirm(&show::drop_question(&replica, &items)?)?;
+        replica.drop_stopped(&items)?;
+        println!("Dropped {} local entries.", items.len());
+        Ok(())
+    }
+
     async fn close(&self, thread: ThreadId) -> anyhow::Result<()> {
         let person = Person::here("closing a thread")?;
         let (mut replica, remote) = self.open_owned(thread)?;
-        person.confirm("Close the thread? Nobody can write or join any more, for good.")?;
+        let pending = replica.pending_text()?;
+        person.confirm(&format!(
+            "Close the thread? Nobody can write or join any more, for good. \
+             {} local entries still await the log. Once closed, any of these still pending \
+             will never be shared. Entries already sent may still reach the log.",
+            pending.len()
+        ))?;
         let mut session = Session::open(&mut replica, &remote, &self.clock).await?;
-        session.close_thread(self.clock.now()).await?;
+        session.close_thread(self.clock.now(), &pending).await?;
         session.close().await;
         println!("Closed. Every copy stays readable.");
         Ok(())
@@ -560,13 +577,16 @@ impl Cli {
         };
         match synced {
             Ok(used) if used >= 80 => {
-                say!("the thread is {used}% full. A full one takes nothing more");
+                say!("the thread is {used}% full. Space is reserved for securing it.");
             },
             Ok(_) => {},
             Err(error) => say!("this copy may not be up to date: {error:#}"),
         }
         if let Some(warning) = replica.warning()? {
             say!("{warning}");
+        }
+        if !replica.state().is_closed() && !replica.stopped_notices()?.is_empty() {
+            say!("some local entries stopped retrying. See `duet thread status {thread}`");
         }
         Ok(replica)
     }

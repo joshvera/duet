@@ -280,6 +280,31 @@ pub(crate) fn unlogged(names: &Names, waiting: &Unlogged) -> String {
     lines.join("\n")
 }
 
+/// Show only the local texts covered by this confirmation. Keep untrusted
+/// source names and text on the same indented line as their local id.
+pub(crate) fn drop_question(replica: &Replica, items: &[i64]) -> anyhow::Result<String> {
+    let first = items.first().context("no stopped entry selected")?;
+    let mut out = String::new();
+    for &id in items {
+        let (source, content) = replica.waiting_entry(id)?;
+        let text = clean(&said(&content));
+        let mut chars = text.chars();
+        let mut start: String = chars.by_ref().take(120).collect();
+        if chars.next().is_some() {
+            start.push('…');
+        }
+        writeln!(out, "  {id} from {:?}  {start:?}", clean(&source))?;
+    }
+    write!(
+        out,
+        "Drop local entry {first} and its already sealed followers from this source \
+         ({} entries total)? They will never be retried. Copies already sent can still \
+         appear in the log. The space freed can let more notes go out under the same key.",
+        items.len()
+    )?;
+    Ok(out)
+}
+
 /// The log hash at `seq`, for `status --at`.
 pub(crate) fn log_hash(replica: &Replica, seq: u64) -> anyhow::Result<Hash> {
     replica.state().log_hash(seq).with_context(|| {
@@ -357,7 +382,24 @@ pub(crate) fn status(replica: &mut Replica, now: u64) -> anyhow::Result<String> 
     }
     match replica.unsent()? {
         0 => {},
-        unsent => writeln!(out, "{unsent} entries wait to be sent")?,
+        1 => writeln!(out, "1 entry is not in the log")?,
+        unsent => writeln!(out, "{unsent} entries are not in the log")?,
+    }
+    if replica.state().is_closed() {
+        let pending = replica.pending_text()?.len();
+        if pending > 0 {
+            writeln!(out, "{pending} local entries will never be shared.")?;
+        }
+    } else {
+        if replica.waiting_for_space()? {
+            writeln!(
+                out,
+                "This machine is waiting for space on the server. Sync to try again."
+            )?;
+        }
+        for notice in replica.stopped_notices()? {
+            writeln!(out, "{notice}")?;
+        }
     }
     Ok(out)
 }

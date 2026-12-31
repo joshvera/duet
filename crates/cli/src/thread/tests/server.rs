@@ -499,3 +499,80 @@ async fn messages_about_the_turn_have_to_wait_past_their_limit() {
     // Three at once, and one more each second. None is lost.
     assert!(begun.elapsed() > std::time::Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn a_full_member_can_redact_and_send_the_waiting_note() {
+    let world = World::with(Limits {
+        member_bytes: 3_000,
+        ..small()
+    })
+    .await;
+    let (mut alice, mut bob) = world.pair().await;
+    note(&mut bob, &"a".repeat(1_800), START).unwrap();
+    world.sync(&mut bob).await.unwrap();
+    let seq = bob.state().seq();
+    let waiting = "b".repeat(1_500);
+    note(&mut bob, &waiting, START).unwrap();
+    for _ in 0..4 {
+        world.sync(&mut bob).await.unwrap();
+        assert_eq!(bob.unsent().unwrap(), 1);
+    }
+    let mut session = Session::open(&mut bob, &world.remote(), &world.clock())
+        .await
+        .unwrap();
+    session.redact(seq, START).await.unwrap();
+    session.close().await;
+    note(&mut bob, "after", START).unwrap();
+    world.sync(&mut bob).await.unwrap();
+    world.sync(&mut alice).await.unwrap();
+    assert_eq!(notes(&alice), [waiting, "after".into()]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
+
+#[tokio::test]
+async fn close_leaves_an_over_quota_note_here_even_after_interruption() {
+    let world = World::with(Limits {
+        member_bytes: 3_000,
+        ..small()
+    })
+    .await;
+    for interrupted in [false, true] {
+        let mut alice = world.create().await;
+        note(&mut alice, &"x".repeat(4_000), START).unwrap();
+        world.sync(&mut alice).await.unwrap();
+        let pending = alice.pending_text().unwrap();
+        assert_eq!(pending.len(), 1);
+        if interrupted {
+            alice.close_confirmed(START, &pending).unwrap();
+        }
+        let mut session = Session::open(&mut alice, &world.remote(), &world.clock())
+            .await
+            .unwrap();
+        session.close_thread(START, &pending).await.unwrap();
+        session.close().await;
+        assert!(alice.state().is_closed());
+        assert!(notes(&alice).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn closing_does_not_send_ready_notes_during_catch_up() {
+    let world = World::new().await;
+    let (mut alice, mut bob) = world.pair().await;
+    note(&mut alice, "ready to send", START).unwrap();
+    assert_eq!(alice.seal(&|| START).unwrap(), 1);
+    note(&mut alice, "still unsealed", START).unwrap();
+    let agreed = alice.pending_text().unwrap();
+    // Force a catch-up step before the close can be queued.
+    note(&mut bob, "already logged", START).unwrap();
+    world.sync(&mut bob).await.unwrap();
+    let mut session = Session::open(&mut alice, &world.remote(), &world.clock())
+        .await
+        .unwrap();
+    session.close_thread(START, &agreed).await.unwrap();
+    session.close().await;
+    world.sync(&mut bob).await.unwrap();
+    assert!(bob.state().is_closed());
+    assert_eq!(notes(&bob), ["already logged"]);
+    assert_eq!(alice.pending_text().unwrap(), agreed);
+}

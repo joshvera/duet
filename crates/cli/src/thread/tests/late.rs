@@ -433,3 +433,90 @@ async fn whoever_used_a_cancelled_invite_is_out_with_the_next_sync() {
     world.sync(&mut bob).await.unwrap();
     assert_eq!(notes(&bob), ["after"]);
 }
+
+#[test]
+fn give_up_between_duties_and_seal_still_requires_the_new_key() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _, link) = start(&dir);
+    alice.remove(BOB, START).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    paper.show(&mut alice);
+    note(&mut alice, "held", START).unwrap();
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    let asked = other.unlogged().unwrap().unwrap();
+    alice.owner_duties(START).unwrap();
+    other.give_up(&asked).unwrap();
+    assert!(alice.state().key_is_older_than_a_join());
+    assert_eq!(
+        alice.seal(&|| START).unwrap(),
+        0,
+        "the join still needs a key"
+    );
+    paper.sync(&mut alice);
+    assert!(!alice.state().key_is_older_than_a_join());
+    assert!(paper.has(BOB));
+    assert_eq!(notes(&alice), ["held"]);
+}
+
+#[test]
+fn a_join_seen_before_sending_close_gets_its_key_first() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _, link) = start(&dir);
+    let close = alice.close(START).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    assert!(
+        alice
+            .outgoing_for(START, paper.state.seq(), true)
+            .unwrap()
+            .is_empty()
+    );
+    paper.show(&mut alice);
+    let mut alice = reopen(alice);
+    assert!(alice.state().key_is_older_than_a_join());
+    assert!(alice.owner_duties(START).unwrap());
+    paper.sync(&mut alice);
+    assert!(
+        !alice.state().key_is_older_than_a_join(),
+        "close preempted the change"
+    );
+    assert!(!alice.state().is_closed());
+    assert!(alice.refusal(&close).unwrap().is_some());
+    alice.close(START).unwrap();
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+}
+
+#[test]
+fn a_join_displaces_close_but_keeps_a_later_removal() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, carol, link) = start(&dir);
+    alice.close(START).unwrap();
+    alice.remove(BOB, START).unwrap();
+    let mut sender = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    paper.show(&mut alice);
+    // No duties between the other handle learning the join and this send.
+    assert!(sender.outgoing(START).unwrap().is_empty());
+    paper.sync(&mut sender);
+    assert!(!paper.has(BOB) && !paper.has(carol));
+    assert!(!sender.state().is_closed());
+    assert!(!sender.state().key_is_older_than_a_join());
+    assert!(sender.held().unwrap().is_none());
+}
+
+#[test]
+fn a_displaced_close_in_flight_can_still_be_logged() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _, link) = start(&dir);
+    let close = alice.close(START).unwrap();
+    let sent = alice.outgoing(START).unwrap();
+    joins(&mut paper, &dir, "carol", &link);
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    paper.show(&mut other);
+    let receipt = paper.take(&sent[0]);
+    let message = alice.refusal(&close).unwrap().unwrap();
+    assert!(message.contains("may still"), "{message}");
+    alice.receipts(&[receipt]).unwrap();
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+}
