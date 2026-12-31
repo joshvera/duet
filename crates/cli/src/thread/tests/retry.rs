@@ -643,3 +643,34 @@ fn a_removal_holds_already_sealed_content_waiting_for_space() {
     assert_eq!(notes(&sender), ["waiting for room"]);
     assert!(notes(&bob).is_empty());
 }
+
+#[test]
+fn drop_previews_each_signed_text_and_its_source_before_asking() {
+    let dir = Dir::new();
+    let (_, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first line\n\u{1b}[2Jsecond line", START).unwrap();
+    note(
+        &mut bob,
+        &format!("following {}end marker", "ä".repeat(300)),
+        START,
+    )
+    .unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    note(&mut bob, "kept unsealed", START).unwrap();
+    let items = bob.entries_to_drop(1).unwrap();
+    let prompt = crate::thread::show::drop_question(&bob, &items).unwrap();
+    let (preview, _) = prompt.split_once("Drop local entry").unwrap();
+    assert!(
+        preview.contains("script") && preview.contains("first line"),
+        "{prompt}"
+    );
+    assert!(preview.contains("following ä"));
+    assert!(preview.lines().all(|line| line.contains("script")));
+    assert!(!preview.contains("end marker"));
+    assert!(!preview.contains("kept unsealed"));
+    assert!(!preview.contains('\u{1b}'));
+    assert_eq!(preview.lines().count(), 2);
+}

@@ -131,7 +131,8 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   predecessor was logged. An honest server that refused every attempt will
   have nothing to show for that note. A stop can last indefinitely.
 - A person can use `drop` with that local item number to discard the note and
-  any already sealed followers from its source. Check the count before agreeing.
+  any already sealed followers from its source. Check the source and the
+  start of each text shown before agreeing.
   Those followers cannot safely move up a place. Later unsealed notes can go out
   on the next sync. Repeating a dropped input number will not record it again.
   Dropping cannot recall anything already sent. Each confirmed drop frees

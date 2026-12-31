@@ -488,12 +488,7 @@ impl Cli {
         let person = Person::here("dropping stopped entries")?;
         let mut replica = self.home.replica(thread)?;
         let items = replica.entries_to_drop(item)?;
-        person.confirm(&format!(
-            "Drop local entry {item} and its already sealed followers from this source \
-             ({} entries total)? They will never be retried. Copies already sent can still \
-             appear in the log. Unsealed entries can go out on the next sync.",
-            items.len()
-        ))?;
+        person.confirm(&show::drop_question(&replica, &items)?)?;
         replica.drop_stopped(&items)?;
         println!("Dropped {} local entries.", items.len());
         Ok(())

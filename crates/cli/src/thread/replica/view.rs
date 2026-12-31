@@ -35,6 +35,18 @@ impl Shown {
 }
 
 impl Replica {
+    /// Local item ids are never reused. If a note has left the queue
+    /// before the confirmation is shown, do not ask to discard it.
+    pub(crate) fn waiting_entry(&self, item: i64) -> anyhow::Result<(String, Content)> {
+        let (source, body): (String, String) = self
+            .conn
+            .prepare_cached("SELECT source, body FROM waiting WHERE id = ?1")?
+            .query_row([item], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .ok_or_else(|| anyhow::anyhow!("the waiting entries changed. Check status again"))?;
+        Ok((source, serde_json::from_str(&body)?))
+    }
+
     /// Up to `limit` entries after `after`.
     pub(crate) fn entries(&self, after: u64, limit: usize) -> anyhow::Result<Vec<Shown>> {
         let mut rows = self.conn.prepare_cached(
