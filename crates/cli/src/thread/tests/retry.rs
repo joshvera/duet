@@ -752,3 +752,21 @@ fn a_late_dropped_seal_releases_a_stopped_replacement() {
     assert_eq!(notes(&bob), ["dropped", "replacement", "follower"]);
     assert_eq!(bob.unsent().unwrap(), 0);
 }
+
+#[test]
+fn status_explains_why_a_full_note_waits() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "local note", START).unwrap();
+    let batch = sealed(&mut bob);
+    full(&mut bob, &batch[0]);
+    let status = crate::thread::show::status(&mut bob, START).unwrap();
+    assert!(status.contains("waiting for space"), "{status}");
+    assert!(status.contains("1 entry is not in the log"), "{status}");
+    bob.receipts(&[paper.take(&batch[0])]).unwrap();
+    assert!(
+        !crate::thread::show::status(&mut bob, START)
+            .unwrap()
+            .contains("waiting for space")
+    );
+}

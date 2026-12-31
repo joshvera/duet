@@ -382,6 +382,7 @@ pub(crate) fn status(replica: &mut Replica, now: u64) -> anyhow::Result<String> 
     }
     match replica.unsent()? {
         0 => {},
+        1 => writeln!(out, "1 entry is not in the log")?,
         unsent => writeln!(out, "{unsent} entries are not in the log")?,
     }
     if replica.state().is_closed() {
@@ -390,6 +391,12 @@ pub(crate) fn status(replica: &mut Replica, now: u64) -> anyhow::Result<String> 
             writeln!(out, "{pending} local entries will never be shared.")?;
         }
     } else {
+        if replica.waiting_for_space()? {
+            writeln!(
+                out,
+                "This machine is waiting for space on the server. Sync to try again."
+            )?;
+        }
         for notice in replica.stopped_notices()? {
             writeln!(out, "{notice}")?;
         }

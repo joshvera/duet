@@ -122,8 +122,9 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   from 1 for that producer. Each gets a receipt, such as
   `{"n":7,"seq":412,"status":"stored"}`, or `duplicate` or `refused`, or `waiting` for
   one that is on this machine and not in the log yet. What the server refuses stays
-  here with the reason. When space runs out, the next sync tries the same bytes
-  again. A change of key while waiting for space requires a new seal.
+  here with the reason. When space runs out, `status THREAD` says so
+  and the next sync tries the same bytes again. A change of key while
+  waiting for space requires a new seal.
 - After eight refused seals that the log has not ruled out, retries stop for that
   note and later notes from its source. This machine keeps every possible hash.
   One stopped batch can block all sources on this machine. `status THREAD`

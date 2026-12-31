@@ -169,6 +169,17 @@ impl Replica {
         )
     }
 
+    /// Only Full leaves a live seal with a refusal reason. A receipt
+    /// means we are now waiting for the log instead.
+    pub(crate) fn waiting_for_space(&self) -> rusqlite::Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM outbox JOIN waiting ON waiting.id = outbox.item
+             WHERE refused IS NULL AND seq IS NULL AND waiting.why IS NOT NULL)",
+            [],
+            |row| row.get(0),
+        )
+    }
+
     pub(crate) fn stopped_notices(&self) -> anyhow::Result<Vec<String>> {
         let mut stmt = self
             .conn
