@@ -125,7 +125,8 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   again. A change of key while waiting for space requires a new seal.
 - After eight refused seals that the log has not ruled out, retries stop for that
   note and later notes from its source. This machine keeps every possible hash.
-  Other sources can still send. `status THREAD` and the `waiting` answer show the
+  One stopped batch can block all sources on this machine. `status THREAD`
+  and the `waiting` answer for the stopped source show the
   local item number. Sync can settle the note or rule out seals by showing which
   predecessor was logged. An honest server that refused every attempt will
   have nothing to show for that note. A stop can last indefinitely.
@@ -133,7 +134,9 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   any already sealed followers from its source. Check the count before agreeing.
   Those followers cannot safely move up a place. Later unsealed notes can go out
   on the next sync. Repeating a dropped input number will not record it again.
-  Dropping cannot recall anything already sent.
+  Dropping cannot recall anything already sent. Each confirmed drop frees
+  the batch space used by those notes. If the server is hiding a removal,
+  that much more can go out under a key the removed member still holds.
 
 The agent's tools in `duet mcp` are `thread_create`, `thread_join` (a thread
 id this machine has already joined, never a link), `thread_read`,
@@ -227,8 +230,8 @@ directory `0700`, files `0600`, as for recordings:
 - `hold`: on the owner's machine, the removal or key change that is not done, and who was in
   the thread when the removal was queued. Whoever joins later is removed too.
 - `outbox` keeps signed entries until the log shows them, including hashes and
-  bodyless headers of refused content. Stopped sources free batch space but
-  their notes still count against local storage limits.
+  bodyless headers of refused content. Stopped notes count against both
+  the one-batch limit and local storage limits.
 - `cursors`: per agent session, how far that agent has read, plus ranges it
   skipped.
 - `bindings`: which harness sessions record to this thread.

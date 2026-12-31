@@ -500,9 +500,20 @@ fn close_with_the_confirmed_number_of_local_notes() {
 }
 
 #[test]
-fn a_stopped_batch_leaves_other_sources_room_to_seal() {
+fn a_stopped_batch_still_limits_all_sources_until_a_person_drops_text() {
     let dir = Dir::new();
-    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+    let (carol, link, _) = alice.invite_member("Carol", START).unwrap();
+    paper.sync(&mut alice);
+    let mut guest = paper.join(&dir.0.join("carol"), &link);
+    paper.hand_over(&mut guest);
+    paper.sync(&mut alice);
+    paper.show(&mut bob);
+    // Only Bob is kept behind the removal.
+    alice.remove(carol, START).unwrap();
+    paper.sync(&mut alice);
+    let old = bob.state().current_key().unwrap().number;
+    assert!(paper.state.current_key().unwrap().number > old);
     for _ in 0..100 {
         note(&mut bob, "first source", START).unwrap();
     }
@@ -516,25 +527,37 @@ fn a_stopped_batch_leaves_other_sources_room_to_seal() {
         at: None,
         text: "other".into(),
     };
-    bob.record(
-        &Event {
-            source: "other".into(),
-            n: None,
-            turn: 0,
-            body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
-        },
-        START,
-    )
-    .unwrap();
-    paper.sync(&mut bob);
-    assert_eq!(notes(&bob), ["other"]);
-    assert_eq!(bob.unsent().unwrap(), 100);
-    // Even after another source has advanced the log, the oldest seals
-    // still identify all one hundred texts.
-    for entry in first {
+    let event = Event {
+        source: "other".into(),
+        n: None,
+        turn: 0,
+        body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
+    };
+    bob.record(&event, START).unwrap();
+    bob.record(&event, START).unwrap();
+    let mut bob = Replica::open(&bob.dir(), bob.thread()).unwrap();
+    assert!(
+        sealed(&mut bob).is_empty(),
+        "more than one batch under the old key"
+    );
+    assert!(bob.is_stuck().unwrap());
+
+    // Releasing just the last slot allows just one more old-key seal.
+    let last = bob.entries_to_drop(100).unwrap();
+    bob.drop_stopped(&last).unwrap();
+    let extra = sealed(&mut bob);
+    assert_eq!(extra.len(), 1);
+    assert_eq!(header(&extra[0]).key, old);
+    for entry in first.into_iter().take(99) {
         assert!(matches!(paper.take(&entry).outcome, Outcome::Stored { .. }));
     }
     paper.show(&mut bob);
+    assert_eq!(
+        bob.unsent().unwrap(),
+        2,
+        "the oldest seals are still recognized"
+    );
+    paper.sync(&mut bob);
     assert_eq!(bob.unsent().unwrap(), 0);
 }
 

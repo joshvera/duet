@@ -277,8 +277,9 @@ valid:
   carries on without the link.
 - A server gives receipts for entries that it does not show: the client seals nothing more. A
   server giving no receipts gets one batch. Retrying the same texts counts once.
-  After eight refused seals stop a source, another source can use the batch space.
-  All original seals are still recognized if they arrive later.
+  Even after eight refusals stop a source, the batch still counts against
+  every source. Dropping one stopped entry frees only its own space.
+  All retained seals are still recognized if they arrive later.
 - **A server shows one member a history without a removal**, with a receipt for each entry and
   each entry in its place: that member goes on sealing, batch after batch, the removed one
   reads it, and nothing marks what the removed one writes. The log hash at the removal's

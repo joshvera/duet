@@ -499,8 +499,8 @@ fn next_text(tx: &Transaction<'_>) -> rusqlite::Result<Option<i64>> {
     .optional()
 }
 
-/// Duty 3, second half: charge each text once, including retries. A stopped
-/// suffix cannot be sent. Keep all its hashes but free its batch space.
+/// Duty 3, second half: charge each text once, including stopped texts.
+/// Refusing a batch must not buy a server another one under the same key.
 fn fits_the_batch(tx: &Transaction<'_>, item: i64, body: usize) -> anyhow::Result<bool> {
     let (count, bytes) = beyond(tx, Some(item))?;
     let size = body + duet_protocol::thread::limits::MAX_ENVELOPE - MAX_CONTENT;
@@ -511,17 +511,12 @@ fn fits_the_batch(tx: &Transaction<'_>, item: i64, body: usize) -> anyhow::Resul
 /// in the log, besides `item`.
 fn beyond(tx: &Transaction<'_>, item: Option<i64>) -> anyhow::Result<(u64, u64)> {
     let (count, bytes): (i64, i64) = tx.query_row(
-        &format!(
-            "{STOPPED}
-         SELECT count(*), coalesce(sum(size), 0) FROM (
+        "SELECT count(*), coalesce(sum(size), 0) FROM (
              SELECT max(bytes) AS size FROM outbox
-             WHERE item IS NOT NULL AND item IS NOT ?2
+             WHERE item IS NOT NULL AND item IS NOT ?1
                AND id > (SELECT logged FROM thread)
-               AND NOT EXISTS (SELECT 1 FROM stopped
-                               WHERE source = outbox.source AND item <= outbox.item)
-             GROUP BY item)"
-        ),
-        params![int(MAX_REFUSED as u64), item],
+             GROUP BY item)",
+        [item],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok((uint(count), uint(bytes)))
