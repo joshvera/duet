@@ -617,3 +617,29 @@ fn close_after_interruption_resumes_the_queued_close() {
     paper.sync(&mut again);
     assert!(paper.state.is_closed());
 }
+
+#[test]
+fn a_removal_holds_already_sealed_content_waiting_for_space() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, mut bob) = alice_and_bob(&dir);
+    note(&mut alice, "waiting for room", START).unwrap();
+    let first = sealed(&mut alice).remove(0);
+    full(&mut alice, &first);
+    let mut sender = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    alice.remove(MemberId(2), START).unwrap();
+    let batch = sender.outgoing(START).unwrap();
+    assert_eq!(batch.len(), 1, "content overtook the removal");
+    assert!(matches!(
+        header(&batch[0]).public,
+        Public::MemberRemoved { .. }
+    ));
+    paper.collect(&mut sender);
+    paper.show(&mut sender);
+    let after = sealed(&mut sender);
+    assert_eq!(after.len(), 1);
+    assert!(header(&after[0]).key > header(&first).key);
+    paper.sync(&mut sender);
+    paper.show(&mut bob);
+    assert_eq!(notes(&sender), ["waiting for room"]);
+    assert!(notes(&bob).is_empty());
+}

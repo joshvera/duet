@@ -205,6 +205,8 @@ Otherwise the refused one could be logged after its retry was redacted, and brin
 back. A machine goes on under a new producer only once the log shows an entry there that it
 does not recognize, as it can after a restore from a backup or a local drop.
 
+While a removal or key change is pending, the owner's machine sends only
+controls. Content already handed to a sender can still arrive.
 A queued entry can still be sent under its original key after a key change.
 Whoever has that key can read it too (see [Encryption](#encryption)). A note
 that was refused for lack of space is sealed again under the new key, in

@@ -294,9 +294,12 @@ These are duties of the writing client. Nobody can check them from the log.
    removal left out and every receipt kept. See [a hidden removal](#a-hidden-removal).
    Nor one that holds a removal back from everyone, the owner too: until it is in the
    owner's log, the others keep writing under the old key.
-4. **Once the owner's machine has queued a removal, it seals no other body**, and the same
-   goes for a `key_changed`. After the person confirms, the machine records the
-   wish and the hold in one database transaction, whether or not the entry can
+4. **Once the owner's machine has queued a removal, it seals no other body
+   and selects no content for sending.** The same goes for a `key_changed`.
+   Controls still go out. This holds even for a note already sealed and
+   waiting for space. A batch already handed to a sender cannot be recalled.
+   After the person confirms, the machine records the wish and the hold in
+   one database transaction, whether or not the entry can
    be sealed yet. The removal is queued when that transaction commits.
    Until it is in the log, rule 8 allows only the old key, which the removed
    member holds. The hold ends when the log shows:

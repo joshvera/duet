@@ -248,7 +248,12 @@ impl Replica {
             let defer_close = state.seq() < target
                 || state.key_is_older_than_a_join()
                 || is_behind_a_receipt(tx, state)?;
-            let content = content && !state.is_closed() && owner::pending_close(tx)?.is_none();
+            // Full can leave a live seal under the key being retired.
+            // Only controls may go out until the hold ends.
+            let content = content
+                && !state.is_closed()
+                && owner::held(tx)?.is_none()
+                && owner::pending_close(tx)?.is_none();
             batch(tx, defer_close, content)
         })
     }
