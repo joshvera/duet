@@ -1,0 +1,999 @@
+// Who can read and write a shared thread after a member is removed, when a
+// dishonest server helps that member (docs/threads-format.md, Keys, State and
+// checks, Writing entries)?
+//
+// The owner, Bob and Mallory are in the thread and one invite is open. Mallory is
+// removed. The server is Mallory's: it holds everything anyone signed, and shows
+// each person any entry that passes the rules on that person's side, in any order,
+// or never. So it can delay, "refuse", and keep separate histories.
+//
+// Run: spock check --max-memory 16G docs/specs/thread_members.spock
+//
+// Cryptography is perfect here: nobody signs for another, a key opens only with a
+// wrap, and equal log hashes mean equal logs. Not modelled: redaction, receipts (they
+// only make a client wait longer), the end of the thread, any time, a removal that is
+// given up (which ends its protection), a machine that forgets, and a second invite.
+// Nothing here says that anything ever finishes: a server can hold the owner up for good.
+//
+// No result here needs the hold for a plain key change or the check of the key number,
+// so do not cite the model for those two. Rule 7 is only shown to make a split visible.
+//
+// Two rules are wider than one invite and one removed member can show:
+// - Whether a guest is late is decided for each member: by who was in the owner's log
+//   when the removal, or the cancel of that invite, was first queued. One yes or no would
+//   let a late second guest stay.
+// - Every removal and key change makes a new key, and never takes that of an earlier one,
+//   refused or waiting. Here only a removal does, in `bug_retry_same_key`. Taking the key
+//   of an earlier try of the same removal breaks nothing here. It would if the retry also
+//   removed someone whom the first try had given that key.
+
+// The size of a check.
+const NOTES: Int; // notes each person may seal
+const TRIES: Int; // removals of Mallory the owner may queue: the first and its retries
+const CANCELS: Int; // the same for a removal that only cancels the invite
+const CHANGES: Int; // plain key changes the owner may sign
+const BATCH: Int; // notes sealed ahead of a person's newest one in the log
+// Who is there, and what the server does.
+const WRITERS: Set<Who>; // who writes notes
+const CAROL: Bool; // the invite's real owner joins
+const LEAKED: Bool; // Mallory has the invite's link too
+const FORKS: Bool; // the server may keep separate histories
+const FORGE: Bool; // Mallory writes a note after all
+// The rules under test. Each `bug_` model switches one off.
+const KEY_INSIDE: Bool; // a removal carries the key change itself
+const FRESH_KEY: Bool; // a removal does not take the key of an earlier key change
+const CANCEL_INVITES: Bool; // a removal cancels the open invites
+const HOLD: Bool; // the owner seals nothing once a removal is queued, until it is done
+const HOLD_BY_NAME: Bool; // a cancel is done when invite and guest are gone, not at a new key
+const LIMIT_AHEAD: Bool; // the limit of BATCH
+const KEY_AS_SEEN: Bool; // a note uses the key of the log its author has seen
+const CHECK_MEMBER: Bool; // rule 4: the author is in the thread
+const CHECK_SEEN: Bool; // rule 7: what the author had seen is this log
+const CHECK_LISTS: Bool; // a removal's two lists fit the members of this log
+const COMPARE_AFTER: Bool; // people compare the log hash at the removal, not before
+// What the owner does about a guest who came in through the invite.
+const DROPS: Drops;
+
+type Drops =
+    | Nobody
+    // The rule: drop a guest who came into the owner's log after the removal, or the cancel
+    // of their invite, was first queued. It is not about when they really joined.
+    | Late
+    | Anyone
+
+type Who =
+    | Owner
+    | Bob
+    | Carol
+    | Mallory
+
+// An entry, and the thread key it makes if it changes the key.
+type Id =
+    | Created
+    | Change(Int)
+    | Remove(Int)
+    | Cancel(Int)
+    | Join(Who)
+    | Note { by: Who, n: Int }
+
+// The invited member.
+type Guest =
+    | Open
+    | In(Who)
+    | Gone
+
+struct Entry {
+    by: Who,
+    seen: Seq<Id>,
+    num: Int, // number of the key in use where its author stood
+    key: Id, // the key a note is sealed under, or the new key
+    opens: Set<Id>, // a key change: every key the new one leads to
+    // Key changes: who is dropped, and who gets the new key.
+    drops_mallory: Bool,
+    drops_guest: Bool,
+    cancels: Bool,
+    to_mallory: Bool,
+    to_guest: Option<Who>,
+    found_guest: Bool, // there was a guest in the owner's log when it was made
+    missed_guest: Bool, // ... or not there, but in someone else's
+    // Notes, only for the properties.
+    after: Bool, // its author had seen the removal
+    beside: Bool, // ... which had kept a guest who is really Mallory
+    unseen: Bool, // the removal was queued, and its author had not seen it
+    late: Bool, // ... though it was in the owner's log
+    queued: Bool, // by the owner, after queuing the removal
+    canceled: Bool, // by the owner, after queuing the cancel
+    checked: Bool, // its author had compared log hashes
+}
+
+// The log as one person was shown it, and what follows from it.
+struct View {
+    log: Seq<Id>,
+    mallory: Bool,
+    guest: Guest,
+    num: Int,
+    key: Id,
+    opens: Set<Id>,
+    owed: Bool, // someone joined since the last key change
+    beside: Bool,
+}
+
+struct State {
+    signed: Map<Id, Entry>,
+    views: Map<Who, View>,
+    checked: Set<Who>,
+    fooled: Bool, // someone accepted a note by a member they saw removed
+    thrown_out: Bool, // a guest was dropped as a mere invite, or though they came early
+    late_dropped: Bool, // a guest who came late was dropped
+    missed_dropped: Bool, // ... who was in before that, but not in the owner's log
+}
+
+fn starts_with(log: Seq<Id>, part: Seq<Id>) -> Bool {
+    part.len() <= log.len()
+    && all i in 0..part.len() {
+        log[i] == part[i]
+    }
+}
+
+fn changes_key(id: Id) -> Bool {
+    match id {
+        Change(_) => true,
+        Remove(_) => KEY_INSIDE,
+        Cancel(_) => true,
+        _ => false,
+    }
+}
+
+fn inside(g: Guest) -> Option<Who> {
+    match g {
+        In(w) => Some(w),
+        _ => None
+    }
+}
+
+fn blank(by: Who, seen: Seq<Id>) -> Entry {
+    Entry {
+        by: by,
+        seen: seen,
+        num: 1,
+        key: Created,
+        opens: {},
+        drops_mallory: false,
+        drops_guest: false,
+        cancels: false,
+        to_mallory: false,
+        to_guest: None,
+        found_guest: false,
+        missed_guest: false,
+        after: false,
+        beside: false,
+        late: false,
+        unseen: false,
+        queued: false,
+        canceled: false,
+        checked: false,
+    }
+}
+
+impl View {
+    // The rules for an entry in this place. An entry is taken once: that is what
+    // rule 5 comes to when nobody reuses a number.
+    fn takes(self, id: Id, e: Entry) -> Bool {
+        let fits = !(
+            exists i in 0..self.log.len() {
+                self.log[i] == id
+            }
+        )
+        && (!CHECK_SEEN || starts_with(self.log, e.seen));
+        let wraps = e.to_mallory == (self.mallory && !e.drops_mallory)
+        && e.to_guest == (if e.drops_guest { None } else { inside(self.guest) });
+        let lists = (!e.drops_mallory || self.mallory)
+        && (!e.drops_guest || inside(self.guest) != None)
+        && (!e.cancels || self.guest == Open)
+        && (!e.drops_mallory || !CANCEL_INVITES || e.cancels == (self.guest == Open))
+        && (!changes_key(id) || wraps);
+        fits
+        && match id {
+            Created => false,
+            Join(_) => self.guest == Open,
+            Note { by, n: _ } => match by {
+                Mallory => self.mallory || !CHECK_MEMBER,
+                Carol => self.guest == In(Carol) || !CHECK_MEMBER,
+                _ => true,
+            },
+            _ => (!changes_key(id) || e.num == self.num) && (lists || !CHECK_LISTS),
+        }
+    }
+
+    fn with(self, id: Id, e: Entry) -> View {
+        let new = changes_key(id);
+        View {
+            log: self.log.push(id),
+            mallory: self.mallory && !e.drops_mallory,
+            guest:
+                match id {
+                    Join(w) => In(w),
+                    _ => if e.cancels || e.drops_guest { Gone } else { self.guest },
+                },
+            num: if new { self.num + 1 } else { self.num },
+            key: if new { e.key } else { self.key },
+            opens: if new { e.opens } else { self.opens },
+            owed:
+                match id {
+                    Join(_) => true,
+                    Remove(_) => !KEY_INSIDE,
+                    _ => self.owed && !new,
+                },
+            beside:
+                if e.drops_mallory {
+                    self.guest == In(Mallory) && !e.drops_guest
+                } else {
+                    self.beside
+                },
+        }
+    }
+}
+
+impl State {
+    // Mallory has just joined, so the owner owes a key change.
+    action init() -> State {
+        let start = View {
+            log: [],
+            mallory: true,
+            guest: Open,
+            num: 1,
+            key: Created,
+            opens: {Created},
+            owed: true,
+            beside: false,
+        };
+        // Having seen nothing fits every history, so Mallory can sign this ahead.
+        let join = if LEAKED { {Join(Mallory)} } else { {} };
+        let note = if FORGE { {Note { by: Mallory, n: 0 }} } else { {} };
+        State {
+            signed: {id -> blank(Mallory, []) for id in join | note},
+            views: {w -> start for w in {Owner, Bob} | (if CAROL { {Carol} } else { {} })},
+            checked: {},
+            fooled: false,
+            thrown_out: false,
+            late_dropped: false,
+            missed_dropped: false,
+        }
+    }
+
+    fn sign(self, id: Id, e: Entry) -> State {
+        State {
+            ..self,
+            signed: self.signed.update(id, e),
+        }
+    }
+
+    // --- The server
+
+    action show(self, w: Who, id: Id) -> State {
+        let e = self.signed[id];
+        let v = self.views[w];
+        require v.takes(id, e);
+        let new = v.with(id, e);
+        require FORKS
+        || all x in self.views.keys() {
+            x == w
+            || starts_with(self.views[x].log, new.log)
+            || starts_with(new.log, self.views[x].log)
+        };
+        State {
+            ..self,
+            views: self.views.update(w, new),
+            fooled: self.fooled || (id == Note { by: Mallory, n: 0 } && !v.mallory),
+            thrown_out:
+                self.thrown_out
+                || (e.cancels && inside(v.guest) != None)
+                || (e.drops_guest && self.early_guest()),
+            late_dropped: self.late_dropped || (e.drops_guest && !self.early_guest()),
+            missed_dropped:
+                self.missed_dropped
+                || (e.drops_guest && self.removing() && self.signed[Remove(0)].missed_guest),
+        }
+    }
+
+    // --- The owner
+
+    fn removing(self) -> Bool {
+        self.signed.contains_key(Remove(0))
+    }
+
+    fn canceling(self) -> Bool {
+        self.signed.contains_key(Cancel(0))
+    }
+
+    // Someone was in as the guest, by the owner's log, when the removal was first
+    // queued, and not through a cancelled invite. The owner's person knows that much,
+    // not who it really is: only the fingerprint tells.
+    fn early_guest(self) -> Bool {
+        self.removing() && self.signed[Remove(0)].found_guest && !self.canceling()
+    }
+
+    // The cancel is not done, so the owner holds and tries again. The invite was open when
+    // it was queued, so whoever is in later is late.
+    fn cancel_waits(self) -> Bool {
+        let v = self.views[Owner];
+        let done = match v.guest {
+            Open => false,
+            In(_) => DROPS == Nobody,
+            Gone => true,
+        };
+        let same_key = exists n in 0..CANCELS {
+            self.signed.contains_key(Cancel(n)) && self.signed[Cancel(n)].num == v.num
+        };
+        self.canceling() && !done && (HOLD_BY_NAME || same_key)
+    }
+
+    // What the owner signs to change the key, from what its machine sees now.
+    fn key_change(self, id: Id, key: Id, drops: Bool, cancels: Bool) -> State {
+        let v = self.views[Owner];
+        let there = inside(v.guest) != None;
+        let late = self.canceling() || (self.removing() && !self.early_guest());
+        let new = (drops || cancels) && there && (DROPS == Anyone || (DROPS == Late && late));
+        self.sign(
+            id,
+            Entry {
+                ..blank(Owner, v.log),
+                num: v.num,
+                key: key,
+                opens: v.opens | {key},
+                drops_mallory: drops,
+                drops_guest: new,
+                found_guest: there,
+                missed_guest:
+                    drops
+                    && !there
+                    && exists w in self.views.keys() {
+                        inside(self.views[w].guest) != None
+                    },
+                cancels: cancels && v.guest == Open,
+                to_mallory: changes_key(id) && v.mallory && !drops,
+                to_guest: if new || !changes_key(id) { None } else { inside(v.guest) },
+            }
+        )
+    }
+
+    // Any try after the first follows a refusal, which the server can always claim.
+    action sign_removal(self, n: Int) -> State {
+        require self.views[Owner].mallory && !self.signed.contains_key(Remove(n));
+        require n == 0 || self.signed.contains_key(Remove(n - 1));
+        let refused = {
+            id for id in self.signed.keys() if changes_key(id)
+            && self.signed[id].num == self.views[Owner].num
+        };
+        let key = if FRESH_KEY || refused == {} {
+            Remove(n)
+        } else {
+            self.signed[
+                choose id in refused {
+                    true
+                }
+            ].key
+        };
+        self.key_change(Remove(n), key, true, CANCEL_INVITES)
+    }
+
+    // A retry drops whoever used the invite in the meantime.
+    action sign_cancel(self, n: Int) -> State {
+        require !self.removing();
+        require if n == 0 { self.views[Owner].guest == Open } else { self.cancel_waits() };
+        require !self.signed.contains_key(Cancel(n));
+        require n == 0 || self.signed.contains_key(Cancel(n - 1));
+        self.key_change(Cancel(n), Cancel(n), false, true)
+    }
+
+    // Owed after a join. A removal that waits brings its own.
+    action sign_change(self, n: Int) -> State {
+        let v = self.views[Owner];
+        require v.owed && !(self.removing() && v.mallory);
+        require !self.cancel_waits();
+        require !self.signed.contains_key(Change(n));
+        require n == 0 || self.signed.contains_key(Change(n - 1));
+        self.key_change(Change(n), Change(n), false, false)
+    }
+
+    // A key change the owner signed is not in its log, nor any other of that number.
+    fn change_waits(self) -> Bool {
+        exists id in self.signed.keys() {
+            changes_key(id) && self.signed[id].num == self.views[Owner].num
+        }
+    }
+
+    fn owner_holds(self) -> Bool {
+        let v = self.views[Owner];
+        HOLD && (self.change_waits() || (self.removing() && v.mallory) || self.cancel_waits())
+    }
+
+    // --- Everyone
+
+    action seal(self, w: Who, n: Int) -> State {
+        let v = self.views[w];
+        let id = Note { by: w, n: n };
+        require !self.signed.contains_key(id);
+        require n == 0 || self.signed.contains_key(Note { by: w, n: n - 1 });
+        require w != Owner || !self.owner_holds();
+        require w != Carol || (v.guest == In(Carol) && self.carol_opens(v.key));
+        let ahead = {
+            x for x in 0..n if !(
+                exists i in 0..v.log.len() {
+                    v.log[i] == Note { by: w, n: x }
+                }
+            )
+        };
+        require !LIMIT_AHEAD || ahead.len() < BATCH;
+        self.sign(
+            id,
+            Entry {
+                ..blank(w, v.log),
+                num: v.num,
+                key: if KEY_AS_SEEN { v.key } else { Created },
+                after: !v.mallory,
+                beside: v.beside,
+                unseen: self.removing() && v.mallory,
+                late: v.mallory && !self.views[Owner].mallory,
+                queued: w == Owner && self.removing(),
+                canceled: w == Owner && self.canceling(),
+                checked: w in self.checked,
+            }
+        )
+    }
+
+    // The invite's record holds the key of the time it was made.
+    fn carol_opens(self, key: Id) -> Bool {
+        key == Created
+        || exists id in self.signed.keys() {
+            self.signed[id].to_guest == Some(Carol) && key in self.signed[id].opens
+        }
+    }
+
+    action join(self) -> State {
+        require CAROL && self.views[Carol].guest == Open;
+        require !self.signed.contains_key(Join(Carol));
+        self.sign(Join(Carol), blank(Carol, self.views[Carol].log))
+    }
+
+    // The owner tells someone, not through the server, the place and log hash of the
+    // removal, and theirs is the same.
+    action compare(self, w: Who) -> State {
+        let log = self.views[Owner].log;
+        require w != Owner && !(w in self.checked) && !self.views[Owner].mallory;
+        require exists i in 0..log.len() {
+            self.signed[log[i]].drops_mallory
+            && all j in 0..(if COMPARE_AFTER { i + 1 } else { i }) {
+                j < self.views[w].log.len() && self.views[w].log[j] == log[j]
+            }
+        };
+        State {
+            ..self,
+            checked: self.checked | {w},
+        }
+    }
+
+    action next(self) -> State {
+        any {
+            any w in self.views.keys(),
+            id in self.signed.keys() {
+                self.show(w, id)
+            },
+            any n in 0..TRIES {
+                self.sign_removal(n)
+            },
+            any n in 0..CANCELS {
+                self.sign_cancel(n)
+            },
+            any n in 0..CHANGES {
+                self.sign_change(n)
+            },
+            any w in self.views.keys() & WRITERS,
+            n in 0..NOTES {
+                self.seal(w, n)
+            },
+            self.join(),
+            any w in self.views.keys() {
+                self.compare(w)
+            },
+        }
+    }
+
+    // --- What Mallory and the server can open together
+
+    fn reads(self, key: Id) -> Bool {
+        key == Created
+        || exists id in self.signed.keys() {
+            let e = self.signed[id];
+            (e.to_mallory || e.to_guest == Some(Mallory)) && key in e.opens
+        }
+    }
+
+    // What the link opens: the key in the invite's record, and what its guest was given.
+    fn link_opens(self, key: Id) -> Bool {
+        (LEAKED && key == Created)
+        || exists id in self.signed.keys() {
+            self.signed[id].to_guest == Some(Mallory) && key in self.signed[id].opens
+        }
+    }
+
+    fn notes(self) -> Set<Id> {
+        {
+            id for id in self.signed.keys() if match id {
+                Note { by, n: _ } => by != Mallory,
+                _ => false
+            }
+        }
+    }
+
+    // --- What must hold
+
+    // Whoever has seen the removal writes nothing that Mallory can read, unless
+    // Mallory had also joined as the guest before it. To everyone that looks like the
+    // invited person joining.
+    fn removal_shuts_out(self) -> Bool {
+        all id in self.notes() {
+            let e = self.signed[id];
+            !(e.after && self.reads(e.key)) || e.beside
+        }
+    }
+
+    // The same without that exception.
+    fn removal_shuts_out_guest(self) -> Bool {
+        all id in self.notes() {
+            let e = self.signed[id];
+            !(e.after && self.reads(e.key))
+        }
+    }
+
+    // ... or only if some guest was there when the removal was first queued.
+    fn only_early_guests(self) -> Bool {
+        self.early_guest() || self.removal_shuts_out_guest()
+    }
+
+    // Mallory reads nothing the owner writes after queuing the removal, before or after
+    // it is in the log, with the exception above.
+    fn owner_is_safe(self) -> Bool {
+        all id in self.notes() {
+            let e = self.signed[id];
+            !(e.queued && self.reads(e.key)) || e.beside
+        }
+    }
+
+    // After the owner queues a cancel, the link opens nothing the owner writes, also if
+    // someone used it before the cancel was in the log.
+    fn cancelled_link_is_dead(self) -> Bool {
+        all id in self.notes() {
+            let e = self.signed[id];
+            !(e.canceled && self.link_opens(e.key))
+        }
+    }
+
+    fn at_most_a_batch(self, w: Who, counts: fn(Entry) -> Bool) -> Bool {
+        {
+            n for n in 0..NOTES if self.signed.contains_key(Note { by: w, n: n })
+            && counts(self.signed[Note { by: w, n: n }])
+        }.len() <= BATCH
+    }
+
+    // Once the removal is in the owner's log, each other person writes at most one
+    // batch without having seen it.
+    fn one_batch(self) -> Bool {
+        all w in {Bob, Carol} {
+            self.at_most_a_batch(w, fn(e: Entry) { e.late })
+        }
+    }
+
+    // The same from the moment it is queued.
+    fn one_batch_from_queuing(self) -> Bool {
+        all w in {Bob, Carol} {
+            self.at_most_a_batch(w, fn(e: Entry) { e.unseen })
+        }
+    }
+
+    // Someone who found the owner's log hash at the removal is safe from then on. This
+    // follows from `removal_shuts_out`: comparing adds the knowledge, not the secrecy.
+    fn compared_is_safe(self) -> Bool {
+        all id in self.notes() {
+            let e = self.signed[id];
+            !(e.checked && self.reads(e.key)) || e.beside
+        }
+    }
+
+    // This and the next two restate a check, so that its `bug_` model can show the harm.
+    fn removed_is_silent(self) -> Bool {
+        !self.fooled
+    }
+
+    // Separate histories stay separate: what someone wrote on theirs never shows up
+    // in the owner's log as if nothing had happened.
+    fn split_is_silent(self) -> Bool {
+        let log = self.views[Owner].log;
+        all i in 0..log.len() {
+            starts_with(log, self.signed[log[i]].seen)
+        }
+    }
+
+    fn nobody_thrown_out(self) -> Bool {
+        !self.thrown_out
+    }
+
+    // The owner never gives keys to a guest who is not Carol.
+    fn guest_is_carol(self) -> Bool {
+        !(self.views[Owner].guest == In(Mallory) && self.views[Carol].guest == In(Carol))
+    }
+
+    fn late_guest_stays(self) -> Bool {
+        !self.late_dropped
+    }
+
+    fn missed_guest_stays(self) -> Bool {
+        !self.missed_dropped
+    }
+
+    // --- Must be broken, or the checks above prove nothing
+
+    fn never_talks_safely(self) -> Bool {
+        !(
+            exists id in self.notes() {
+                let e = self.signed[id];
+                e.by == Bob && e.checked && !self.reads(e.key)
+            }
+        )
+    }
+
+    fn owner_never_goes_on(self) -> Bool {
+        !(
+            exists id in self.notes() {
+                let e = self.signed[id];
+                e.queued && !self.reads(e.key)
+            }
+        )
+    }
+
+    fn cancel_never_ends(self) -> Bool {
+        !(
+            exists id in self.notes() {
+                let e = self.signed[id];
+                e.canceled && !self.link_opens(e.key)
+            }
+        )
+    }
+}
+
+// --- These hold.
+
+// The removed member and the server, with separate histories.
+model removal {
+    const NOTES = 3;
+    const TRIES = 3;
+    const CANCELS = 0;
+    const CHANGES = 1;
+    const BATCH = 1;
+    const WRITERS = {Bob};
+    const CAROL = false;
+    const LEAKED = false;
+    const FORKS = true;
+    const FORGE = false;
+    const KEY_INSIDE = true;
+    const FRESH_KEY = true;
+    const CANCEL_INVITES = true;
+    const HOLD = true;
+    const HOLD_BY_NAME = true;
+    const LIMIT_AHEAD = true;
+    const KEY_AS_SEEN = true;
+    const CHECK_MEMBER = true;
+    const CHECK_SEEN = true;
+    const CHECK_LISTS = true;
+    const COMPARE_AFTER = true;
+    const DROPS = Late;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::removal_shuts_out,
+        State::removal_shuts_out_guest,
+        State::owner_is_safe,
+        State::compared_is_safe,
+        State::split_is_silent,
+    ];
+    deadlock = false;
+}
+
+model removal_owner_writes {
+    ..removal;
+    const WRITERS = {Owner};
+}
+
+model removal_both_write {
+    ..removal;
+    const WRITERS = {Owner, Bob};
+    const NOTES = 1;
+}
+
+// Mallory also has the link of the open invite, and writes.
+model removal_leaked_link {
+    ..removal;
+    const LEAKED = true;
+    const FORGE = true;
+    const TRIES = 2;
+    const NOTES = 1;
+    invariants = [
+        State::removal_shuts_out,
+        State::only_early_guests,
+        State::owner_is_safe,
+        State::compared_is_safe,
+        State::removed_is_silent,
+        State::split_is_silent,
+        State::nobody_thrown_out,
+    ];
+}
+
+model removal_leaked_link_owner_writes {
+    ..removal_leaked_link;
+    const WRITERS = {Owner};
+}
+
+// Carol joins with the invite while Mallory is being removed.
+model removal_during_join {
+    ..removal;
+    const CAROL = true;
+    const TRIES = 2;
+    const NOTES = 1;
+    invariants = [
+        State::removal_shuts_out,
+        State::removal_shuts_out_guest,
+        State::compared_is_safe,
+        State::split_is_silent,
+        State::nobody_thrown_out,
+    ];
+}
+
+// Carol and Mallory both have the link.
+model removal_during_race {
+    ..removal_leaked_link;
+    const CAROL = true;
+    const FORGE = false;
+}
+
+model removal_during_join_carol_writes {
+    ..removal_during_join;
+    const WRITERS = {Carol};
+}
+
+// The owner cancels an invite whose link Mallory has.
+model cancelled_link {
+    ..removal;
+    const TRIES = 0;
+    const CANCELS = 2;
+    const LEAKED = true;
+    const CHANGES = 2;
+    const WRITERS = {Owner};
+    invariants = [
+        State::cancelled_link_is_dead,
+        State::split_is_silent,
+        State::nobody_thrown_out,
+    ];
+}
+
+model cancelled_link_race {
+    ..cancelled_link;
+    const CAROL = true;
+    const NOTES = 1;
+}
+
+// ... and then removes Mallory as well. Nobody who used the cancelled link stays.
+model cancel_then_remove {
+    ..cancelled_link;
+    const NOTES = 1;
+    const TRIES = 2;
+    invariants = [
+        State::cancelled_link_is_dead,
+        State::owner_is_safe,
+        State::removal_shuts_out,
+        State::only_early_guests,
+        State::nobody_thrown_out,
+    ];
+}
+
+// A server that only withholds. With one history, and once the removal is in the
+// owner's log, the limit of one batch is real.
+model withholding {
+    ..removal;
+    const FORKS = false;
+    const NOTES = 4;
+    const BATCH = 2;
+    const TRIES = 2;
+    invariants = [
+        State::one_batch,
+        State::removal_shuts_out,
+    ];
+}
+
+model removal_during_race_owner_writes {
+    ..removal_during_race;
+    const WRITERS = {Owner};
+}
+
+// People do get to talk safely, so the models above are not empty.
+model reaches_safe_talk {
+    ..removal;
+    invariants = [State::never_talks_safely];
+    expect = invariant(State::never_talks_safely);
+}
+
+model reaches_owner_talk {
+    ..removal_owner_writes;
+    invariants = [State::owner_never_goes_on];
+    expect = invariant(State::owner_never_goes_on);
+}
+
+model reaches_talk_after_cancel {
+    ..cancelled_link;
+    invariants = [State::cancel_never_ends];
+    expect = invariant(State::cancel_never_ends);
+}
+
+// --- Each rule is needed: without it, this is what goes wrong.
+
+model bug_key_apart {
+    ..removal;
+    const KEY_INSIDE = false;
+    invariants = [State::removal_shuts_out];
+    expect = invariant(State::removal_shuts_out);
+}
+
+// The owner's key change was "refused", and the removal takes its key. Mallory was still
+// a member then and has it.
+model bug_retry_same_key {
+    ..removal;
+    const FRESH_KEY = false;
+    invariants = [State::removal_shuts_out];
+    expect = invariant(State::removal_shuts_out);
+}
+
+model bug_invite_left_open {
+    ..removal_leaked_link;
+    const CANCEL_INVITES = false;
+    invariants = [State::removal_shuts_out];
+    expect = invariant(State::removal_shuts_out);
+}
+
+model bug_owner_goes_on {
+    ..removal_owner_writes;
+    const HOLD = false;
+    invariants = [State::owner_is_safe];
+    expect = invariant(State::owner_is_safe);
+}
+
+model bug_owner_goes_on_after_cancel {
+    ..cancelled_link;
+    const HOLD = false;
+    invariants = [State::cancelled_link_is_dead];
+    expect = invariant(State::cancelled_link_is_dead);
+}
+
+// An older key change lands and the owner gives up the cancel, with the invite open.
+model bug_any_key_ends_hold {
+    ..cancelled_link;
+    const HOLD_BY_NAME = false;
+    invariants = [State::cancelled_link_is_dead];
+    expect = invariant(State::cancelled_link_is_dead);
+}
+
+model bug_no_limit_ahead {
+    ..withholding;
+    const LIMIT_AHEAD = false;
+    invariants = [State::one_batch];
+    expect = invariant(State::one_batch);
+}
+
+model bug_old_key {
+    ..removal;
+    const KEY_AS_SEEN = false;
+    invariants = [State::removal_shuts_out];
+    expect = invariant(State::removal_shuts_out);
+}
+
+model bug_author_not_checked {
+    ..removal_leaked_link;
+    const CHECK_MEMBER = false;
+    invariants = [State::removed_is_silent];
+    expect = invariant(State::removed_is_silent);
+}
+
+model bug_seen_not_checked {
+    ..removal;
+    const CHECK_SEEN = false;
+    invariants = [State::split_is_silent];
+    expect = invariant(State::split_is_silent);
+}
+
+model bug_lists_not_checked {
+    ..removal_during_join;
+    const CHECK_LISTS = false;
+    invariants = [State::nobody_thrown_out];
+    expect = invariant(State::nobody_thrown_out);
+}
+
+model bug_compare_too_early {
+    ..removal;
+    const COMPARE_AFTER = false;
+    invariants = [State::compared_is_safe];
+    expect = invariant(State::compared_is_safe);
+}
+
+// Mallory uses the open invite after the removal is queued. The retry keeps that guest,
+// who then reads on until the owner's person removes them too.
+model bug_late_guest_kept {
+    ..removal_leaked_link;
+    const DROPS = Nobody;
+    invariants = [State::only_early_guests];
+    expect = invariant(State::only_early_guests);
+}
+
+// The same for a cancel: Mallory uses the invite while the cancel is held back.
+model bug_cancel_keeps_guest {
+    ..cancelled_link;
+    const DROPS = Nobody;
+    invariants = [State::cancelled_link_is_dead];
+    expect = invariant(State::cancelled_link_is_dead);
+}
+
+// Dropping any guest, not only a late one, throws out Carol, who was already in.
+model bug_drops_early_guest {
+    ..removal_during_join;
+    const DROPS = Anyone;
+    invariants = [State::nobody_thrown_out];
+    expect = invariant(State::nobody_thrown_out);
+}
+
+// --- Known gaps.
+
+// With separate histories, one batch is no limit: Bob sees his own notes arrive and
+// never the removal. Only comparing log hashes shows it.
+model gap_fork_hides_removal {
+    ..withholding;
+    const FORKS = true;
+    invariants = [State::one_batch];
+    expect = invariant(State::one_batch);
+}
+
+// Nor is there a limit while the server keeps the removal out of everyone's log. The
+// owner can tell, since it is not in theirs either.
+model gap_removal_held_back {
+    ..withholding;
+    invariants = [State::one_batch_from_queuing];
+    expect = invariant(State::one_batch_from_queuing);
+}
+
+// A link used before the removal was queued: that guest stays, whoever it is.
+model gap_early_guest_stays {
+    ..removal_leaked_link;
+    invariants = [State::removal_shuts_out_guest];
+    expect = invariant(State::removal_shuts_out_guest);
+}
+
+// The cost of dropping late guests: Carol is dropped and needs a new invite.
+model gap_honest_late_guest_dropped {
+    ..removal_during_join;
+    invariants = [State::late_guest_stays];
+    expect = invariant(State::late_guest_stays);
+}
+
+// That can be long after Carol joined, with one history and an honest server, if the
+// owner's machine queues the removal before it has synced. So it should sync first.
+model gap_missed_guest_dropped {
+    ..removal_during_join;
+    const FORKS = false;
+    invariants = [State::missed_guest_stays];
+    expect = invariant(State::missed_guest_stays);
+}
+
+// Mallory joins on the owner's side in place of Carol, who joins on another. Only
+// comparing the fingerprint shows it.
+model gap_stolen_link {
+    ..removal_during_join;
+    const LEAKED = true;
+    invariants = [State::guest_is_carol];
+    expect = invariant(State::guest_is_carol);
+}
