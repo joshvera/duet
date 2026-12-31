@@ -205,3 +205,49 @@ async fn copies_are_private_to_their_person() {
         }
     }
 }
+
+#[test]
+fn an_older_checkpoint_cannot_clear_a_newer_erasure() {
+    use duet_relay::thread::sqlite::truncate_log;
+
+    let dir = Dir::new();
+    let (mut paper, mut alice) = paper::Paper::with_alice(&dir.0.join("alice"));
+    let mut bob = paper.with_bob(&mut alice, &dir.0.join("bob"));
+    bob.skip_busy_wait().unwrap();
+    let path = bob.dir();
+    let thread = bob.thread();
+    let other = Replica::open(&path, thread).unwrap();
+    let reader = rusqlite::Connection::open(path.join("thread.db")).unwrap();
+    let mut erase = |text: &str| {
+        note(&mut alice, text, START).unwrap();
+        paper.sync(&mut alice);
+        paper.show(&mut bob);
+        reader
+            .execute_batch("BEGIN; SELECT * FROM entries")
+            .unwrap();
+        alice.redact(alice.state().seq(), START).unwrap();
+        paper.sync(&mut alice);
+        paper.show(&mut bob);
+        assert!(notes(&bob).is_empty());
+        reader.execute_batch("COMMIT").unwrap();
+        assert!(!holding(&path, text.as_bytes()).is_empty());
+    };
+
+    erase("first text waiting for cleanup");
+    let second = "second text waiting for cleanup";
+    other
+        .clean_with(|conn| {
+            assert!(truncate_log(conn)?);
+            // Before this process records success, another can finish the
+            // first cleanup and commit a second deletion behind a reader.
+            erase(second);
+            Ok(true)
+        })
+        .unwrap();
+    assert!(!holding(&path, second.as_bytes()).is_empty());
+    let _reopened = Replica::open(&path, thread).unwrap();
+    assert!(
+        holding(&path, second.as_bytes()).is_empty(),
+        "newer erasure was forgotten"
+    );
+}

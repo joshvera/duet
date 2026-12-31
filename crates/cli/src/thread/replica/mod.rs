@@ -61,7 +61,7 @@ CREATE TABLE IF NOT EXISTS thread (
     halted    TEXT,
     trouble   TEXT,
     away      INTEGER NOT NULL DEFAULT 0,
-    unclean   INTEGER NOT NULL DEFAULT 0  -- erased, but still in the WAL
+    unclean   INTEGER NOT NULL DEFAULT 0  -- erasure generation, positive while due
 ) STRICT;
 CREATE TABLE IF NOT EXISTS keys (
     number INTEGER PRIMARY KEY,
@@ -299,6 +299,11 @@ impl Replica {
     }
 
     #[cfg(test)]
+    pub(super) fn skip_busy_wait(&self) -> rusqlite::Result<()> {
+        self.conn.busy_timeout(std::time::Duration::ZERO)
+    }
+
+    #[cfg(test)]
     pub(crate) fn dir(&self) -> std::path::PathBuf {
         let file = Path::new(self.conn.path().unwrap_or_default());
         file.parent().unwrap_or(file).to_owned()
@@ -394,16 +399,25 @@ impl Replica {
     /// After an erasure: empty the write-ahead log. If a reader is in the
     /// way, whoever opens the copy next tries again.
     fn clean(&self) -> anyhow::Result<()> {
-        let unclean: bool =
+        self.clean_with(truncate_log)
+    }
+
+    pub(super) fn clean_with(
+        &self,
+        checkpoint: impl FnOnce(&Connection) -> rusqlite::Result<bool>,
+    ) -> anyhow::Result<()> {
+        let generation: i64 =
             self.conn
                 .query_row("SELECT coalesce(max(unclean), 0) FROM thread", [], |row| {
                     row.get(0)
                 })?;
-        if !unclean {
-            return Ok(());
-        }
-        if truncate_log(&self.conn)? {
-            self.conn.execute("UPDATE thread SET unclean = 0", [])?;
+        if generation > 0 && checkpoint(&self.conn)? {
+            // A writer can commit another erasure after truncation. Mark
+            // only this generation clean and never reuse its number.
+            self.conn.execute(
+                "UPDATE thread SET unclean = -unclean WHERE unclean = ?1",
+                [generation],
+            )?;
         }
         Ok(())
     }
@@ -467,7 +481,7 @@ fn set_trouble(conn: &Connection, trouble: &str) -> rusqlite::Result<()> {
 }
 
 fn set_unclean(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute("UPDATE thread SET unclean = 1", [])?;
+    conn.execute("UPDATE thread SET unclean = abs(unclean) + 1", [])?;
     Ok(())
 }
 
