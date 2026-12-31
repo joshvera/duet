@@ -219,6 +219,7 @@ impl Replica {
             let defer_close = state.seq() < target
                 || state.key_is_older_than_a_join()
                 || is_behind_a_receipt(tx, state)?;
+            let content = content && !state.is_closed() && owner::pending_close(tx)?.is_none();
             batch(tx, defer_close, content)
         })
     }
@@ -263,8 +264,9 @@ impl Replica {
     pub(crate) fn is_stuck(&mut self) -> anyhow::Result<bool> {
         self.write(|tx, state| {
             let on_its_way: bool = tx.query_row(
-                "SELECT EXISTS (SELECT 1 FROM outbox WHERE refused IS NULL)",
-                [],
+                "SELECT EXISTS (SELECT 1 FROM outbox WHERE refused IS NULL
+                    AND (item IS NULL OR NOT ?1))",
+                [state.is_closed()],
                 |row| row.get(0),
             )?;
             let has_key = match state.current_key() {
@@ -274,7 +276,8 @@ impl Replica {
             let (count, bytes) = beyond(tx, None)?;
             let is_full = count >= BATCH_ENTRIES as u64
                 || bytes + duet_protocol::thread::limits::MAX_ENVELOPE as u64 > BATCH_BYTES as u64;
-            Ok(!on_its_way && (!has_key || is_full || next_text(tx)?.is_none()))
+            Ok(!on_its_way
+                && (state.is_closed() || !has_key || is_full || next_text(tx)?.is_none()))
         })
     }
 
@@ -398,6 +401,7 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
     if may_record(tx, state, now).is_err()
         || is_behind_a_receipt(tx, state)?
         || owner::held(tx)?.is_some()
+        || owner::pending_close(tx)?.is_some()
         // Another process may have given up the removal since owner duties
         // ran. That does not settle a join in the applied log.
         || (me == MemberId::OWNER && state.key_is_older_than_a_join())

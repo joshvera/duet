@@ -181,10 +181,12 @@ impl Session<'_> {
         Ok((member, link))
     }
 
-    pub(crate) async fn close_thread(&mut self, now: u64) -> anyhow::Result<()> {
-        self.replica.check_pending_text()?;
+    pub(crate) async fn close_thread(&mut self, now: u64, confirmed: &[i64]) -> anyhow::Result<()> {
+        // Catch up and finish any key change without publishing the notes
+        // the person agreed to leave here.
+        self.controls_only = true;
         self.catch_up().await?;
-        let entry = self.replica.close(now)?;
+        let entry = self.replica.close_confirmed(now, confirmed)?;
         self.logged(entry).await?;
         self.replica.refresh()?;
         anyhow::ensure!(

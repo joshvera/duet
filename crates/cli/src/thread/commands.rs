@@ -502,9 +502,15 @@ impl Cli {
     async fn close(&self, thread: ThreadId) -> anyhow::Result<()> {
         let person = Person::here("closing a thread")?;
         let (mut replica, remote) = self.open_owned(thread)?;
-        person.confirm("Close the thread? Nobody can write or join any more, for good.")?;
+        let pending = replica.pending_text()?;
+        person.confirm(&format!(
+            "Close the thread? Nobody can write or join any more, for good. \
+             {} local entries still await the log. Once closed, any of these still pending \
+             will never be shared. Entries already sent may still reach the log.",
+            pending.len()
+        ))?;
         let mut session = Session::open(&mut replica, &remote, &self.clock).await?;
-        session.close_thread(self.clock.now()).await?;
+        session.close_thread(self.clock.now(), &pending).await?;
         session.close().await;
         println!("Closed. Every copy stays readable.");
         Ok(())

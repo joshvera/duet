@@ -188,12 +188,10 @@ pub(super) fn pending_close(tx: &Transaction<'_>) -> anyhow::Result<Option<Hash>
     pending_control(tx, |public| matches!(public, Public::Closed))
 }
 
-fn no_waiting_text(conn: &Connection) -> anyhow::Result<()> {
-    let count: i64 = conn.query_row("SELECT count(*) FROM waiting", [], |row| row.get(0))?;
-    if count > 0 {
-        bail!("{count} local entries still wait for the log. Sync them before closing the thread");
-    }
-    Ok(())
+fn pending_text(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    conn.prepare("SELECT id FROM waiting ORDER BY id")?
+        .query_map([], |row| row.get(0))?
+        .collect()
 }
 
 fn control(public: Public) -> Draft<'static> {
@@ -480,14 +478,20 @@ impl Replica {
         })
     }
 
-    /// Check before the close command starts a sync that could publish notes.
-    pub(crate) fn check_pending_text(&self) -> anyhow::Result<()> {
-        no_waiting_text(&self.conn)
+    /// Keep the ids as well as the count: another writer can replace a
+    /// logged note with a new one while the person is deciding.
+    pub(crate) fn pending_text(&self) -> anyhow::Result<Vec<i64>> {
+        Ok(pending_text(&self.conn)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn close(&mut self, now: u64) -> anyhow::Result<Hash> {
+        self.close_confirmed(now, &[])
     }
 
     /// Queue `closed`. The key is changed first if someone joined since the
     /// last change, because afterwards it can never be.
-    pub(crate) fn close(&mut self, now: u64) -> anyhow::Result<Hash> {
+    pub(crate) fn close_confirmed(&mut self, now: u64, confirmed: &[i64]) -> anyhow::Result<Hash> {
         self.write(|tx, state| {
             must_be_open(tx, state, now)?;
             if held(tx)?.is_some() || state.key_is_older_than_a_join() {
@@ -496,8 +500,9 @@ impl Replica {
             if is_behind_a_receipt(tx, state)? {
                 bail!("this machine is still catching up with the thread");
             }
-            // Another handle may have recorded a note during catch-up.
-            no_waiting_text(tx)?;
+            if pending_text(tx)? != confirmed {
+                bail!("the local entries changed. Check status and confirm close again");
+            }
             if pending_close(tx)?.is_some() {
                 bail!("the thread is already closing");
             }

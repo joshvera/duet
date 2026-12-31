@@ -471,3 +471,30 @@ fn dropping_a_stopped_text_keeps_only_unsealed_followers() {
     assert_eq!(notes(&bob), ["unsealed"]);
     assert!(judged(&paper, &first[0]).is_err());
 }
+
+#[test]
+fn close_with_the_confirmed_number_of_local_notes() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    note(&mut alice, "over quota", START).unwrap();
+    let sent = sealed(&mut alice);
+    full(&mut alice, &sent[0]);
+    let pending = alice.pending_text().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(alice.close(START).is_err());
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    note(&mut other, "new arrival", START).unwrap();
+    assert!(alice.close_confirmed(START, &pending).is_err());
+    let pending = alice.pending_text().unwrap();
+    assert_eq!(pending.len(), 2);
+    alice.close_confirmed(START, &pending).unwrap();
+    assert_eq!(other.seal(&|| START).unwrap(), 0);
+    let batch = other.outgoing(START).unwrap();
+    assert_eq!(batch.len(), 1);
+    assert!(matches!(header(&batch[0]).public, Public::Closed));
+    paper.sync(&mut other);
+    paper.sync(&mut alice);
+    assert!(paper.state.is_closed());
+    assert!(notes(&alice).is_empty());
+    assert!(alice.is_stuck().unwrap());
+}

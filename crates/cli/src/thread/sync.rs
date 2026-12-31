@@ -51,6 +51,7 @@ pub(crate) struct Session<'a> {
     pub(crate) used: u8,
     /// Refused batches, including those that ran out of space.
     refusals: usize,
+    pub(super) controls_only: bool,
     /// Removals and key changes sealed on this connection.
     changes: usize,
     pub(crate) turn: Turn,
@@ -191,6 +192,7 @@ impl<'a> Session<'a> {
             resume_at: None,
             used,
             refusals: 0,
+            controls_only: false,
             changes: 0,
             turn: Turn::default(),
         })
@@ -211,7 +213,7 @@ impl<'a> Session<'a> {
         // What waits was written after everything that the server has. Until
         // that is here, it would be sealed under a key that someone who was
         // removed since still holds.
-        if self.refusals < MAX_REFUSALS && self.is_current()? {
+        if !self.controls_only && self.refusals < MAX_REFUSALS && self.is_current()? {
             self.replica.seal(&|| clock.now())?;
         }
         self.send_waiting().await?;
@@ -370,7 +372,7 @@ impl<'a> Session<'a> {
         let mut batch = self.replica.outgoing_for(
             self.clock.now(),
             self.target,
-            self.refusals < MAX_REFUSALS,
+            !self.controls_only && self.refusals < MAX_REFUSALS,
         )?;
         let count = batch.len();
         let message = match batch.first_mut().map(|first| first.record.take()) {
