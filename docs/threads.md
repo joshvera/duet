@@ -104,8 +104,9 @@ duet thread delete THREAD [--server]   # local copy, or the server's
   of the process is a known agent.
 - `close` tells the owner how many local entries still await the log. Sync first to
   share them, or confirm that any still pending when the thread closes will never be
-  shared. If the set changes before close is queued, confirm again. While close is
-  queued this machine takes no new notes and sends no more content. Entries already
+  shared. If some reach the log in the meantime, close can proceed. Any new
+  local note still waiting requires fresh confirmation, even at the same count.
+  While close is queued this machine takes no new notes and sends no more content. Entries already
   sent can still arrive. Run `close` again after interruption to follow the queued
   request. If a join displaces it, check status before deciding again.
 - **Deleting the owner's local copy ends the owner's role for good**, since nobody is left

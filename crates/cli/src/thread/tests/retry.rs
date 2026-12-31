@@ -674,3 +674,30 @@ fn drop_previews_each_signed_text_and_its_source_before_asking() {
     assert!(!preview.contains('\u{1b}'));
     assert_eq!(preview.lines().count(), 2);
 }
+
+#[test]
+fn close_allows_a_subset_but_no_replacement_of_confirmed_notes() {
+    let dir = Dir::new();
+    let (mut paper, mut alice, _) = alice_and_bob(&dir);
+    let mut other = Replica::open(&alice.dir(), alice.thread()).unwrap();
+    note(&mut alice, "first", START).unwrap();
+    note(&mut alice, "second", START).unwrap();
+    let agreed = alice.pending_text().unwrap();
+    let first = sealed(&mut other);
+    paper.take(&first[0]);
+    paper.show(&mut other);
+    note(&mut other, "replacement", START).unwrap();
+    assert_eq!(alice.pending_text().unwrap().len(), agreed.len());
+    assert!(
+        alice.close_confirmed(START, &agreed).is_err(),
+        "equal count, different ids"
+    );
+    let agreed = alice.pending_text().unwrap();
+    paper.take(&first[1]);
+    paper.show(&mut other);
+    assert_eq!(alice.pending_text().unwrap().len(), 1);
+    alice.close_confirmed(START, &agreed).unwrap();
+    paper.sync(&mut alice);
+    assert!(alice.state().is_closed());
+    assert_eq!(notes(&alice), ["first", "second"]);
+}

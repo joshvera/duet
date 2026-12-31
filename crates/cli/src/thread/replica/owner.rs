@@ -479,8 +479,8 @@ impl Replica {
         })
     }
 
-    /// Keep the ids as well as the count: another writer can replace a
-    /// logged note with a new one while the person is deciding.
+    /// Keep the ids in order. Another writer can replace a logged note
+    /// with a new one while the person is deciding.
     pub(crate) fn pending_text(&self) -> anyhow::Result<Vec<i64>> {
         Ok(pending_text(&self.conn)?)
     }
@@ -505,7 +505,12 @@ impl Replica {
             if is_behind_a_receipt(tx, state)? {
                 bail!("this machine is still catching up with the thread");
             }
-            if pending_text(tx)? != confirmed {
+            // A confirmed note may have reached the log during catch-up.
+            // Every remaining id must be in the original ordered snapshot.
+            if pending_text(tx)?
+                .iter()
+                .any(|id| confirmed.binary_search(id).is_err())
+            {
                 bail!("the local entries changed. Check status and confirm close again");
             }
             if let Some(queued) = pending_close(tx)? {
