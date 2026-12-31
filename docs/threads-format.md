@@ -276,11 +276,13 @@ These are duties of the writing client. Nobody can check them from the log.
    outbox insert, since several processes share a replica.
 2. **Nothing is sent before it is on disk**, with every key it depends on. That holds for
    `created` above all: key 1 is wrapped for nobody.
-3. **Nothing is sealed until the log is applied up to where the server says it is**: the
+3. **No content is sealed until the log is applied up to where the server says it is**: the
    `seq` it names on connecting, and every `seq` a receipt names, with that entry at that
    place. Otherwise text written offline goes out under a key that someone who was removed
-   since still holds, or under the one in a used invite. It also stops a server
-   from giving receipts for a log that it does not show.
+   since still holds, or under the one in a used invite. The connection target
+   belongs to that session. Receipts are shared across the replica's processes.
+   An owner can queue a removal offline after a failed sync and sign it if
+   no receipt is outstanding.
    **At most one batch of content is sealed beyond the machine's newest entry in the
    log**, 100 entries or 1 MiB, so a server that sends no receipts gets no more than that.
    Refused entries count, but sealing the same text again does not.
@@ -289,10 +291,11 @@ These are duties of the writing client. Nobody can check them from the log.
    Nor one that holds a removal back from everyone, the owner too: until it is in the
    owner's log, the others keep writing under the old key.
 4. **Once the owner's machine has queued a removal, it seals no other body**, and the same
-   goes for a `key_changed`. A removal is queued when the person confirms it, before
-   anything is sent: the wish and the hold are one database transaction, whether or not the
-   entry can be sealed yet. Until it is in the log, rule 8 allows only the old key, which
-   the removed member holds. The hold ends when the log shows:
+   goes for a `key_changed`. After the person confirms, the machine records the
+   wish and the hold in one database transaction, whether or not the entry can
+   be sealed yet. The removal is queued when that transaction commits.
+   Until it is in the log, rule 8 allows only the old key, which the removed
+   member holds. The hold ends when the log shows:
    - for a removal, everyone it removes and every invite it cancels as `removed`, by this
      entry or another. An open invite can hold a key that the hold is there to leave
      behind, and whoever used it meanwhile [is removed too](#removing-a-member);
@@ -312,9 +315,10 @@ These are duties of the writing client. Nobody can check them from the log.
 7. The clock is read before each entry is sealed and before each is sent. After
    [the end](#the-end-of-a-thread) neither happens.
 8. **What is sealed after a refusal takes the refused entry's place**: the same producer and
-   the same `n`. Everything sealed after the refused one is sealed again too, each at the
-   `n` it had, since each names the entry before it in `prev`. **The producer changes only
-   once the log shows another entry at that `n`** that this machine did not seal.
+   the same `n`. Retrying anything sealed after it also requires sealing again at
+   the original `n`, since each names the entry before it in `prev`. **The producer
+   changes only once the log shows another entry at that `n`** that this machine
+   did not seal.
 
 **A refusal proves nothing.** A dishonest server may have kept the signed entry, and it can
 still appear in the log. Duty 8 makes sure that **only one of the two ever does**: rule 5
@@ -668,8 +672,9 @@ It cannot read a body, write or change an entry, add a member, use an entry in
 another thread, or point a redaction elsewhere. The exceptions need
 [a leaked invite](#a-leaked-invite) or a member who helps it.
 
-A server restored from an old backup has lost entries that its clients have. They stop
-too, and say so. That is intended, and the way on is a new thread.
+After a server restore, clients that detect missing entries or a different history
+stop and say so. They need a new thread. A client still on the restored prefix
+can receive content again if the backup predates its redaction.
 
 ### A removed member
 

@@ -420,9 +420,11 @@ clients both check signatures. It does no I/O there. See
 [Crates](threads-format.md#crates). Database calls run off the async threads.
 
 The server commits durably (`synchronous=FULL`) before it acknowledges an entry or sends
-it to anyone. A server that loses its newest entries, in a power cut or by restoring an
-old backup, **ends its threads**: clients that have those entries stop, and say that
-the server is behind.
+it to anyone. If the server loses its newest entries, clients that have them stop
+when they detect the rollback. A client still on the surviving prefix can keep
+syncing and receive a body whose redaction was lost. A halted owner cannot use
+`delete --server` because it needs a checked connection. An author or owner who
+can still sync can request redaction again. There is no automatic repair.
 
 ## Adapters
 
@@ -714,14 +716,16 @@ and by clients where they apply.
 | Messages about the turn per member | 120 a minute, burst 240 | They wait, and none is lost |
 | Watcher's queue | None: each connection reads on from its own `seq` in the database, a batch at a time | A slow one falls behind and costs no memory |
 | Outbox, `waiting` included | 5,000 entries or 16 MiB | Recording pauses, then a `gap` entry |
-| One member's share of a thread | 32 MiB | Their appends refused |
-| One creation token | 20 threads and 1 GiB | `create` and its threads' appends refused |
+| One member's share of a thread | 32 MiB | Their content refused |
+| One creation token | 20 threads and 1 GiB | Both limits apply to `create`. The byte limit also applies to content, invites and joins |
 | Server | 200 threads and 4 GiB | `create` and appends refused |
 | Replicas on one machine | 1 GiB in all | Joining another refused, warned at 80% |
 
 Space is kept back in every thread, and again for the whole server, for `redacted`,
-`member_removed`, `key_changed` and `closed`, so a full one can still be secured. The part
-for `redacted` is separate. Any member can redact, and could otherwise use up what the
+`member_removed`, `key_changed` and `closed`. These entries count toward usage but are
+exempt from the member and creation-token byte checks. They can still be refused
+when the thread or server runs out of reserved space. The thread's part for
+`redacted` is separate. Any member can redact, and could otherwise use up what the
 owner needs to remove them. A full thread is not trimmed, since dropping the start silently
 would change what later readers see. Start a new one. The server also reuses the relay's
 per-address limits and refuses upgrades that carry an `Origin`.
