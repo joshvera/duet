@@ -367,7 +367,7 @@ impl<'a> Session<'a> {
         if self.replica.state().signing_key(me).is_none() {
             return Ok(());
         }
-        let mut batch = self.replica.outgoing(self.clock.now())?;
+        let mut batch = self.replica.outgoing_for(self.clock.now(), self.target)?;
         let count = batch.len();
         let message = match batch.first_mut().map(|first| first.record.take()) {
             None => return Ok(()),

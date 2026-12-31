@@ -149,7 +149,7 @@ pub(crate) async fn join(home: &Home, link: &Link, clock: &Clock) -> anyhow::Res
 }
 
 impl Session<'_> {
-    /// Wait until the log shows `entry`, or the server refused it.
+    /// Wait until the log shows `entry`, or it was refused or withdrawn.
     async fn logged(&mut self, entry: Hash) -> anyhow::Result<()> {
         let mut refused = None;
         self.until(|session| {
@@ -158,7 +158,7 @@ impl Session<'_> {
         })
         .await?;
         match refused {
-            Some(why) => bail!("the thread server refused it: {}", clean(&why)),
+            Some(why) => bail!("the entry was refused or withdrawn: {}", clean(&why)),
             None => Ok(()),
         }
     }
@@ -185,7 +185,13 @@ impl Session<'_> {
         self.replica.check_pending_text()?;
         self.catch_up().await?;
         let entry = self.replica.close(now)?;
-        self.logged(entry).await
+        self.logged(entry).await?;
+        self.replica.refresh()?;
+        anyhow::ensure!(
+            self.replica.state().is_closed(),
+            "close did not reach the log"
+        );
+        Ok(())
     }
 
     pub(crate) async fn redact(&mut self, seq: u64, now: u64) -> anyhow::Result<()> {

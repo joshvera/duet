@@ -173,37 +173,21 @@ impl Replica {
     /// What to send next, in order: one batch at most, or nothing once the
     /// thread is over for this machine.
     pub(crate) fn outgoing(&mut self, now: u64) -> anyhow::Result<Vec<Outgoing>> {
-        self.refresh()?;
-        if self.meta()?.blocked(now).is_some() {
-            return Ok(Vec::new());
-        }
-        let mut rows = self.conn.prepare_cached(
-            "SELECT envelope, record FROM outbox
-             WHERE refused IS NULL AND seq IS NULL AND envelope IS NOT NULL
-             ORDER BY id LIMIT ?1",
-        )?;
-        let rows = rows.query_map([int(BATCH_ENTRIES as u64)], |row| {
-            Ok(Outgoing {
-                entry: Blob(row.get(0)?),
-                record: row.get::<_, Option<Vec<u8>>>(1)?.map(Blob),
-            })
-        })?;
-        let mut batch = Vec::new();
-        let mut bytes = 0;
-        for row in rows {
-            let entry = row?;
-            bytes += entry.entry.0.len();
-            // An invite goes alone, with its record.
-            let alone = entry.record.is_some();
-            if !batch.is_empty() && (alone || bytes > BATCH_BYTES) {
-                break;
+        self.outgoing_for(now, 0)
+    }
+
+    /// A missing page may include a join. Select the batch and check the
+    /// applied prefix together so close and its successors wait for it.
+    pub(crate) fn outgoing_for(&mut self, now: u64, target: u64) -> anyhow::Result<Vec<Outgoing>> {
+        self.write(|tx, state| {
+            if meta(tx)?.blocked(now).is_some() {
+                return Ok(Vec::new());
             }
-            batch.push(entry);
-            if alone {
-                break;
-            }
-        }
-        Ok(batch)
+            let defer_close = state.seq() < target
+                || state.key_is_older_than_a_join()
+                || is_behind_a_receipt(tx, state)?;
+            batch(tx, defer_close)
+        })
     }
 
     /// Note what the server said about entries. It is only its word: an
@@ -277,6 +261,44 @@ impl Replica {
             .optional()?;
         Ok(row.flatten())
     }
+}
+
+fn batch(tx: &Transaction<'_>, defer_close: bool) -> anyhow::Result<Vec<Outgoing>> {
+    let mut rows = tx.prepare_cached(
+        "SELECT envelope, record FROM outbox
+             WHERE refused IS NULL AND seq IS NULL AND envelope IS NOT NULL
+             ORDER BY id LIMIT ?1",
+    )?;
+    let rows = rows.query_map([int(BATCH_ENTRIES as u64)], |row| {
+        Ok(Outgoing {
+            entry: Blob(row.get(0)?),
+            record: row.get::<_, Option<Vec<u8>>>(1)?.map(Blob),
+        })
+    })?;
+    let mut batch = Vec::new();
+    let mut bytes = 0;
+    for row in rows {
+        let entry = row?;
+        if defer_close
+            && matches!(
+                Envelope::parse(&entry.entry.0)?.header.public,
+                Public::Closed
+            )
+        {
+            break;
+        }
+        bytes += entry.entry.0.len();
+        // An invite goes alone, with its record.
+        let alone = entry.record.is_some();
+        if !batch.is_empty() && (alone || bytes > BATCH_BYTES) {
+            break;
+        }
+        batch.push(entry);
+        if alone {
+            break;
+        }
+    }
+    Ok(batch)
 }
 
 /// Whether the log here does not show this machine's keys yet.
@@ -516,13 +538,13 @@ fn promised(tx: &Transaction<'_>, state: &State, entry: &Hash, seq: u64) -> anyh
     Ok(())
 }
 
-/// The server refused an entry for good. It may still appear in the log
-/// later, so its hash is kept. What is sealed next from this source takes
+/// The server refused an entry or this machine withdrew it. It may still
+/// appear in the log later, so its hash is kept. What is sealed next from this source takes
 /// its place, with the same producer and `n`, so that only one of them can
 /// ever be valid. Otherwise a server could log the refused one after the
 /// other was redacted. What followed it is sealed again for the same reason:
 /// it names the refused one as the entry before it.
-fn refused(tx: &Transaction<'_>, entry: &Hash, why: &str) -> anyhow::Result<()> {
+pub(super) fn refused(tx: &Transaction<'_>, entry: &Hash, why: &str) -> anyhow::Result<()> {
     let row: Option<(i64, String, Option<i64>)> = tx
         .query_row(
             "SELECT id, source, item FROM outbox WHERE hash = ?1 AND refused IS NULL",

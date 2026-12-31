@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Replica, meta,
-    outbox::{CONTROL, Draft, is_behind_a_receipt, seal_one},
+    outbox::{CONTROL, Draft, is_behind_a_receipt, refused, seal_one},
     stored, thread_key,
 };
 use crate::thread::{crypto::Invite, link::Link, secret::Secret};
@@ -118,6 +118,21 @@ fn hold(tx: &Transaction<'_>, held: &Held) -> anyhow::Result<()> {
 /// by whichever entry, and a later key. A closed thread takes no key change
 /// alone, and no content that one could protect.
 pub(super) fn settle_hold(tx: &Transaction<'_>, state: &State) -> anyhow::Result<()> {
+    // A join can arrive after close was queued. Retire the close and
+    // its dependent controls in the same transaction that learns the join,
+    // before another handle can send them. A removal keeps its durable hold.
+    // Wait for promised entries first, since close may already be logged.
+    if !state.is_closed()
+        && state.key_is_older_than_a_join()
+        && !is_behind_a_receipt(tx, state)?
+        && let Some(close) = pending_close(tx)?
+    {
+        refused(
+            tx,
+            &close,
+            "someone joined before closing. Sync and request close again",
+        )?;
+    }
     let Some(mut held) = held(tx)? else {
         return Ok(());
     };
