@@ -499,3 +499,32 @@ async fn messages_about_the_turn_have_to_wait_past_their_limit() {
     // Three at once, and one more each second. None is lost.
     assert!(begun.elapsed() > std::time::Duration::from_secs(1));
 }
+
+#[tokio::test]
+async fn a_full_member_can_redact_and_send_the_waiting_note() {
+    let world = World::with(Limits {
+        member_bytes: 3_000,
+        ..small()
+    })
+    .await;
+    let (mut alice, mut bob) = world.pair().await;
+    note(&mut bob, &"a".repeat(1_800), START).unwrap();
+    world.sync(&mut bob).await.unwrap();
+    let seq = bob.state().seq();
+    let waiting = "b".repeat(1_500);
+    note(&mut bob, &waiting, START).unwrap();
+    for _ in 0..4 {
+        world.sync(&mut bob).await.unwrap();
+        assert_eq!(bob.unsent().unwrap(), 1);
+    }
+    let mut session = Session::open(&mut bob, &world.remote(), &world.clock())
+        .await
+        .unwrap();
+    session.redact(seq, START).await.unwrap();
+    session.close().await;
+    note(&mut bob, "after", START).unwrap();
+    world.sync(&mut bob).await.unwrap();
+    world.sync(&mut alice).await.unwrap();
+    assert_eq!(notes(&alice), [waiting, "after".into()]);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}

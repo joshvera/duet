@@ -98,6 +98,7 @@ impl Replica {
                     Err(Stop::Error(error)) => return Err(error),
                 }
             }
+            super::outbox::retire_stale_retries(tx, state)?;
             owner::settle_hold(tx, state)?;
             Ok(Applied {
                 seq: state.seq(),

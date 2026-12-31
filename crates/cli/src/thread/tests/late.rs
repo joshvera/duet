@@ -466,7 +466,7 @@ fn a_join_seen_before_sending_close_gets_its_key_first() {
     joins(&mut paper, &dir, "carol", &link);
     assert!(
         alice
-            .outgoing_for(START, paper.state.seq())
+            .outgoing_for(START, paper.state.seq(), true)
             .unwrap()
             .is_empty()
     );

@@ -182,6 +182,10 @@ impl Script<'_> {
         Ok(match self.replica.report(&self.source, n)? {
             Some(Report::Logged(seq)) if is_new => Answer::Stored { n, seq },
             Some(Report::Logged(seq)) => Answer::Duplicate { n, seq: Some(seq) },
+            Some(Report::Dropped) => Answer::Refused {
+                n: Some(n),
+                why: "this entry was dropped locally".into(),
+            },
             _ if !is_new && offline.is_none() => Answer::Duplicate { n, seq: None },
             Some(Report::Waiting(why)) => Answer::Waiting {
                 n,

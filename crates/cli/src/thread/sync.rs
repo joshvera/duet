@@ -30,7 +30,7 @@ const PATIENCE: Duration = Duration::from_secs(20);
 /// refuses one only when someone joined, which each open invite can do once.
 const MAX_CHANGES: usize = 40;
 
-/// How often one connection seals the same texts again after a refusal. They
+/// How many refused batches of content one connection tries. The texts
 /// are kept, and the next connection tries again.
 const MAX_REFUSALS: usize = 3;
 
@@ -49,7 +49,7 @@ pub(crate) struct Session<'a> {
     resume_at: Option<Instant>,
     /// How much of the thread's quota is used, in percent.
     pub(crate) used: u8,
-    /// Batches of which the server refused something for good.
+    /// Refused batches, including those that ran out of space.
     refusals: usize,
     /// Removals and key changes sealed on this connection.
     changes: usize,
@@ -367,7 +367,11 @@ impl<'a> Session<'a> {
         if self.replica.state().signing_key(me).is_none() {
             return Ok(());
         }
-        let mut batch = self.replica.outgoing_for(self.clock.now(), self.target)?;
+        let mut batch = self.replica.outgoing_for(
+            self.clock.now(),
+            self.target,
+            self.refusals < MAX_REFUSALS,
+        )?;
         let count = batch.len();
         let message = match batch.first_mut().map(|first| first.record.take()) {
             None => return Ok(()),

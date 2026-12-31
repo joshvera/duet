@@ -103,6 +103,8 @@ pub(super) enum ThreadCommand {
     },
     /// Erase an entry everywhere: your own, or any as the owner.
     Redact { thread: ThreadId, seq: u64 },
+    /// Drop a stopped local entry and its already sealed followers.
+    Drop { thread: ThreadId, item: i64 },
     /// End the thread for good: no more entries or members (owner).
     Close { thread: ThreadId },
     /// Delete this machine's copy with its keys, or the server's copy.

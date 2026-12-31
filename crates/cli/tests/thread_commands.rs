@@ -17,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 const THREAD: &str = "000102030405060708090a0b0c0d0e0f";
 
 /// Everything that only a person may do.
-const FOR_PEOPLE: [&[&str]; 10] = [
+const FOR_PEOPLE: [&[&str]; 11] = [
     &["leave", THREAD, "--undo"],
     &["invite", THREAD, "Bob"],
     &["join"],
@@ -25,6 +25,7 @@ const FOR_PEOPLE: [&[&str]; 10] = [
     &["remove", THREAD, "m2"],
     &["remove", THREAD, "--give-up"],
     &["redact", THREAD, "2"],
+    &["drop", THREAD, "1"],
     &["close", THREAD],
     &["delete", THREAD],
     &["delete", THREAD, "--server"],

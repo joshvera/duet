@@ -128,6 +128,7 @@ impl Cli {
                 _ => self.give_up(thread),
             },
             ThreadCommand::Redact { thread, seq } => self.redact(thread, seq).await,
+            ThreadCommand::Drop { thread, item } => self.drop_stopped(thread, item),
             ThreadCommand::Close { thread } => self.close(thread).await,
             ThreadCommand::Delete { thread, server } => self.delete(thread, server).await,
         }
@@ -480,6 +481,21 @@ impl Cli {
             "Erased here, and on the server if it is honest. Each machine erases its copy when the \
              server shows it the request, which a dishonest one can hold back until the thread ends."
         );
+        Ok(())
+    }
+
+    fn drop_stopped(&self, thread: ThreadId, item: i64) -> anyhow::Result<()> {
+        let person = Person::here("dropping stopped entries")?;
+        let mut replica = self.home.replica(thread)?;
+        let items = replica.entries_to_drop(item)?;
+        person.confirm(&format!(
+            "Drop local entry {item} and its already sealed followers from this source \
+             ({} entries total)? They will never be retried. Copies already sent can still \
+             appear in the log. Unsealed entries can go out on the next sync.",
+            items.len()
+        ))?;
+        replica.drop_stopped(&items)?;
+        println!("Dropped {} local entries.", items.len());
         Ok(())
     }
 

@@ -60,6 +60,7 @@ pub(crate) enum Report {
     /// Not in the log yet, with what the server said if it refused it.
     Waiting(Option<String>),
     Logged(u64),
+    Dropped,
 }
 
 /// A signed entry to send, with the invite record that goes with it.
@@ -130,20 +131,47 @@ impl Replica {
 
     /// How far an event has come.
     pub(crate) fn report(&self, source: &str, n: u64) -> anyhow::Result<Option<Report>> {
-        let row: Option<(Option<i64>, Option<String>)> = self
+        let row = self
             .conn
             .query_row(
-                "SELECT events.seq, waiting.why
+                "SELECT events.seq, waiting.why, waiting.id IS NULL
                  FROM events LEFT JOIN waiting ON waiting.id = events.item
                  WHERE events.source = ?1 AND events.n = ?2",
                 params![source, int(n)],
-                |row| Ok((row.get(0)?, row.get(1)?)),
+                |row| {
+                    Ok(match row.get::<_, Option<i64>>(0)? {
+                        Some(seq) => Report::Logged(uint(seq)),
+                        None if row.get(2)? => Report::Dropped,
+                        None => Report::Waiting(row.get(1)?),
+                    })
+                },
             )
             .optional()?;
-        Ok(row.map(|(seq, why)| match seq {
-            Some(seq) => Report::Logged(uint(seq)),
-            None => Report::Waiting(why),
-        }))
+        Ok(row)
+    }
+
+    /// The local ids to name in a person's confirmation. A signed follower
+    /// cannot move up a slot: its old seal might still appear after it.
+    pub(crate) fn entries_to_drop(&mut self, item: i64) -> anyhow::Result<Vec<i64>> {
+        self.write(|tx, _| entries_to_drop(tx, item))
+    }
+
+    pub(crate) fn drop_stopped(&mut self, confirmed: &[i64]) -> anyhow::Result<()> {
+        let first = *confirmed.first().context("no stopped entry selected")?;
+        self.write(|tx, _| {
+            if entries_to_drop(tx, first)? != confirmed {
+                bail!("the waiting entries changed. Check status again");
+            }
+            for &item in confirmed {
+                // No text ever sealed for these slots will be retried. Keep
+                // the event numbers so replaying the input is a duplicate.
+                tx.execute("DELETE FROM outbox WHERE item = ?1", [item])?;
+                tx.execute("DELETE FROM waiting WHERE id = ?1", [item])?;
+            }
+            super::set_unclean(tx)?;
+            Ok(())
+        })?;
+        self.clean()
     }
 
     /// Entries that are not in the log yet: how many wait to be sealed or
@@ -173,12 +201,17 @@ impl Replica {
     /// What to send next, in order: one batch at most, or nothing once the
     /// thread is over for this machine.
     pub(crate) fn outgoing(&mut self, now: u64) -> anyhow::Result<Vec<Outgoing>> {
-        self.outgoing_for(now, 0)
+        self.outgoing_for(now, 0, true)
     }
 
     /// A missing page may include a join. Select the batch and check the
     /// applied prefix together so close and its successors wait for it.
-    pub(crate) fn outgoing_for(&mut self, now: u64, target: u64) -> anyhow::Result<Vec<Outgoing>> {
+    pub(crate) fn outgoing_for(
+        &mut self,
+        now: u64,
+        target: u64,
+        content: bool,
+    ) -> anyhow::Result<Vec<Outgoing>> {
         self.write(|tx, state| {
             if meta(tx)?.blocked(now).is_some() {
                 return Ok(Vec::new());
@@ -186,7 +219,7 @@ impl Replica {
             let defer_close = state.seq() < target
                 || state.key_is_older_than_a_join()
                 || is_behind_a_receipt(tx, state)?;
-            batch(tx, defer_close)
+            batch(tx, defer_close, content)
         })
     }
 
@@ -206,11 +239,16 @@ impl Replica {
                         // made, and without it the copy is nothing. It stays,
                         // to be sent again as it is.
                         _ if is_not_in_yet(state, meta(tx)?.me) => {},
+                        ProblemCode::Full
+                            if keep_for_space(tx, &receipt.entry, &problem.message)? => {},
+                        // The relay can reject a shorter follower as invalid
+                        // because its predecessor did not fit.
+                        ProblemCode::Invalid if follows_full(tx, &receipt.entry)? => {},
                         _ => refused(tx, &receipt.entry, &problem.message)?,
                     },
                 }
             }
-            Ok(())
+            retire_stale_retries(tx, state)
         })
     }
 
@@ -263,13 +301,39 @@ impl Replica {
     }
 }
 
-fn batch(tx: &Transaction<'_>, defer_close: bool) -> anyhow::Result<Vec<Outgoing>> {
+fn entries_to_drop(tx: &Transaction<'_>, item: i64) -> anyhow::Result<Vec<i64>> {
+    let source: String = tx
+        .query_row(
+            "SELECT source FROM outbox WHERE item = ?1 AND refused IS NOT NULL
+         GROUP BY source HAVING count(*) >= ?2",
+            params![item, int(MAX_REFUSED as u64)],
+            |row| row.get(0),
+        )
+        .optional()?
+        .context("that local entry is not stopped. Check status again")?;
+    let mut rows = tx.prepare(
+        "SELECT item, max(seq IS NOT NULL OR refused IS NULL) FROM outbox
+         WHERE source = ?1 AND item >= ?2 GROUP BY item ORDER BY item",
+    )?;
+    let mut items = Vec::new();
+    let mut rows = rows.query(params![source, item])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(1)? {
+            bail!("an entry is on its way. Sync before dropping it");
+        }
+        items.push(row.get(0)?);
+    }
+    Ok(items)
+}
+
+fn batch(tx: &Transaction<'_>, defer_close: bool, content: bool) -> anyhow::Result<Vec<Outgoing>> {
     let mut rows = tx.prepare_cached(
         "SELECT envelope, record FROM outbox
              WHERE refused IS NULL AND seq IS NULL AND envelope IS NOT NULL
+               AND (?2 OR item IS NULL)
              ORDER BY id LIMIT ?1",
     )?;
-    let rows = rows.query_map([int(BATCH_ENTRIES as u64)], |row| {
+    let rows = rows.query_map(params![int(BATCH_ENTRIES as u64), content], |row| {
         Ok(Outgoing {
             entry: Blob(row.get(0)?),
             record: row.get::<_, Option<Vec<u8>>>(1)?.map(Blob),
@@ -367,6 +431,8 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
         body: Some(body.as_bytes()),
         record: None,
     };
+    // A reason on a live seal belongs only to that seal.
+    tx.execute("UPDATE waiting SET why = NULL WHERE id = ?1", [item])?;
     seal_one(tx, state, draft)?;
     Ok(true)
 }
@@ -534,6 +600,53 @@ fn promised(tx: &Transaction<'_>, state: &State, entry: &Hash, seq: u64) -> anyh
     )?;
     if ours > 0 {
         tx.execute("UPDATE thread SET receipt = max(receipt, ?1)", [int(seq)])?;
+    }
+    Ok(())
+}
+
+/// Only content waits for space. Controls still need their normal refusal
+/// handling, including making a fresh key on each retry.
+fn keep_for_space(tx: &Transaction<'_>, entry: &Hash, why: &str) -> rusqlite::Result<bool> {
+    Ok(tx.execute(
+        "UPDATE waiting SET why = ?2 WHERE id = (
+            SELECT item FROM outbox WHERE hash = ?1 AND refused IS NULL)",
+        params![entry.0, why],
+    )? > 0)
+}
+
+fn follows_full(tx: &Transaction<'_>, entry: &Hash) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (
+            SELECT 1 FROM outbox current JOIN outbox earlier
+              ON earlier.producer = current.producer AND earlier.n < current.n
+            JOIN waiting ON waiting.id = earlier.item
+            WHERE current.hash = ?1 AND earlier.refused IS NULL AND earlier.seq IS NULL
+              AND waiting.why IS NOT NULL)",
+        [entry.0],
+        |row| row.get(0),
+    )
+}
+
+/// The key change and the Full receipt can come in either order. Only Full
+/// leaves a live envelope with a refusal reason. Keep its hash on rotation.
+pub(super) fn retire_stale_retries(tx: &Transaction<'_>, state: &State) -> anyhow::Result<()> {
+    let Some(key) = state.current_key() else {
+        return Ok(());
+    };
+    let mut stmt = tx.prepare_cached(
+        "SELECT envelope FROM outbox JOIN waiting ON waiting.id = outbox.item
+         WHERE refused IS NULL AND seq IS NULL AND waiting.why IS NOT NULL ORDER BY outbox.id",
+    )?;
+    let mut stale = Vec::new();
+    for row in stmt.query_map([], |row| row.get::<_, Vec<u8>>(0))? {
+        let bytes = row?;
+        let envelope = Envelope::parse(&bytes)?;
+        if envelope.header.key != key.number {
+            stale.push(envelope.hash());
+        }
+    }
+    for hash in stale {
+        refused(tx, &hash, "the key changed while waiting for space")?;
     }
     Ok(())
 }
