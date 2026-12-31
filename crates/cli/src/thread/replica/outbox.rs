@@ -441,29 +441,37 @@ fn seal_next(tx: &Transaction<'_>, state: &State, now: u64) -> anyhow::Result<bo
     Ok(true)
 }
 
+/// First stopped text per source. Count all its seals, even those made
+/// before another source advanced the local log.
+const STOPPED: &str = "
+    WITH stopped AS (
+        SELECT source, min(item) AS item FROM (
+            SELECT source, item FROM outbox
+            WHERE item IS NOT NULL AND refused IS NOT NULL
+            GROUP BY source, item HAVING count(*) >= ?1
+        ) GROUP BY source
+    )";
+
 /// A stopped text also blocks its successors, which cannot take its
 /// producer number. Earlier texts and other sources can still make progress.
 fn next_text(tx: &Transaction<'_>) -> rusqlite::Result<Option<i64>> {
     tx.query_row(
-        "WITH stopped AS (
-             SELECT source, item FROM outbox
-             WHERE item IS NOT NULL AND refused IS NOT NULL
-             GROUP BY source, item HAVING count(*) >= ?1
-         )
+        &format!(
+            "{STOPPED}
          SELECT id FROM waiting
          WHERE id NOT IN (SELECT item FROM outbox WHERE item IS NOT NULL AND refused IS NULL)
            AND NOT EXISTS (SELECT 1 FROM stopped
                            WHERE source = waiting.source AND item <= waiting.id)
-         ORDER BY id LIMIT 1",
+         ORDER BY id LIMIT 1"
+        ),
         [int(MAX_REFUSED as u64)],
         |row| row.get(0),
     )
     .optional()
 }
 
-/// Duty 3, second half: at most one batch of texts is sealed beyond this
-/// machine's newest entry in the log. Refused ones count. The same text
-/// counts once, however often it is sealed.
+/// Duty 3, second half: charge each text once, including retries. A stopped
+/// suffix cannot be sent. Keep all its hashes but free its batch space.
 fn fits_the_batch(tx: &Transaction<'_>, item: i64, body: usize) -> anyhow::Result<bool> {
     let (count, bytes) = beyond(tx, Some(item))?;
     let size = body + duet_protocol::thread::limits::MAX_ENVELOPE - MAX_CONTENT;
@@ -474,12 +482,17 @@ fn fits_the_batch(tx: &Transaction<'_>, item: i64, body: usize) -> anyhow::Resul
 /// in the log, besides `item`.
 fn beyond(tx: &Transaction<'_>, item: Option<i64>) -> anyhow::Result<(u64, u64)> {
     let (count, bytes): (i64, i64) = tx.query_row(
-        "SELECT count(*), coalesce(sum(size), 0) FROM (
+        &format!(
+            "{STOPPED}
+         SELECT count(*), coalesce(sum(size), 0) FROM (
              SELECT max(bytes) AS size FROM outbox
-             WHERE item IS NOT NULL AND item IS NOT ?1
+             WHERE item IS NOT NULL AND item IS NOT ?2
                AND id > (SELECT logged FROM thread)
-             GROUP BY item)",
-        [item],
+               AND NOT EXISTS (SELECT 1 FROM stopped
+                               WHERE source = outbox.source AND item <= outbox.item)
+             GROUP BY item)"
+        ),
+        params![int(MAX_REFUSED as u64), item],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     Ok((uint(count), uint(bytes)))

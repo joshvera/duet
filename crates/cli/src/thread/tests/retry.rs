@@ -498,3 +498,42 @@ fn close_with_the_confirmed_number_of_local_notes() {
     assert!(notes(&alice).is_empty());
     assert!(alice.is_stuck().unwrap());
 }
+
+#[test]
+fn a_stopped_batch_leaves_other_sources_room_to_seal() {
+    let dir = Dir::new();
+    let (mut paper, _, mut bob) = alice_and_bob(&dir);
+    for _ in 0..100 {
+        note(&mut bob, "first source", START).unwrap();
+    }
+    let first = sealed(&mut bob);
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        assert_eq!(batch.len(), 100);
+        refuse_all(&mut bob, &batch);
+    }
+    let other = duet_protocol::thread::body::Content::Note {
+        at: None,
+        text: "other".into(),
+    };
+    bob.record(
+        &Event {
+            source: "other".into(),
+            n: None,
+            turn: 0,
+            body: CleanBody::unchecked(&serde_json::to_string(&other).unwrap()),
+        },
+        START,
+    )
+    .unwrap();
+    paper.sync(&mut bob);
+    assert_eq!(notes(&bob), ["other"]);
+    assert_eq!(bob.unsent().unwrap(), 100);
+    // Even after another source has advanced the log, the oldest seals
+    // still identify all one hundred texts.
+    for entry in first {
+        assert!(matches!(paper.take(&entry).outcome, Outcome::Stored { .. }));
+    }
+    paper.show(&mut bob);
+    assert_eq!(bob.unsent().unwrap(), 0);
+}
