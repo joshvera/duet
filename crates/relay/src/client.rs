@@ -64,7 +64,7 @@ where
 /// The client address a trusted proxy put in `name`. For lists such as
 /// `X-Forwarded-For`, the last entry is the one the nearest proxy added;
 /// earlier entries come from the client and could be forged.
-fn from_header(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
+pub(crate) fn from_header(headers: &HeaderMap, name: &str) -> Option<IpAddr> {
     let value = headers.get_all(name).iter().next_back()?.to_str().ok()?;
     value.rsplit(',').next()?.trim().parse().ok()
 }
