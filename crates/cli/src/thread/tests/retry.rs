@@ -537,3 +537,31 @@ fn a_stopped_batch_leaves_other_sources_room_to_seal() {
     paper.show(&mut bob);
     assert_eq!(bob.unsent().unwrap(), 0);
 }
+
+#[test]
+fn a_stopped_note_and_its_followers_explain_how_to_resume() {
+    let dir = Dir::new();
+    let (_, _, mut bob) = alice_and_bob(&dir);
+    note(&mut bob, "first", START).unwrap();
+    for _ in 0..8 {
+        let batch = sealed(&mut bob);
+        refuse_all(&mut bob, &batch);
+    }
+    note(&mut bob, "second", START).unwrap();
+    let status = crate::thread::show::status(&mut bob, START).unwrap();
+    assert!(
+        status.contains("stopped") && status.contains("thread drop"),
+        "{status}"
+    );
+    for n in [1, 2] {
+        let Some(crate::thread::replica::Report::Waiting(Some(why))) =
+            bob.report("script", n).unwrap()
+        else {
+            panic!("no reason for {n}")
+        };
+        assert!(
+            why.contains("stopped") && why.contains("eight") && why.contains("thread drop"),
+            "{why}"
+        );
+    }
+}

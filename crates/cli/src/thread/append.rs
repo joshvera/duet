@@ -186,7 +186,9 @@ impl Script<'_> {
                 n: Some(n),
                 why: "this entry was dropped locally".into(),
             },
-            _ if !is_new && offline.is_none() => Answer::Duplicate { n, seq: None },
+            Some(Report::Waiting(None)) | None if !is_new && offline.is_none() => {
+                Answer::Duplicate { n, seq: None }
+            },
             Some(Report::Waiting(why)) => Answer::Waiting {
                 n,
                 why: why

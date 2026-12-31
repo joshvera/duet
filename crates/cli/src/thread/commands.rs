@@ -582,13 +582,16 @@ impl Cli {
         };
         match synced {
             Ok(used) if used >= 80 => {
-                say!("the thread is {used}% full. A full one takes nothing more");
+                say!("the thread is {used}% full. Space is reserved for securing it.");
             },
             Ok(_) => {},
             Err(error) => say!("this copy may not be up to date: {error:#}"),
         }
         if let Some(warning) = replica.warning()? {
             say!("{warning}");
+        }
+        if !replica.state().is_closed() && !replica.stopped_notices()?.is_empty() {
+            say!("some local entries stopped retrying. See `duet thread status {thread}`");
         }
         Ok(replica)
     }

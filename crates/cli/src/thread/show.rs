@@ -357,7 +357,17 @@ pub(crate) fn status(replica: &mut Replica, now: u64) -> anyhow::Result<String> 
     }
     match replica.unsent()? {
         0 => {},
-        unsent => writeln!(out, "{unsent} entries wait to be sent")?,
+        unsent => writeln!(out, "{unsent} entries are not in the log")?,
+    }
+    if replica.state().is_closed() {
+        let pending = replica.pending_text()?.len();
+        if pending > 0 {
+            writeln!(out, "{pending} local entries will never be shared.")?;
+        }
+    } else {
+        for notice in replica.stopped_notices()? {
+            writeln!(out, "{notice}")?;
+        }
     }
     Ok(out)
 }

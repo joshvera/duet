@@ -134,20 +134,49 @@ impl Replica {
         let row = self
             .conn
             .query_row(
-                "SELECT events.seq, waiting.why, waiting.id IS NULL
+                &format!(
+                    "{STOPPED}
+                 SELECT events.seq, waiting.why, waiting.id IS NULL, stopped.item
                  FROM events LEFT JOIN waiting ON waiting.id = events.item
-                 WHERE events.source = ?1 AND events.n = ?2",
-                params![source, int(n)],
+                 LEFT JOIN stopped ON stopped.source = events.source AND stopped.item <= events.item
+                 WHERE events.source = ?2 AND events.n = ?3"
+                ),
+                params![int(MAX_REFUSED as u64), source, int(n)],
                 |row| {
                     Ok(match row.get::<_, Option<i64>>(0)? {
                         Some(seq) => Report::Logged(uint(seq)),
                         None if row.get(2)? => Report::Dropped,
-                        None => Report::Waiting(row.get(1)?),
+                        None if self.state.is_closed() => Report::Waiting(Some(
+                            "the thread closed before this entry was logged".into(),
+                        )),
+                        None => Report::Waiting(match row.get::<_, Option<i64>>(3)? {
+                            Some(item) => Some(self.stopped_reason(item)),
+                            None => row.get(1)?,
+                        }),
                     })
                 },
             )
             .optional()?;
         Ok(row)
+    }
+
+    fn stopped_reason(&self, item: i64) -> String {
+        format!(
+            "Retries stopped after eight refused seals of local entry {item}. Later entries from \
+             this source wait too. Sync to check the log or have a person run \
+             `duet thread drop {} {item}` to discard it and its sealed followers.",
+            self.thread()
+        )
+    }
+
+    pub(crate) fn stopped_notices(&self) -> anyhow::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("{STOPPED} SELECT item FROM stopped ORDER BY item"))?;
+        let notices = stmt.query_map([int(MAX_REFUSED as u64)], |row| {
+            Ok(self.stopped_reason(row.get(0)?))
+        })?;
+        Ok(notices.collect::<rusqlite::Result<_>>()?)
     }
 
     /// The local ids to name in a person's confirmation. A signed follower
